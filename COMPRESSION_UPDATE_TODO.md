@@ -1,0 +1,63 @@
+# Compression Update TODO
+
+Goal: introduce compression options as first-class codecs (not ad-hoc transforms), with strong defaults for fast random access and smaller archived files.
+
+## Status
+- [x] Create implementation plan for codec-level compression updates.
+- [x] Implement Delta and RLE codecs in `compression` crate.
+- [x] Plumb codec support through `CompressionType`, `CompressionConfig`, and codec mappings in reader/writer sites.
+- [ ] Add codec-specific defaults by mode (fast vs smallest).
+- [ ] Add optional shared compression-profile section in sfasta header.
+- [ ] Add B+ page compression as smallest-mode option.
+- [ ] Add small-file conversion profile heuristics.
+- [ ] Add comprehensive compression benchmark/regression tests.
+
+## 1) Codec Taxonomy (in `compression` crate)
+- [x] Decide new codec names as explicit algorithm options.
+  - Existing codec family remains unchanged for generic byte compression:
+    - `NONE`, `ZSTD`, `LZ4`, `SNAPPY`, `GZIP`, `XZ`, `BROTLI`, `BZIP2`.
+  - Add codec-style options:
+    - `RLE` (byte run-length encoding)
+    - `DeltaU32` (prefix-delta + varint for u32 streams)
+- [x] Document codec behavior and preconditions (especially `DeltaU32` expects u32-aligned payloads).
+- [ ] Keep compatibility note: this is not format-stable for older files.
+
+## 2) Wiring in Store/Index Paths
+- [x] `compression/src/lib.rs`
+  - Implement `compress` / `decompress` for `RLE` and `DeltaU32`.
+  - Update `CompressionType::compression_level_range` defaults (`0..0` for non-level codecs).
+  - Update worker compression path to support the same codecs.
+- [ ] `libsfasta/src/datatypes/stores/bytes_block_store.rs`
+  - Ensure byte-code mapping remains deterministic for new codecs.
+- [ ] `sfasta_index/src/paged_array.rs`
+  - Update on-disk compression codec codes for new options.
+- [x] Add/update tests to round-trip RLE and DeltaU32 on synthetic payloads.
+
+## 3) Compression Profile Strategy
+- [ ] Keep fast-mode defaults unchanged.
+- [ ] Add "smallest/archive" defaults that explicitly select:
+  - stronger page/index compression,
+  - `DeltaU32` for monotonic numeric streams (where it is beneficial),
+  - optional `RLE` where test data justifies it.
+- [ ] Expose per-store overrides in profile files:
+  - sequence block stream codec
+  - headers codec
+  - seqloc codec
+  - id index codec (via new B+ page codec path)
+
+## 4) Global Profile Header (future)
+- [ ] Add shared profile table in file header (once format stability is reset).
+- [ ] Replace duplicated per-section config bytes with `(profile_id)` references.
+- [ ] Keep inline extension for per-section overrides only when needed.
+
+## 5) B+ and Index Geometry Optimizations
+- [ ] Apply profile-tuned `order` / `branch_factor`.
+- [ ] Gate B+ page compression by mode.
+- [ ] Keep fast mode mostly uncompressed for lower lookup overhead.
+
+## 6) Small-File Profile
+- [ ] Add heuristic (or explicit profile switch) for small input files:
+  - one-pass index geometry,
+  - reduced overhead metadata,
+  - avoid unnecessary multi-stage tuning.
+- [ ] Keep same API but add explicit "smallest mode" behavior when file size or record count is low.

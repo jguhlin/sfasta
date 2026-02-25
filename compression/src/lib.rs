@@ -44,16 +44,245 @@ use crossbeam::{queue::ArrayQueue, utils::Backoff};
 #[non_exhaustive]
 pub enum CompressionType
 {
-    ZSTD,   // 1 should be default compression ratio
-    LZ4,    // 9 should be default compression ratio
-    SNAPPY, // Implemented
-    GZIP,   // Implemented
-    NONE,   // No Compression
-    XZ,     // Implemented, 6 is default ratio
-    BROTLI, // Implemented, 6 is default
-    BZIP2,  // Implemented
-    BIT2,   // Not implemented
-    BIT4,   // Not implemented
+    ZSTD,     // 1 should be default compression ratio
+    LZ4,      // 9 should be default compression ratio
+    SNAPPY,   // Implemented
+    GZIP,     // Implemented
+    NONE,     // No Compression
+    XZ,       // Implemented, 6 is default ratio
+    BROTLI,   // Implemented, 6 is default
+    BZIP2,    // Implemented
+    RLE,      // Basic byte run-length encoding
+    DeltaU32, // Delta + varint encoding for u32 streams
+}
+
+#[inline]
+fn encode_varint_u64(mut value: u64, out: &mut Vec<u8>)
+{
+    while value >= 0x80 {
+        out.push(((value & 0x7f) as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+#[inline]
+fn decode_varint_u64(input: &[u8], cursor: &mut usize) -> std::io::Result<u64>
+{
+    let mut value = 0u64;
+    let mut shift = 0u32;
+
+    loop {
+        if *cursor >= input.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated varint",
+            ));
+        }
+
+        let byte = input[*cursor];
+        *cursor += 1;
+
+        if shift >= 63 && byte & 0x80 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "varint overflow",
+            ));
+        }
+
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+#[inline]
+fn zigzag_encode_i64(value: i64) -> u64
+{
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode_u64(value: u64) -> i64
+{
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+fn compress_rle(input: &[u8]) -> Vec<u8>
+{
+    if input.is_empty() {
+        return Vec::new();
+    }
+
+    let mut output = Vec::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let mut run_len = 1usize;
+        while pos + run_len < input.len()
+            && input[pos + run_len] == input[pos]
+            && run_len < 128
+        {
+            run_len += 1;
+        }
+
+        // Prefer RLE for runs of 4+ bytes.
+        if run_len >= 4 {
+            let mut remaining = run_len;
+            while remaining > 0 {
+                let chunk = remaining.min(128);
+                output.push(0x80 | (chunk - 1) as u8);
+                output.push(input[pos]);
+                remaining -= chunk;
+            }
+            pos += run_len;
+            continue;
+        }
+
+        let mut literal_len = run_len;
+        pos += run_len;
+
+        while pos < input.len() && literal_len < 128 {
+            let mut next_run_len = 1usize;
+            while pos + next_run_len < input.len()
+                && input[pos + next_run_len] == input[pos]
+                && next_run_len < 128
+            {
+                next_run_len += 1;
+            }
+            if next_run_len >= 4 {
+                break;
+            }
+            literal_len += next_run_len;
+            pos += next_run_len;
+        }
+
+        let mut written = 0usize;
+        while written < literal_len {
+            let chunk = (literal_len - written).min(128);
+            output.push((chunk - 1) as u8);
+            output.extend_from_slice(
+                &input[pos - literal_len + written
+                    ..pos - literal_len + written + chunk],
+            );
+            written += chunk;
+        }
+    }
+
+    output
+}
+
+fn decompress_rle(input: &[u8]) -> std::io::Result<Vec<u8>>
+{
+    let mut output = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let header = input[pos];
+        pos += 1;
+        let len = (header as usize & 0x7f) + 1;
+
+        if header & 0x80 == 0 {
+            if pos + len > input.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated RLE literal block",
+                ));
+            }
+
+            output.extend_from_slice(&input[pos..pos + len]);
+            pos += len;
+        } else {
+            if pos >= input.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated RLE run block",
+                ));
+            }
+
+            let byte = input[pos];
+            pos += 1;
+            output.extend(std::iter::repeat(byte).take(len));
+        }
+    }
+
+    Ok(output)
+}
+
+fn compress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
+{
+    if !input.len().is_multiple_of(4) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DeltaU32 input length is not a multiple of 4",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    if input.is_empty() {
+        return Ok(out);
+    }
+
+    let mut first_value = [0u8; 4];
+    first_value.copy_from_slice(&input[0..4]);
+    let first = u32::from_le_bytes(first_value) as i64;
+    encode_varint_u64(first as u64, &mut out);
+
+    let mut previous = first;
+    let mut idx = 4usize;
+    while idx < input.len() {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&input[idx..idx + 4]);
+        let current = u32::from_le_bytes(bytes) as i64;
+        let delta = current - previous;
+        encode_varint_u64(zigzag_encode_i64(delta), &mut out);
+        previous = current;
+        idx += 4;
+    }
+
+    Ok(out)
+}
+
+fn decompress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
+{
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+
+    let first = decode_varint_u64(input, &mut cursor)?;
+    if first > u32::MAX as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DeltaU32 first value exceeds u32",
+        ));
+    }
+    let mut previous = first as i64;
+    out.extend_from_slice(&(first as u32).to_le_bytes());
+
+    while cursor < input.len() {
+        let delta = zigzag_decode_u64(decode_varint_u64(input, &mut cursor)?);
+        let current = previous.checked_add(delta).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DeltaU32 overflow while reconstructing stream",
+            )
+        })?;
+        if !(0..=u32::MAX as i64).contains(&current) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DeltaU32 value out of range",
+            ));
+        }
+        previous = current;
+        out.extend_from_slice(&(current as u32).to_le_bytes());
+    }
+
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -238,13 +467,8 @@ impl CompressionConfig
 
                 Ok(output)
             }
-            _ => {
-                // Todo: implement others.
-                panic!(
-                    "Unsupported compression type: {:?}",
-                    self.compression_type
-                );
-            }
+            CompressionType::RLE => Ok(compress_rle(bytes)),
+            CompressionType::DeltaU32 => compress_delta_u32(bytes),
         }
     }
 
@@ -302,12 +526,8 @@ impl CompressionConfig
                 decompressor.decompress(bytes, &mut output).unwrap();
                 Ok(output)
             }
-            _ => {
-                panic!(
-                    "Unsupported compression type: {:?}",
-                    self.compression_type
-                );
-            }
+            CompressionType::RLE => decompress_rle(bytes),
+            CompressionType::DeltaU32 => decompress_delta_u32(bytes),
         }
     }
 }
@@ -325,7 +545,8 @@ impl CompressionType
             CompressionType::XZ => 6,
             CompressionType::BROTLI => 9,
             CompressionType::BZIP2 => 6,
-            _ => panic!("Unsupported compression type"),
+            CompressionType::RLE => 0,
+            CompressionType::DeltaU32 => 0,
         }
     }
 
@@ -340,7 +561,8 @@ impl CompressionType
             CompressionType::XZ => (0, 9),
             CompressionType::BROTLI => (0, 11),
             CompressionType::BZIP2 => (0, 9),
-            _ => panic!("Unsupported compression type"),
+            CompressionType::RLE => (0, 0),
+            CompressionType::DeltaU32 => (0, 0),
         }
     }
 }
@@ -741,10 +963,11 @@ fn compression_worker(
 
                         output
                     }
-                    _ => panic!(
-                        "Unsupported compression type: {:?}",
-                        work.compression_config.compression_type
-                    ),
+                    CompressionType::RLE => compress_rle(&work.input),
+                    CompressionType::DeltaU32 => {
+                        compress_delta_u32(&work.input)
+                            .expect("Unable to compress with DeltaU32")
+                    }
                 };
 
                 let output_block = OutputBlock {
@@ -794,5 +1017,46 @@ mod tests
             compression_config.with_compression_type(CompressionType::BROTLI);
         let compression_config = compression_config.with_compression_level(12);
         assert_eq!(compression_config.compression_level, 11);
+    }
+
+    #[test]
+    pub fn roundtrip_rle()
+    {
+        let input = vec![
+            1u8, 1, 1, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8,
+            9,
+        ];
+        let compressed = compress_rle(&input);
+        let decoded = decompress_rle(&compressed).expect("RLE decode failed");
+        assert_eq!(decoded, input);
+
+        let ascii_data =
+            b"ACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTN".to_vec();
+        let compressed = compress_rle(&ascii_data);
+        let decoded = decompress_rle(&compressed).expect("RLE decode failed");
+        assert_eq!(decoded, ascii_data);
+    }
+
+    #[test]
+    pub fn roundtrip_delta_u32()
+    {
+        let input: Vec<u8> =
+            vec![10u32, 11, 15, 14, 22, 22, 19, 1000, 2_000_000]
+                .into_iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+
+        let compressed =
+            compress_delta_u32(&input).expect("DeltaU32 compress failed");
+        let decoded =
+            decompress_delta_u32(&compressed).expect("DeltaU32 decode failed");
+        assert_eq!(decoded, input);
+
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::DeltaU32);
+        let roundtrip = config
+            .decompress(&config.compress(&input).unwrap())
+            .expect("DeltaU32 config roundtrip failed");
+        assert_eq!(roundtrip, input);
     }
 }

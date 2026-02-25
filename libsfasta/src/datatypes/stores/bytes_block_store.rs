@@ -86,8 +86,8 @@ fn compression_type_to_code(compression_type: CompressionType) -> u8
         CompressionType::XZ => 5,
         CompressionType::BROTLI => 6,
         CompressionType::BZIP2 => 7,
-        CompressionType::BIT2 => 8,
-        CompressionType::BIT4 => 9,
+        CompressionType::RLE => 8,
+        CompressionType::DeltaU32 => 9,
         _ => 255,
     }
 }
@@ -104,8 +104,8 @@ fn compression_type_from_code(code: u8) -> Option<CompressionType>
         5 => Some(CompressionType::XZ),
         6 => Some(CompressionType::BROTLI),
         7 => Some(CompressionType::BZIP2),
-        8 => Some(CompressionType::BIT2),
-        9 => Some(CompressionType::BIT4),
+        8 => Some(CompressionType::RLE),
+        9 => Some(CompressionType::DeltaU32),
         _ => None,
     }
 }

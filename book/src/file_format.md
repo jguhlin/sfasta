@@ -166,8 +166,8 @@ pub enum CompressionType
     XZ,     // Implemented, 6 is default ratio
     BROTLI, // Implemented, 6 is default
     BZIP2,  // Implemented
-    BIT2,   // Not implemented
-    BIT4,   // Not implemented
+    RLE,    // Basic byte run-length encoding
+    DeltaU32, // Delta + varint for u32 streams
 }
 ```
 
