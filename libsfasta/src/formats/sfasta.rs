@@ -31,6 +31,7 @@ struct IdIndexPageIndex
 {
     page_id: u64,
     is_leaf: bool,
+    front_coded_leaf: bool,
     byte_offset: u64,
     byte_len: usize,
 }
@@ -138,9 +139,12 @@ impl IdIndex
                 return None;
             }
 
-            let Ok(frame) =
-                Self::decode_id_page(page_id, page_meta.is_leaf, &bytes)
-            else {
+            let Ok(frame) = Self::decode_id_page(
+                page_id,
+                page_meta.is_leaf,
+                page_meta.front_coded_leaf,
+                &bytes,
+            ) else {
                 return None;
             };
             cached_frames.insert(page_id, frame.clone());
@@ -156,10 +160,16 @@ impl IdIndex
     fn decode_id_page(
         page_id: u64,
         is_leaf_hint: bool,
+        front_coded_leaf: bool,
         bytes: &[u8],
     ) -> io::Result<sfasta_index::SearchFrame<Vec<u8>, u32>>
     {
         if is_leaf_hint {
+            if front_coded_leaf {
+                return sfasta_index::SearchFrame::from_front_coded_leaf(
+                    page_id, bytes,
+                );
+            }
             return sfasta_index::SearchFrame::from_bincode_leaf(
                 page_id, bytes,
             );
@@ -188,7 +198,8 @@ impl IdIndex
         let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(
             Self::ID_INDEX_ORDER,
             Self::ID_INDEX_BRANCH_FACTOR,
-        );
+        )
+        .with_front_coded_string_u32_leaves();
         let mut prev: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
@@ -271,6 +282,7 @@ impl IdIndex
                     Ok(IdIndexPageIndex {
                         page_id: page.page_id,
                         is_leaf: page.is_leaf,
+                        front_coded_leaf: page.front_coded_leaf,
                         byte_offset: page.byte_offset,
                         byte_len,
                     })

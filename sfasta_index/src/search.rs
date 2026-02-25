@@ -41,6 +41,7 @@
 //! # }
 //! # let _ = example();
 //! ```
+use crate::codec::FrontCodedStringU32PageDecoder;
 use bincode::{config, decode_from_std_read, Decode};
 use std::io;
 
@@ -220,6 +221,38 @@ where
     }
 }
 
+impl SearchFrame<Vec<u8>, u32>
+{
+    pub fn from_front_coded_leaf(page_id: u64, bytes: &[u8])
+        -> io::Result<Self>
+    {
+        if bytes.first().copied() != Some(0x46) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected front-coded leaf page tag",
+            ));
+        }
+
+        let mut decoder = FrontCodedStringU32PageDecoder::new(&bytes[1..])
+            .map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+            })?;
+
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+
+        while let Some(item) = decoder.next() {
+            let (key, value) = item.map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+            })?;
+            keys.push(key.into_bytes());
+            values.push(value);
+        }
+
+        Ok(Self::leaf(page_id, keys, values))
+    }
+}
+
 #[derive(Debug)]
 pub struct SearchCursor<K, V>
 {
@@ -350,6 +383,7 @@ impl<K, V> SearchCursor<K, V>
 mod tests
 {
     use super::*;
+    use crate::codec::encode_front_coded_string_u32;
     use futures::executor::block_on;
 
     #[test]
@@ -437,15 +471,35 @@ mod tests
         let result = block_on(async {
             let mut state = cursor.start_search(10, root.page_id);
             while let SearchState::NeedPage(page_id) = state {
-                state = cursor
-                    .resume(
-                        fetch_page(page_id, root.clone(), left.clone(), right.clone())
-                            .await,
-                    );
+                state = cursor.resume(
+                    fetch_page(
+                        page_id,
+                        root.clone(),
+                        left.clone(),
+                        right.clone(),
+                    )
+                    .await,
+                );
             }
             state
         });
 
         assert!(matches!(result, SearchState::Found(201)));
+    }
+
+    #[test]
+    fn search_state_machine_finds_front_coded_leaf_value()
+    {
+        let mut bytes = vec![0x46];
+        bytes.extend(
+            encode_front_coded_string_u32(vec![("aa", 10u32), ("ab", 20u32)])
+                .unwrap(),
+        );
+        let frame = SearchFrame::from_front_coded_leaf(1, &bytes).unwrap();
+
+        let mut cursor = SearchCursor::<Vec<u8>, u32>::new();
+        let _state = cursor.start_search(b"ab".to_vec(), frame.page_id);
+        let state = cursor.resume(frame);
+        assert!(matches!(state, SearchState::Found(20)));
     }
 }

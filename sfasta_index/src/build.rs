@@ -1,3 +1,4 @@
+use crate::codec::encode_front_coded_string_u32;
 use bincode::{config, encode_into_std_write, Encode};
 use std::{
     cmp::Ordering,
@@ -39,8 +40,17 @@ pub struct BPlusPageMeta
     pub level: u32,
     pub page_id: u64,
     pub is_leaf: bool,
+    pub front_coded_leaf: bool,
     pub byte_offset: u64,
     pub byte_len: u64,
+}
+
+enum LeafSerializer<K, V>
+{
+    Bincode,
+    FrontCodedStringU32(
+        Box<dyn Fn(&[K], &[V]) -> io::Result<Vec<u8>> + 'static>,
+    ),
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +106,6 @@ impl<K: Clone, V> ActiveLevel<K, V>
     }
 }
 
-#[derive(Debug)]
 pub struct BPlusTreeBuilder<K, V>
 where
     K: Ord + Clone + Encode + 'static,
@@ -109,6 +118,8 @@ where
     levels: Vec<ActiveLevel<K, V>>,
     page_id_next: u64,
     stored_pages: Vec<StoredPage>,
+    leaf_serializer: LeafSerializer<K, V>,
+    front_coded_leaves: bool,
     finished: bool,
     meta: Option<BPlusTreeMeta>,
     duplicate_policy: DuplicatePolicy,
@@ -132,6 +143,8 @@ where
             levels: vec![ActiveLevel::default()],
             page_id_next: 0,
             stored_pages: Vec::new(),
+            leaf_serializer: LeafSerializer::Bincode,
+            front_coded_leaves: false,
             finished: false,
             meta: None,
             duplicate_policy: DuplicatePolicy::Allow,
@@ -146,6 +159,35 @@ where
     pub fn with_duplicate_policy(mut self, policy: DuplicatePolicy) -> Self
     {
         self.duplicate_policy = policy;
+        self
+    }
+
+    pub fn with_front_coded_string_u32_leaves(mut self) -> Self
+    where
+        K: AsRef<[u8]>,
+        V: Into<u32> + Copy,
+    {
+        let serializer = move |keys: &[K], values: &[V]| {
+            if keys.len() != values.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "leaf key/value length mismatch",
+                ));
+            }
+
+            let mut pairs = Vec::with_capacity(keys.len());
+            for (key, value) in keys.iter().zip(values.iter()) {
+                pairs.push((key.as_ref().to_vec(), (*value).into()));
+            }
+
+            let mut buf = encode_front_coded_string_u32(pairs)?;
+            buf.insert(0, 0x46);
+            Ok(buf)
+        };
+
+        self.leaf_serializer =
+            LeafSerializer::FrontCodedStringU32(Box::new(serializer));
+        self.front_coded_leaves = true;
         self
     }
 
@@ -338,6 +380,7 @@ where
                 page.level,
                 page.page_id,
                 page.is_leaf,
+                self.front_coded_leaves && page.is_leaf,
                 current_data_offset,
                 byte_len,
             ));
@@ -407,13 +450,24 @@ where
         out.write_all(&u64::from(meta.pages_sorted_by_id).to_le_bytes())?;
         out.write_all(&u64::from(meta.page_ids_contiguous).to_le_bytes())?;
 
-        for (level, page_id, is_leaf, byte_offset, byte_len) in page_dirs {
+        for (
+            level,
+            page_id,
+            is_leaf,
+            front_coded_leaf,
+            byte_offset,
+            byte_len,
+        ) in page_dirs
+        {
             out.write_all(&level.to_le_bytes())?;
             out.write_all(&0u32.to_le_bytes())?;
             out.write_all(&page_id.to_le_bytes())?;
             let mut flags = 0u64;
             if is_leaf {
                 flags |= 1u64;
+                if front_coded_leaf {
+                    flags |= 2u64;
+                }
             }
             out.write_all(&flags.to_le_bytes())?;
             out.write_all(&byte_offset.to_le_bytes())?;
@@ -556,7 +610,7 @@ where
                         "invalid leaf state",
                     )
                 })?;
-                let bytes = Self::serialize_leaf(&keys, &values)?;
+                let bytes = self.serialize_leaf(&keys, &values)?;
                 keys.clear();
                 values.clear();
                 self.levels[level] = ActiveLevel::Leaf {
@@ -666,7 +720,26 @@ where
         Ok(page_id)
     }
 
-    fn serialize_leaf(keys: &[K], values: &[V]) -> io::Result<Vec<u8>>
+    fn serialize_leaf(&self, keys: &[K], values: &[V]) -> io::Result<Vec<u8>>
+    where
+        K: Encode,
+        V: Encode,
+    {
+        match &self.leaf_serializer {
+            LeafSerializer::Bincode => {
+                self.serialize_leaf_bincode(keys, values)
+            }
+            LeafSerializer::FrontCodedStringU32(serialize_fn) => {
+                (serialize_fn)(keys, values)
+            }
+        }
+    }
+
+    fn serialize_leaf_bincode(
+        &self,
+        keys: &[K],
+        values: &[V],
+    ) -> io::Result<Vec<u8>>
     where
         K: Encode,
         V: Encode,
@@ -905,6 +978,7 @@ impl BPlusTreeMeta
                 level,
                 page_id,
                 is_leaf: (flags & 1) != 0,
+                front_coded_leaf: (flags & 2) != 0,
                 byte_offset,
                 byte_len,
             });
@@ -930,6 +1004,8 @@ impl BPlusTreeMeta
 mod tests
 {
     use super::*;
+    use crate::SearchFrame;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
 
     #[test]
     fn bplus_tree_builder_allows_equal_keys()
@@ -967,5 +1043,41 @@ mod tests
         assert!(meta.pages_sorted_by_id);
         assert!(meta.page_ids_contiguous);
         assert!(meta.root_page < 11);
+    }
+
+    #[test]
+    fn bplus_tree_builder_front_coded_leaf_payload_is_marked()
+    {
+        let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(4, 4)
+            .with_front_coded_string_u32_leaves();
+        builder
+            .append_sorted_batch(vec![
+                (b"chr1".to_vec(), 10u32),
+                (b"chr2".to_vec(), 20u32),
+            ])
+            .unwrap();
+
+        let mut out = Cursor::new(Vec::new());
+        let start = builder.write_to_buffer(&mut out).unwrap();
+
+        out.rewind().unwrap();
+        let (_, pages) =
+            BPlusTreeMeta::decode_from_reader(&mut out, start).unwrap();
+
+        assert!(pages
+            .iter()
+            .any(|page| page.is_leaf && page.front_coded_leaf));
+        let leaf = pages.iter().find(|page| page.is_leaf).unwrap();
+        assert!(leaf.front_coded_leaf);
+
+        out.seek(SeekFrom::Start(leaf.byte_offset)).unwrap();
+        let mut bytes = vec![0u8; leaf.byte_len as usize];
+        out.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes.first().copied(), Some(0x46));
+
+        let frame =
+            SearchFrame::from_front_coded_leaf(leaf.page_id, &bytes).unwrap();
+        assert_eq!(frame.keys, vec![b"chr1".to_vec(), b"chr2".to_vec()]);
+        assert_eq!(frame.values, vec![10u32, 20u32]);
     }
 }

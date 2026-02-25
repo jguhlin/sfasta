@@ -64,7 +64,7 @@
 - [x] 5. Front-coded string pages
   - [x] `encode_front_coded_string_u32` in `sfasta_index/src/codec.rs`.
   - [x] `FrontCodedStringU32PageDecoder` with iterator semantics.
-  - [ ] Evaluate whether front-coding is wired into B+ leaf payload in `IdIndex` decode path.
+  - [x] Front-coding is wired into ID leaf payload in `IdIndex` decode path.
   - [ ] Add optional restart-point acceleration if leaf pages exceed scanning comfort.
 
 - [x] 6. External sort for ID pairs
