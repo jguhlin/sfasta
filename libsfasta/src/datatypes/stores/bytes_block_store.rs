@@ -18,6 +18,168 @@ use sfasta_index::{
     paged_array::{PagedArray, PagedArrayBuilder},
 };
 
+const BYTES_BLOCK_STORE_HEADER_VERSION: u16 = 1;
+
+#[inline]
+fn write_u16_le<W: Write>(out_buf: &mut W, value: u16)
+{
+    out_buf.write_all(&value.to_le_bytes()).unwrap();
+}
+
+#[inline]
+fn write_u32_le<W: Write>(out_buf: &mut W, value: u32)
+{
+    out_buf.write_all(&value.to_le_bytes()).unwrap();
+}
+
+#[inline]
+fn write_u64_le<W: Write>(out_buf: &mut W, value: u64)
+{
+    out_buf.write_all(&value.to_le_bytes()).unwrap();
+}
+
+#[inline]
+fn write_i8<W: Write>(out_buf: &mut W, value: i8)
+{
+    out_buf.write_all(&value.to_le_bytes()).unwrap();
+}
+
+#[inline]
+fn write_u8<W: Write>(out_buf: &mut W, value: u8)
+{
+    out_buf.write_all(&[value]).unwrap();
+}
+
+#[inline]
+fn read_u16_le<R: Read>(in_buf: &mut R) -> std::io::Result<u16>
+{
+    let mut buf = [0u8; 2];
+    in_buf.read_exact(&mut buf)?;
+    Ok(u16::from_le_bytes(buf))
+}
+
+#[inline]
+fn read_u32_le<R: Read>(in_buf: &mut R) -> std::io::Result<u32>
+{
+    let mut buf = [0u8; 4];
+    in_buf.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+#[inline]
+fn read_u64_le<R: Read>(in_buf: &mut R) -> std::io::Result<u64>
+{
+    let mut buf = [0u8; 8];
+    in_buf.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+#[inline]
+fn read_u8<R: Read>(in_buf: &mut R) -> std::io::Result<u8>
+{
+    let mut buf = [0u8; 1];
+    in_buf.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+#[inline]
+fn read_i8<R: Read>(in_buf: &mut R) -> std::io::Result<i8>
+{
+    let mut buf = [0u8; 1];
+    in_buf.read_exact(&mut buf)?;
+    Ok(i8::from_le_bytes(buf))
+}
+
+#[inline]
+fn compression_type_to_code(compression_type: CompressionType) -> u8
+{
+    match compression_type {
+        CompressionType::NONE => 0,
+        CompressionType::ZSTD => 1,
+        CompressionType::LZ4 => 2,
+        CompressionType::SNAPPY => 3,
+        CompressionType::GZIP => 4,
+        CompressionType::XZ => 5,
+        CompressionType::BROTLI => 6,
+        CompressionType::BZIP2 => 7,
+        CompressionType::BIT2 => 8,
+        CompressionType::BIT4 => 9,
+        _ => 255,
+    }
+}
+
+#[inline]
+fn compression_type_from_code(code: u8) -> Option<CompressionType>
+{
+    match code {
+        0 => Some(CompressionType::NONE),
+        1 => Some(CompressionType::ZSTD),
+        2 => Some(CompressionType::LZ4),
+        3 => Some(CompressionType::SNAPPY),
+        4 => Some(CompressionType::GZIP),
+        5 => Some(CompressionType::XZ),
+        6 => Some(CompressionType::BROTLI),
+        7 => Some(CompressionType::BZIP2),
+        8 => Some(CompressionType::BIT2),
+        9 => Some(CompressionType::BIT4),
+        _ => None,
+    }
+}
+
+#[inline]
+fn write_compression_config<W: Write>(
+    mut out_buf: &mut W,
+    config: &CompressionConfig,
+)
+{
+    write_u8(
+        &mut out_buf,
+        compression_type_to_code(config.compression_type),
+    );
+    write_i8(&mut out_buf, config.compression_level);
+
+    match &config.compression_dict {
+        Some(v) => {
+            write_u32_le(&mut out_buf, v.len() as u32);
+            out_buf.write_all(v).unwrap();
+        }
+        None => {
+            write_u32_le(&mut out_buf, 0);
+        }
+    }
+}
+
+#[inline]
+fn read_compression_config<R: Read>(
+    in_buf: &mut R,
+) -> std::io::Result<CompressionConfig>
+{
+    let compression_type = compression_type_from_code(read_u8(in_buf)?).ok_or(
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unknown compression type",
+        ),
+    )?;
+
+    let compression_level = read_i8(in_buf)?;
+
+    let compression_dict_len = read_u32_le(in_buf)? as usize;
+    let mut compression_dict = vec![0u8; compression_dict_len];
+    if compression_dict_len > 0 {
+        in_buf.read_exact(&mut compression_dict)?;
+    }
+
+    Ok(CompressionConfig {
+        compression_type,
+        compression_level,
+        compression_dict: if compression_dict_len > 0 {
+            Some(compression_dict)
+        } else {
+            None
+        },
+    })
+}
+
 // Implement some custom errors to return
 #[derive(Debug)]
 pub enum BlockStoreError
@@ -373,34 +535,14 @@ impl BytesBlockStoreBuilder
     where
         W: Write + Seek,
     {
-        let bincode_config =
-            bincode::config::standard().with_variable_int_encoding();
-
         out_buf.seek(SeekFrom::Start(pos)).unwrap();
-
-        // Write the compression configuration
-        bincode::encode_into_std_write(
+        write_u16_le(&mut out_buf, BYTES_BLOCK_STORE_HEADER_VERSION);
+        write_compression_config(
+            &mut out_buf,
             self.compression_config.as_ref(),
-            &mut out_buf,
-            bincode_config,
-        )
-        .unwrap();
-
-        // Write the location of the block locations
-        bincode::encode_into_std_write(
-            self.block_locations_pos,
-            &mut out_buf,
-            bincode_config,
-        )
-        .unwrap();
-
-        // Write out the block size
-        bincode::encode_into_std_write(
-            self.block_size,
-            &mut out_buf,
-            bincode_config,
-        )
-        .unwrap();
+        );
+        write_u64_le(&mut out_buf, self.block_locations_pos);
+        write_u32_le(&mut out_buf, self.block_size);
     }
 
     /// Writes the locations of each block. This is used for finding
@@ -513,25 +655,20 @@ impl BytesBlockStore
     ) where
         R: Read + Seek + Send + Sync,
     {
-        let bincode_config_fixed = bincode::config::standard()
-            .with_fixed_int_encoding()
-            .with_limit::<{ 256 * 1024 * 1024 }>(); // 256 MB is max limit TODO: Enforce elsewhere too
-
         let block_location =
             self.block_locations.lookup(block as u64).unwrap().offset();
 
         in_buf.seek(SeekFrom::Start(block_location)).unwrap();
-        let compressed_block: Vec<u8> =
-            bincode::decode_from_std_read(&mut in_buf, bincode_config_fixed)
-                .unwrap();
+        let compressed_len = read_u32_le(&mut in_buf).unwrap() as usize;
+        let mut compressed_block = vec![0u8; compressed_len];
+        in_buf.read_exact(&mut compressed_block).unwrap();
 
-        // todo unnecessary allocations, also should be async
-        // Copy this Vec<u8> into the buffer
-        // Lengths may be different
         let decompressed = self
             .compression_config
             .decompress(&compressed_block)
             .unwrap();
+
+        debug_assert!(decompressed.len() <= buffer.len());
 
         buffer[..decompressed.len()].copy_from_slice(&decompressed);
     }
@@ -611,18 +748,21 @@ impl BytesBlockStore
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
-        let bincode_config = bincode::config::standard()
-            .with_variable_int_encoding()
-            .with_limit::<8192>();
-
         in_buf.seek(SeekFrom::Start(starting_pos)).unwrap();
-        let (compression_config, block_locations_pos, block_size) =
-            match bincode::decode_from_std_read(&mut in_buf, bincode_config) {
-                Ok(x) => x,
-                Err(e) => {
-                    return Err(format!("Error decoding block store: {e}"));
-                }
-            };
+        let version = read_u16_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding block store version: {e}"))?;
+        if version != BYTES_BLOCK_STORE_HEADER_VERSION {
+            return Err(format!(
+                "Unsupported block store header version: {version}"
+            ));
+        }
+
+        let compression_config = read_compression_config(&mut in_buf)
+            .map_err(|e| format!("Error decoding compression config: {e}"))?;
+        let block_locations_pos = read_u64_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding block location: {e}"))?;
+        let block_size = read_u32_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding block size: {e}"))?;
 
         // assert!(block_locations_pos > 0);
 

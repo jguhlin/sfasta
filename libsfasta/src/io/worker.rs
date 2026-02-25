@@ -98,8 +98,6 @@ fn worker<W>(
 ) where
     W: Write + Seek + Send + Sync + Seek,
 {
-    let bincode_config = bincode::config::standard().with_fixed_int_encoding();
-
     // Hold the mutex for the entire duration
     let output = Arc::clone(&output_buffer);
     let mut output = output.lock().unwrap();
@@ -119,12 +117,11 @@ fn worker<W>(
             output_buffer.iter().enumerate().for_each(|(i, x)| {
                 let loc = &output_locs[i];
                 loc.store(output.stream_position().unwrap(), Ordering::Relaxed);
-                bincode::encode_into_std_write(
-                    &x,
-                    &mut *output,
-                    bincode_config,
-                )
-                .unwrap();
+                let x_len = x.len() as u32;
+                output
+                    .write_all(&x_len.to_le_bytes())
+                    .expect("Unable to write compressed block length");
+                output.write_all(x).expect("Unable to write block bytes");
             });
 
             output_buffer.clear();
@@ -170,6 +167,6 @@ mod tests
 
         let output_buffer = worker.into_inner();
         let output_buffer = output_buffer.into_inner();
-        assert_eq!(output_buffer, vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]);
+        assert_eq!(output_buffer, vec![3, 0, 0, 0, 1, 2, 3]);
     }
 }

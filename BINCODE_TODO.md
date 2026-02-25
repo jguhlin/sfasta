@@ -1,23 +1,23 @@
 # Bincode Hand-Roll TODO
 
 ## Status: Completed
-- `sfasta_index` page codecs are now manual LE encoders/decoders for hot paths:
+- [x] `sfasta_index` page codecs are now manual LE encoders/decoders for hot paths:
   - `sfasta_index/src/build.rs` (`BPlusTreeBuilder` serialization)
   - `sfasta_index/src/search.rs` (`SearchFrame::from_leaf_page` / `from_internal_page`)
-- `libsfasta` now calls the above manual decoders in index lookup:
+- [x] `libsfasta` now calls the above manual decoders in index lookup:
   - `libsfasta/src/formats/sfasta.rs`
-- `sfasta_index` no longer depends on bincode directly and uses local patched bincode only via workspace resolution.
+- [x] `sfasta_index` no longer depends on bincode directly and uses local patched bincode only via workspace resolution.
 
 ## Places to avoid serde/bincode and hand-roll (high priority)
 ### 1) `libsfasta/src/datatypes/stores/bytes_block_store.rs`
-- `write_header`:
-  - currently writes `compression_config`, `block_locations_pos`, `block_size` via bincode.
-  - this is per-file header and should become fixed-layout LE writes for deterministic bytes.
-- `get_block_uncached`:
-  - currently reads compressed block bytes via `bincode::decode_from_std_read`.
-  - this is in the read hot path for sequence access; replace with fixed prefix+payload format (e.g. `u64 len + raw payload`).
-- `from_buffer`:
-  - currently decodes header via bincode; should parse the header via fixed LE fields for symmetry.
+- [x] `write_header`:
+  - now writes `compression_config`, `block_locations_pos`, `block_size` as fixed-layout LE fields.
+- [x] `get_block_uncached`:
+  - now reads block payload as fixed `[u32 compressed_len][compressed_bytes]`.
+- [x] `from_buffer`:
+  - now parses header via fixed LE fields and explicit `CompressionType` code.
+- [x] `libsfasta/src/io/worker.rs`
+  - now writes block payloads in the matching `[u32 len][bytes]` layout.
 
 ### 2) `libsfasta/src/conversion.rs`
 - `IdIndexBuildInputBuilder::flush_run`:
