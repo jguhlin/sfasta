@@ -167,6 +167,7 @@ pub enum CompressionType
     BROTLI, // Implemented, 6 is default
     BZIP2,  // Implemented
     RLE,    // Basic byte run-length encoding
+    OpenZL, // OpenZL serial typed-compression graph
     DeltaU32, // Delta + varint for u32 streams
 }
 ```

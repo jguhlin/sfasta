@@ -141,6 +141,10 @@ enum Commands
         #[clap(long)]
         bzip2: bool,
 
+        /// OpenZL compression for all
+        #[clap(long)]
+        openzl: bool,
+
         /// Disable compression
         #[clap(long)]
         nocompression: bool,
@@ -217,6 +221,7 @@ fn main()
             snappy,
             gzip,
             bzip2,
+            openzl,
             nocompression,
             level,
             dict,
@@ -241,6 +246,7 @@ fn main()
             snappy,
             gzip,
             bzip2,
+            openzl,
             nocompression,
             level,
             dict,
@@ -596,6 +602,7 @@ fn convert(
     snappy: bool,
     gzip: bool,
     bzip2: bool,
+    openzl: bool,
     nocompression: bool,
     level: Option<i8>,
     dict: bool,
@@ -709,6 +716,13 @@ fn convert(
         compression_type = CompressionType::BZIP2;
         if compression_set {
             log::warn!("Multiple compression types specified -- Using Bzip2");
+        }
+        compression_set = true;
+    }
+    if openzl {
+        compression_type = CompressionType::OpenZL;
+        if compression_set {
+            log::warn!("Multiple compression types specified -- Using OpenZL");
         }
         compression_set = true;
     }

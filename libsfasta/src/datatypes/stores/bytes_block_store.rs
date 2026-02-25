@@ -88,6 +88,7 @@ fn compression_type_to_code(compression_type: CompressionType) -> u8
         CompressionType::BZIP2 => 7,
         CompressionType::RLE => 8,
         CompressionType::DeltaU32 => 9,
+        CompressionType::OpenZL => 10,
         _ => 255,
     }
 }
@@ -106,6 +107,7 @@ fn compression_type_from_code(code: u8) -> Option<CompressionType>
         7 => Some(CompressionType::BZIP2),
         8 => Some(CompressionType::RLE),
         9 => Some(CompressionType::DeltaU32),
+        10 => Some(CompressionType::OpenZL),
         _ => None,
     }
 }

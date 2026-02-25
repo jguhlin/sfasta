@@ -539,7 +539,8 @@ fn compression_type_code(compression_type: CompressionType) -> u8
         CompressionType::BZIP2 => 7,
         CompressionType::RLE => 8,
         CompressionType::DeltaU32 => 9,
-        CompressionType::NONE => 10,
+        CompressionType::OpenZL => 10,
+        CompressionType::NONE => 11,
         _ => 0,
     }
 }
@@ -556,7 +557,8 @@ fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
         7 => Ok(CompressionType::BZIP2),
         8 => Ok(CompressionType::RLE),
         9 => Ok(CompressionType::DeltaU32),
-        10 => Ok(CompressionType::NONE),
+        10 => Ok(CompressionType::OpenZL),
+        11 => Ok(CompressionType::NONE),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported paged array compression type",

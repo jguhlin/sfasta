@@ -43,6 +43,10 @@ pco = "0.4.1"
 stream-vbyte = "0.4.1"
 futures = "0.3.31"
 
+[features]
+default = []
+openzl = ["compression/openzl"]
+
 [[bench]]
 name = "front_coded"
 harness = false

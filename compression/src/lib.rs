@@ -52,6 +52,7 @@ pub enum CompressionType
     XZ,       // Implemented, 6 is default ratio
     BROTLI,   // Implemented, 6 is default
     BZIP2,    // Implemented
+    OpenZL,   // OpenZL serial typed-compression graph
     RLE,      // Basic byte run-length encoding
     DeltaU32, // Delta + varint encoding for u32 streams
 }
@@ -467,6 +468,18 @@ impl CompressionConfig
 
                 Ok(output)
             }
+            #[cfg(feature = "openzl")]
+            CompressionType::OpenZL => rust_openzl::compress_serial(bytes)
+                .map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        err.to_string(),
+                    )
+                }),
+            #[cfg(not(feature = "openzl"))]
+            CompressionType::OpenZL => {
+                panic!("openzl compression requires the `openzl` feature");
+            }
             CompressionType::RLE => Ok(compress_rle(bytes)),
             CompressionType::DeltaU32 => compress_delta_u32(bytes),
         }
@@ -526,6 +539,18 @@ impl CompressionConfig
                 decompressor.decompress(bytes, &mut output).unwrap();
                 Ok(output)
             }
+            #[cfg(feature = "openzl")]
+            CompressionType::OpenZL => rust_openzl::decompress_serial(bytes)
+                .map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        err.to_string(),
+                    )
+                }),
+            #[cfg(not(feature = "openzl"))]
+            CompressionType::OpenZL => {
+                panic!("openzl compression requires the `openzl` feature");
+            }
             CompressionType::RLE => decompress_rle(bytes),
             CompressionType::DeltaU32 => decompress_delta_u32(bytes),
         }
@@ -545,6 +570,7 @@ impl CompressionType
             CompressionType::XZ => 6,
             CompressionType::BROTLI => 9,
             CompressionType::BZIP2 => 6,
+            CompressionType::OpenZL => 0,
             CompressionType::RLE => 0,
             CompressionType::DeltaU32 => 0,
         }
@@ -561,6 +587,7 @@ impl CompressionType
             CompressionType::XZ => (0, 9),
             CompressionType::BROTLI => (0, 11),
             CompressionType::BZIP2 => (0, 9),
+            CompressionType::OpenZL => (0, 0),
             CompressionType::RLE => (0, 0),
             CompressionType::DeltaU32 => (0, 0),
         }
@@ -963,6 +990,17 @@ fn compression_worker(
 
                         output
                     }
+                    #[cfg(feature = "openzl")]
+                    CompressionType::OpenZL => {
+                        rust_openzl::compress_serial(work.input.as_slice())
+                            .expect("Unable to compress with OpenZL")
+                    }
+                    #[cfg(not(feature = "openzl"))]
+                    CompressionType::OpenZL => {
+                        panic!(
+                            "openzl compression requires the `openzl` feature"
+                        )
+                    }
                     CompressionType::RLE => compress_rle(&work.input),
                     CompressionType::DeltaU32 => {
                         compress_delta_u32(&work.input)
@@ -1057,6 +1095,21 @@ mod tests
         let roundtrip = config
             .decompress(&config.compress(&input).unwrap())
             .expect("DeltaU32 config roundtrip failed");
+        assert_eq!(roundtrip, input);
+    }
+
+    #[cfg(feature = "openzl")]
+    #[test]
+    pub fn roundtrip_openzl()
+    {
+        let input = b"OpenZL is useful for typed data compression experiments."
+            .to_vec();
+
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::OpenZL);
+        let roundtrip = config
+            .decompress(&config.compress(&input).unwrap())
+            .expect("OpenZL config roundtrip failed");
         assert_eq!(roundtrip, input);
     }
 }

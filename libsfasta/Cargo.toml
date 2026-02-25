@@ -52,6 +52,10 @@ humansize = "2.1.3"
 serde_yml = "0.0.12"
 serde = { version = "1.0.199", features = ["derive", "serde_derive"] }
 
+[features]
+default = []
+openzl = ["compression/openzl"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 flate2 = { version = "1.0.28", features = ["rust_backend"], default-features = true }
