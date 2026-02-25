@@ -988,7 +988,7 @@ impl Converter
         };
 
         let end = out_buffer.stream_position().unwrap();
-        log::info!("Headers Fractal Tree Size: {}", formatter(end - start));
+        log::info!("Headers block index size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
         let mut ids = match ids.write_block_locations(&mut *out_buffer) {
@@ -999,7 +999,7 @@ impl Converter
             },
         };
         let end = out_buffer.stream_position().unwrap();
-        log::info!("IDs Fractal Tree Size: {}", formatter(end - start));
+        log::info!("IDs block index size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
         let mut masking = match masking.write_block_locations(&mut *out_buffer)
@@ -1011,7 +1011,7 @@ impl Converter
             },
         };
         let end = out_buffer.stream_position().unwrap();
-        log::info!("Masking Fractal Tree Size: {}", formatter(end - start));
+        log::info!("Masking block index size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
         let mut sequences =
@@ -1023,7 +1023,7 @@ impl Converter
                 },
             };
         let end = out_buffer.stream_position().unwrap();
-        log::info!("Sequences Fractal Tree Size: {}", formatter(end - start));
+        log::info!("Sequences block index size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
         let mut scores = match scores.write_block_locations(&mut *out_buffer) {
@@ -1034,7 +1034,7 @@ impl Converter
             },
         };
         let end = out_buffer.stream_position().unwrap();
-        log::info!("Scores Fractal Tree Size: {}", formatter(end - start));
+        log::info!("Scores block index size: {}", formatter(end - start));
 
         // Write the headers for each store...
         if headers.is_some() {

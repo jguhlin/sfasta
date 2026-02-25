@@ -1,9 +1,9 @@
 # SFASTA Index Migration TODO
 
 - [x] 0. Rename and normalize naming
-  - [x] Remove legacy `bulk_load_bplus_tree/` crate directory and keep only `sfasta_index/`.
+  - [x] Remove `bulk_load_bplus_tree/` crate directory and keep only `sfasta_index/`.
   - [x] Add `sfasta_index` to workspace members in `Cargo.toml`.
-  - [x] Update `libsfasta/Cargo.toml` dependency from `libfractaltree` index path to `sfasta_index`.
+  - [x] Update `libsfasta/Cargo.toml` dependency from old tree crate path to `sfasta_index`.
   - [x] Update imports and type references to `sfasta_index::...` only.
 
 - [x] 1. Fixed-width primitives
@@ -84,10 +84,10 @@
 - [x] 7. On-disk ID index in `libsfasta`
   - [x] `sfasta::find` now routes through `IdIndex::find_in_buffer` for B+ trees.
   - [x] `Sfasta::open` uses `IdIndex::from_buffer` and honors B+ magic header.
-  - [x] `IdIndex::from_buffer` supports both legacy sorted flat list and B+ magic format.
-  - [x] Replace legacy write path:
+  - [x] `IdIndex::from_buffer` expects B+ magic header and rejects unknown index formats.
+  - [x] Replace intermediate write path:
     - `IdIndex::write_sorted_pairs` now writes B+ tree format.
-    - `IdIndex::write_to_buffer` now routes legacy in-memory indices through B+ serialization.
+    - `IdIndex::write_to_buffer` now serializes in-memory indices directly into B+ pages.
     - `IdIndexBuildInputWriter` pipeline in conversion now emits B+ output directly.
 
 - [x] 8. Migrations and confidence

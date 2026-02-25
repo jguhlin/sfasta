@@ -5,7 +5,7 @@ Speed comes from assuming modern hardware, thus:
 * Multiple compression threads by default
 * Dedicated I/O Threads
 * Modern compression algorithms (ZSTD, as default)
-* Fractal Index
+* B+ index
 * Everything stored as sequence streams (like stored with like, for better compression)
 
 The goals are random-access speed by query or random, and smaller size. It supports other compression algorithms, which could be used for archival purposes (such as xz compression).

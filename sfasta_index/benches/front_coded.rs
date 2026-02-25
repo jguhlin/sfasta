@@ -34,7 +34,7 @@ fn front_coded_lookup_benchmarks(c: &mut Criterion)
     let miss = b"chr99_contig_99999999";
 
     group.bench_with_input(
-        BenchmarkId::new("plain_legacy", "front_coded"),
+        BenchmarkId::new("plain", "front_coded"),
         &plain,
         |b, payload| {
             b.iter(|| {

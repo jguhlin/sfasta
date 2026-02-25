@@ -4,7 +4,7 @@ version = "0.0.1"
 authors = ["Joseph Guhlin <joseph.guhlin@gmail.com>"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Compression functions for libsfasta, sfa, and FractalTree"
+description = "Compression functions for libsfasta and related index/store codecs"
 repository = "https://github.com/jguhlin/sfasta"
 
 [lib]

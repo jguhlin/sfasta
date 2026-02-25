@@ -149,7 +149,7 @@ impl CompressionConfig
         }
     }
 
-    /// Only used by FractalTree's....
+    /// Currently used by index/store block compression paths.
     /// need todo fix that
     pub fn compress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {

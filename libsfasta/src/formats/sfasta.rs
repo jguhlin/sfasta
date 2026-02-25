@@ -17,7 +17,7 @@ use crate::datatypes::*;
 #[derive(Debug, Clone)]
 enum IdIndexStorage
 {
-    Legacy(Vec<(Vec<u8>, u32)>),
+    Pending(Vec<(Vec<u8>, u32)>),
     OnDisk
     {
         root_page: u64,
@@ -288,7 +288,7 @@ impl Default for IdIndex
     fn default() -> Self
     {
         Self {
-            storage: IdIndexStorage::Legacy(Vec::new()),
+            storage: IdIndexStorage::Pending(Vec::new()),
         }
     }
 }
@@ -302,13 +302,13 @@ impl IdIndex
     pub fn from_records(entries: Vec<(Vec<u8>, u32)>) -> Self
     {
         Self {
-            storage: IdIndexStorage::Legacy(entries),
+            storage: IdIndexStorage::Pending(entries),
         }
     }
 
     pub fn sort_by_id(&mut self)
     {
-        if let IdIndexStorage::Legacy(entries) = &mut self.storage {
+        if let IdIndexStorage::Pending(entries) = &mut self.storage {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
         }
     }
@@ -316,7 +316,7 @@ impl IdIndex
     pub fn len(&self) -> usize
     {
         match &self.storage {
-            IdIndexStorage::Legacy(entries) => entries.len(),
+            IdIndexStorage::Pending(entries) => entries.len(),
             IdIndexStorage::OnDisk { entries, .. } => *entries,
         }
     }
@@ -324,7 +324,7 @@ impl IdIndex
     fn find_bytes(&self, key: &[u8]) -> Option<u32>
     {
         match &self.storage {
-            IdIndexStorage::Legacy(entries) => entries
+            IdIndexStorage::Pending(entries) => entries
                 .binary_search_by(|(id, _)| id.as_slice().cmp(key))
                 .ok()
                 .map(|idx| entries[idx].1),
@@ -497,7 +497,7 @@ impl IdIndex
         sorted.sort_by_id();
 
         match sorted.storage {
-            IdIndexStorage::Legacy(entries) => Self::write_sorted_pairs(
+            IdIndexStorage::Pending(entries) => Self::write_sorted_pairs(
                 out,
                 entries.len() as u64,
                 entries.into_iter(),
@@ -557,52 +557,7 @@ impl IdIndex
             });
         }
 
-        in_buf
-            .seek(SeekFrom::Start(pos))
-            .map_err(|x| format!("Unable to seek id index: {x}"))?;
-
-        let count = Self::read_u64_le(&mut in_buf)
-            .map_err(|x| format!("Unable to read id index count: {x}"))?;
-
-        let mut entries = Vec::with_capacity(
-            usize::try_from(count).map_err(|_| "id index too large")?,
-        );
-        for _ in 0..count {
-            let id_len = Self::read_u32_le(&mut in_buf).map_err(|x| {
-                format!("Unable to read id index key length: {x}")
-            })?;
-            let mut id = vec![
-                0u8;
-                usize::try_from(id_len).map_err(
-                    |_| "id index key length too large"
-                )?
-            ];
-            in_buf
-                .read_exact(&mut id)
-                .map_err(|x| format!("Unable to read id index key: {x}"))?;
-            let loc = Self::read_u32_le(&mut in_buf).map_err(|x| {
-                format!("Unable to read id index location: {x}")
-            })?;
-            entries.push((id, loc));
-        }
-
-        Ok(Self {
-            storage: IdIndexStorage::Legacy(entries),
-        })
-    }
-
-    fn read_u32_le<R: Read>(in_buf: &mut R) -> io::Result<u32>
-    {
-        let mut bytes = [0u8; 4];
-        in_buf.read_exact(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn read_u64_le<R: Read>(in_buf: &mut R) -> io::Result<u64>
-    {
-        let mut bytes = [0u8; 8];
-        in_buf.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        Err("Unsupported id index format: expected B+ index magic header".into())
     }
 }
 
@@ -1673,38 +1628,42 @@ mod tests
     }
 
     #[test]
-    pub fn test_id_index_from_buffer_legacy()
+    pub fn test_id_index_from_buffer_bplus()
     {
-        let mut index_data = Vec::new();
-        index_data.extend_from_slice(&(2u64).to_le_bytes());
-        index_data.extend_from_slice(&(3u32).to_le_bytes());
-        index_data.extend_from_slice(b"bar");
-        index_data.extend_from_slice(&(7u32).to_le_bytes());
-        index_data.extend_from_slice(&(3u32).to_le_bytes());
-        index_data.extend_from_slice(b"foo");
-        index_data.extend_from_slice(&(5u32).to_le_bytes());
+        let mut out = Cursor::new(Vec::new());
+        let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
+        builder
+            .append_sorted(b"bar".to_vec(), 7)
+            .expect("Unable to write B+ leaf");
+        builder
+            .append_sorted(b"foo".to_vec(), 5)
+            .expect("Unable to write B+ leaf");
+        let index_pos = builder
+            .write_to_buffer(&mut out)
+            .expect("Unable to write B+ id index");
 
-        let mut input = BufReader::new(Cursor::new(index_data));
-        let index = IdIndex::from_buffer(&mut input, 0)
-            .expect("Unable to read legacy id index");
+        let mut input = BufReader::new(Cursor::new(out.into_inner()));
+        let index = IdIndex::from_buffer(&mut input, index_pos)
+            .expect("Unable to read B+ id index");
 
         assert_eq!(index.len(), 2);
-        assert_eq!(index.find("bar"), Some(7));
-        assert_eq!(index.find("foo"), Some(5));
-        assert_eq!(index.find("baz"), None);
+        assert_eq!(
+            index.find_in_buffer(&mut input, "bar").expect("missing bar"),
+            7
+        );
+        assert_eq!(
+            index.find_in_buffer(&mut input, "foo").expect("missing foo"),
+            5
+        );
+        assert!(index.find_in_buffer(&mut input, "baz").is_none());
     }
 
     #[test]
-    pub fn test_id_index_from_buffer_legacy_handles_eof()
+    pub fn test_id_index_from_buffer_invalid_format()
     {
-        let mut index_data = Vec::new();
-        index_data.extend_from_slice(&(1u64).to_le_bytes());
-        index_data.extend_from_slice(&(4u32).to_le_bytes());
-        index_data.extend_from_slice(b"abc");
-
-        let mut input = BufReader::new(Cursor::new(index_data));
+        let mut input = BufReader::new(Cursor::new(vec![0u8; 4]));
         let err = IdIndex::from_buffer(&mut input, 0).unwrap_err();
 
-        assert!(err.contains("Unable to read id index key:"));
+        assert!(err.contains("Unsupported id index format"));
     }
 }

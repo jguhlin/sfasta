@@ -1,5 +1,5 @@
 # File Format
-The SFASTA format is held together by [bincode](https://github.com/bincode-org/bincode), which serializes structs and other data to the file.
+The SFASTA format uses explicit little-endian binary sections for on-disk data, with compact page-oriented metadata for hot paths.
 
 Unlike many other formats, SFASTA is written more similar to a database, and meant to be crawled to properly understand. Linear processing will be difficult, and provide no benefits. Once the directory is read, it is possible to seek to the file location to prase the next bit of data.
 
@@ -15,13 +15,13 @@ It also means if the order of the data changes, the file format remains stable, 
 | Parameters | [Parameters](#parameters) | Parameters used to create the file |
 | Metadata | [Metadata](#metadata) | Metadata about the file |
 | Compressed Blocks | [Compressed Blocks](#compressed-blocks) | Individual compressed blocks |
-| Block Locations | [Fractal tree](#fractal-tree) | Stored in this order: headers, ids, masking, sequences, scores |
+| Block Locations | [B+ tree](#b-plus-tree) | Stored in this order: headers, ids, masking, sequences, scores |
 | Headers | [Block Store Headers](#block-store-headers) | Stored in the following order: Headers, IDs, Masking, Sequences, Scores | 
 
 ## Directory
 | Field | Type | Description |
 |:-----:|:----:|:-----------:|
-| Index Loc | u64 | Location of the Index Fractal Tree |
+| Index Loc | u64 | Location of the index B+ tree |
 | IDs Loc | u64 | Location of the ID Block Store Headers |
 | SeqLocs Loc | u64 | Location of the SeqLocs Store Headers |
 | Scores Loc | u64 | Location of the quality scores store headers |
@@ -59,7 +59,7 @@ pub struct Directory
 Likely to be removed, and headers to store block size for each individual data type.
 
 ```rust
-#[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone)]
 pub struct Parameters
 {
     pub block_size: u32,
@@ -122,7 +122,7 @@ Data is bincoded to Vec u8 , the block is individually compressed, and bincoded 
 | Field | Type | Description |
 |:-----:|:----:|:-----------:|
 | Compression Config | [CompressionConfig](#compression-config) | Configuration for this datatype |
-| Location of the Blocks Fractal Tree Index | [FractalTree](#fractal-tree) | Location of the Fractal Tree |
+| Location of the Blocks B+ Tree Index | [B+Tree](#b-plus-tree) | Location of the B+ Tree index |
 | Block Size | u32 | Size of uncompressed blocks for this data type |
 
 ## Compression Config
@@ -171,16 +171,16 @@ pub enum CompressionType
 }
 ```
 
-## Fractal Tree
-The fractal tree exists in two states, the Build state, and the OnDisk state. It is only stored as on disk.
+## B+ Tree
+The B+ tree is stored on disk only.
 
-Fractal Trees are made up of [Nodes](#nodes)
+B+ tree pages are encoded as compact [pages](#b-plus-tree-pages).
 
 ```rust
-pub struct FractalTreeDisk<K: Key, V: Value>
+pub struct BPlusTreeDisk<K: Key, V: Value>
 {
     pub root: NodeDisk<K, V>,
-    pub start: u64, /* On disk position of the fractal tree, such that
+    pub start: u64, /* On disk position of the B+ tree, such that
                      * all locations are start + offset */
     pub compression: Option<CompressionConfig>,
 }
@@ -210,7 +210,7 @@ pub struct NodeDisk<K, V>
 ```
 
 ### Node State
-Represents if the fractal tree node is currently on disk, compressed, or stored in memory (and thus accessible). If stored on disk, contains the location of the data.
+Represents if the B+ tree node is currently on disk, compressed, or stored in memory (and thus accessible). If stored on disk, contains the location of the data.
 
 ```rust
 #[derive(Debug, Clone)]

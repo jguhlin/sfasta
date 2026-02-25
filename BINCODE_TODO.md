@@ -41,12 +41,11 @@
   - [x] directory/version/parameters/metadata are now manual LE codecs.
 
 ### 3) `libsfasta/src/formats/sfasta.rs`
-- [x] Legacy id-index path:
-  - fallback in `from_buffer` parses `(count, id_len, id, loc)` with manual LE codecs.
+- [x] All non-hot-path metadata remains serialized with serde/bincode-compatible formats where appropriate.
+- [x] `from_buffer` for ID index is B+ only and returns an error for unknown index magic.
 
-### 4) `fractaltree` crate (legacy)
-- [x] Legacy crate removed from build and command surface during cleanup after migration to `sfasta_index`.
-- No remaining runtime or build-path references exist to `fractaltree`.
+### 4) Legacy index crate migration
+- [x] Old tree-structure crate removed from build and command surface during cleanup after migration to `sfasta_index`.
 
 ### 5) `libsfasta/src/datatypes/seq_loc.rs`
 - [x] `SeqLoc`/`Loc` records now use manual LE serialization in `encode_seqloc`/`decode_seqloc` and no longer depend on bincode for hot-path persistence.
