@@ -350,6 +350,7 @@ impl<K, V> SearchCursor<K, V>
 mod tests
 {
     use super::*;
+    use futures::executor::block_on;
 
     #[test]
     fn search_state_machine_finds_leaf_value()
@@ -405,5 +406,46 @@ mod tests
         assert!(matches!(state, SearchState::NotFound));
         assert_eq!(cursor.result(), None);
         assert!(matches!(cursor.finalize(), SearchState::NotFound));
+    }
+
+    #[test]
+    fn search_state_machine_async_doc_pattern_is_covered()
+    {
+        let root = SearchFrame::internal(10, vec![8], vec![20, 30]);
+        let left = SearchFrame::leaf(20, vec![1, 3, 7], vec![101, 102, 103]);
+        let right =
+            SearchFrame::leaf(30, vec![10, 13, 17], vec![201, 202, 203]);
+
+        let mut cursor: SearchCursor<u64, u64> = SearchCursor::new();
+
+        async fn fetch_page(
+            page_id: u64,
+            root: SearchFrame<u64, u64>,
+            left: SearchFrame<u64, u64>,
+            right: SearchFrame<u64, u64>,
+        ) -> SearchFrame<u64, u64>
+        {
+            if page_id == root.page_id {
+                root
+            } else if page_id == left.page_id {
+                left
+            } else {
+                right
+            }
+        }
+
+        let result = block_on(async {
+            let mut state = cursor.start_search(10, root.page_id);
+            while let SearchState::NeedPage(page_id) = state {
+                state = cursor
+                    .resume(
+                        fetch_page(page_id, root.clone(), left.clone(), right.clone())
+                            .await,
+                    );
+            }
+            state
+        });
+
+        assert!(matches!(result, SearchState::Found(201)));
     }
 }

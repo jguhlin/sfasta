@@ -91,5 +91,5 @@
   - [x] B+ traversal tests (`search.rs`) and front-code tests are in place.
   - [x] Paging and conversion smoke tests for round-trip flows pass.
   - [x] Add `convert -> open -> find` checks for duplicate and missing keys.
-  - [ ] Add async read-path integration coverage.
+  - [x] Add async read-path integration coverage.
   - [ ] Add `cargo test` + bench targets for index-specific performance in CI matrix.
