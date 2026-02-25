@@ -219,4 +219,28 @@ mod tests
         assert_eq!(value.offset(), 0x1234_56ab_cdef_0000);
         assert_eq!(value.len(), 0x00ab_cdef);
     }
+
+    #[test]
+    #[should_panic(expected = "offset overflows packed 52-bit field")]
+    fn offset_len12_rejects_offset_overflow()
+    {
+        let overflow_offset = OffsetLen12::MAX_OFFSET + 1;
+        let _ = OffsetLen12::new(overflow_offset, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "len overflows packed 12-bit field")]
+    fn offset_len12_rejects_len_overflow()
+    {
+        let overflow_len = OffsetLen12::MAX_LEN + 1;
+        let _ = OffsetLen12::new(0, overflow_len);
+    }
+
+    #[test]
+    #[should_panic]
+    fn fixed_width_read_panics_on_short_slice()
+    {
+        let bytes = vec![0u8; 4];
+        let _ = OffsetLen24::read_from_le(&bytes);
+    }
 }
