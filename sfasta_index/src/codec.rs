@@ -421,7 +421,7 @@ fn find_with_restart_points(
         usize::MAX
     };
     let total_count = bytes.len();
-    let mut cursor = usize::try_from(point.entry_offset).map_err(|_| {
+    let cursor = usize::try_from(point.entry_offset).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "front-coded restart offset")
     })?;
     let mut prev = point.key.clone();
