@@ -1,6 +1,4 @@
-/// Opens files, including compressed files (gzip or snappy)
-use std::path::Path;
-use std::{cmp::min, fmt, io::Read};
+use std::{cmp::min, io::Read};
 
 // use bitpacking::{BitPacker, BitPacker8x};
 use crossbeam::channel;

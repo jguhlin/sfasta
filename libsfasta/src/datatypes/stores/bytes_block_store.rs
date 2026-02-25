@@ -416,7 +416,7 @@ impl BytesBlockStoreBuilder
         W: Write + Seek,
     {
         if !self.finalized {
-            self.finalize();
+            self.finalize()?;
         }
 
         self.check_complete();

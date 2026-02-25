@@ -79,7 +79,7 @@ pub(crate) enum IdIndexBuildInput
     {
         run_paths: Vec<PathBuf>,
         temp_dir: PathBuf,
-        total_records: u64,
+        _total_records: u64,
     },
 }
 
@@ -260,7 +260,7 @@ impl IdIndexBuildInputWriter
             Ok(IdIndexBuildInput::SortedRuns {
                 run_paths,
                 temp_dir,
-                total_records: self.total_records,
+                _total_records: self.total_records,
             })
         }
     }
@@ -693,7 +693,7 @@ impl Converter
         // sequence is...
         //
         // TODO: Optional index can probably be handled better...
-        let mut seqlocs_location: u64;
+        let seqlocs_location: u64;
 
         let mut out_buffer_thread = out_buffer.lock().unwrap();
 
@@ -1164,7 +1164,7 @@ mod tests
             .write_to_buffer(&mut output)
             .expect("Unable to write sorted id index");
         let mut cursor = output;
-        let mut index = IdIndex::from_buffer(&mut cursor, index_pos)
+        let index = IdIndex::from_buffer(&mut cursor, index_pos)
             .expect("Unable to read id index");
 
         cursor

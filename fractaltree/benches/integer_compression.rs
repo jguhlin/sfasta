@@ -1,8 +1,7 @@
 use std::ops::{AddAssign, SubAssign};
 
 use criterion::{
-    black_box, criterion_group, criterion_main, BenchmarkId, Criterion,
-    Throughput,
+    criterion_group, criterion_main, BenchmarkId, Criterion, Throughput,
 };
 
 use bitpacking::{BitPacker, BitPacker4x, BitPacker8x};
@@ -11,11 +10,7 @@ use pulp::Arch;
 use rand::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
-use stream_vbyte::{
-    decode::{cursor::DecodeCursor, decode},
-    encode::encode,
-    scalar::Scalar,
-};
+use stream_vbyte::{encode::encode, scalar::Scalar};
 
 use libfractaltree::*;
 
@@ -426,7 +421,7 @@ pub fn bench_delta_encode_u8(c: &mut Criterion)
             },
         );
 
-        let mut data = data.to_vec();
+        let data = data.to_vec();
 
         group.bench_with_input(
             BenchmarkId::new("Pulp Arch Encode", input.0),

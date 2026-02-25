@@ -46,7 +46,7 @@ impl Builder<Vec<u8>> for StringBlockStoreBuilder
     {
         match self.inner.finalize() {
             Ok(_) => Ok(()),
-            Err(e) => Err("Unable to finalize string block store"),
+            Err(_e) => Err("Unable to finalize string block store"),
         }
     }
 }
@@ -119,7 +119,7 @@ impl StringBlockStoreBuilder
 
     pub fn finalize(&mut self)
     {
-        self.inner.finalize();
+        let _ = self.inner.finalize();
     }
 
     pub fn with_block_size(mut self, block_size: usize) -> Self
@@ -200,7 +200,6 @@ impl StringBlockStore
 mod tests
 {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
     fn test_add_id()

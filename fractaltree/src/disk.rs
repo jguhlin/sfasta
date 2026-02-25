@@ -508,7 +508,7 @@ impl<K: Key, V: Value> NodeDisk<K, V>
                     out_buf,
                     config,
                 ) {
-                    Ok(size) => (), // log::debug!("Compressed size of
+                    Ok(_size) => (), // log::debug!("Compressed size of
                     // NodeDisk with {:?}: {}",
                     // compression.as_ref().unwrap().
                     // compression_type, size),
@@ -643,7 +643,7 @@ where
 mod tests
 {
     use super::*;
-    use crate::*;
+
     use human_size::SpecificSize;
     use rand::prelude::*;
 

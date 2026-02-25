@@ -54,7 +54,7 @@ impl Sequence
         Option<Vec<u8>>,
     )
     {
-        { (self.id, self.header, self.sequence, self.scores) }
+        (self.id, self.header, self.sequence, self.scores)
     }
 
     pub fn new(

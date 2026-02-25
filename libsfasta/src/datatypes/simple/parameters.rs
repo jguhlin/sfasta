@@ -1,7 +1,3 @@
-use crate::*;
-
-use libcompression::*;
-
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
 pub struct Parameters
 {
@@ -29,7 +25,7 @@ mod tests
         let bincode_config =
             bincode::config::standard().with_fixed_int_encoding();
 
-        let mut params = Parameters::default();
+        let params = Parameters::default();
 
         let encoded_0: Vec<u8> =
             bincode::encode_to_vec(&params, bincode_config).unwrap();

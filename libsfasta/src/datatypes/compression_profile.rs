@@ -144,7 +144,7 @@ mod tests
     fn test_parsing_compression_profile()
     {
         // Load up compression_profiles/default.yaml
-        let default_profile = serde_yml::from_str::<CompressionProfile>(
+        let _default_profile = serde_yml::from_str::<CompressionProfile>(
             include_str!("../../../compression_profiles/default.yaml"),
         )
         .unwrap();

@@ -1,6 +1,5 @@
 extern crate core_affinity;
 
-use bzip2::Compression;
 use serde::{Deserialize, Serialize};
 
 use std::{
@@ -20,7 +19,7 @@ use liblzma::read::{XzDecoder, XzEncoder};
 
 pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
-use std::{cell::RefCell, rc::Rc};
+use std::cell::RefCell;
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(zstd_encoder(3, &None));
@@ -769,10 +768,9 @@ fn compression_worker(
                 }
             }
 
-            Some(CompressorWork::Decompress(work)) => {
+            Some(CompressorWork::Decompress(_work)) => {
                 todo!();
             }
-            _ => panic!("Unsupported work type"),
         }
     }
 }

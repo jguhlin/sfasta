@@ -1,5 +1,3 @@
-use crate::*;
-
 use std::num::NonZeroU64;
 
 use pulp::Arch;

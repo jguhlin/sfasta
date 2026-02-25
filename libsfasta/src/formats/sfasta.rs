@@ -1412,7 +1412,7 @@ mod tests
     #[test]
     pub fn test_find_does_not_trigger_infinite_loops()
     {
-        let mut out_buf = Box::new(Cursor::new(Vec::new()));
+        let out_buf = Box::new(Cursor::new(Vec::new()));
 
         let mut in_buf = BufReader::new(
             File::open("test_data/test_sequence_conversion.fasta")

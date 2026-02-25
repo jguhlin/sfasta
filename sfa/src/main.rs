@@ -261,16 +261,16 @@ fn main()
             dict_size,
             metadata,
         ),
-        Commands::Summarize { input } => todo!(),
-        Commands::Stats { input } => todo!(),
-        Commands::Bp { input } => todo!(),
-        Commands::Index { input } => todo!(),
+        Commands::Summarize { input: _ } => todo!(),
+        Commands::Stats { input: _ } => todo!(),
+        Commands::Bp { input: _ } => todo!(),
+        Commands::Index { input: _ } => todo!(),
         Commands::Split {
-            input,
-            output,
-            training,
-            seed,
-            length_mode,
+            input: _,
+            output: _,
+            training: _,
+            seed: _,
+            length_mode: _,
         } => todo!(),
     }
 
@@ -467,7 +467,7 @@ fn faidx(input: &str, ids: &Vec<String>)
             .expect("Unable to fetch sequence");
 
         print_sequence(&mut stdout, &sequence, 60);
-        stdout.flush();
+        let _ = stdout.flush();
     }
 }
 
@@ -487,18 +487,18 @@ fn view(input: &str)
     )
     .expect("Fadvise Failed");
 
-    let mut sfasta =
+    let sfasta =
         SfastaParser::open_from_buffer(BufReader::new(in_buf)).unwrap();
 
     if sfasta.seqlocs.is_none() {
         panic!("File is empty or corrupt");
     }
 
-    let line_length = 80;
+    let _line_length = 80;
 
     let stdout = std::io::stdout().lock();
-    let mut stdout = std::io::BufWriter::new(stdout);
-    let common = b"> \n";
+    let _stdout = std::io::BufWriter::new(stdout);
+    let _common = b"> \n";
 
     // let seqlocs = sfasta.get_seqlocs().unwrap().unwrap().to_vec();
 

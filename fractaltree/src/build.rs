@@ -309,7 +309,7 @@ mod tests
 {
     use super::*;
     use bincode::config;
-    use human_size::SpecificSize;
+
     use rand::prelude::*;
     use xxhash_rust::xxh3::xxh3_64;
 
@@ -575,12 +575,12 @@ mod tests
         }
         tree.flush_all();
 
-        let depth = tree.depth();
-        let node_count = tree.count_all_nodes();
+        let _depth = tree.depth();
+        let _node_count = tree.count_all_nodes();
 
-        let tree: FractalTreeDisk<u32, u32> = tree.into();
+        let _tree: FractalTreeDisk<u32, u32> = tree.into();
 
-        let config = config::standard();
+        let _config = config::standard();
 
         // TODO
         // Encoding is not implemented yet...
@@ -604,8 +604,6 @@ mod tests
     #[test]
     fn tree_build_and_find()
     {
-        use std::io::{Seek, SeekFrom};
-
         let mut rng = thread_rng();
 
         let mut tree = FractalTreeBuild::new(128, 256);

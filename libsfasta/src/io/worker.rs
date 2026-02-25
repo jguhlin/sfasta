@@ -6,15 +6,13 @@
 use std::{
     io::{Seek, Write},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     thread::JoinHandle,
-    time::Duration,
 };
 
-use crossbeam::{queue::ArrayQueue, utils::Backoff};
 use flume::{Receiver, Sender};
 
 use libcompression::*;
@@ -150,7 +148,7 @@ mod tests
     {
         let output_buffer =
             Arc::new(Mutex::new(Box::new(Cursor::new(Vec::new()))));
-        let mut worker = Worker::new(output_buffer);
+        let worker = Worker::new(output_buffer);
         let mut worker = worker.with_buffer_size(8192);
         assert!(worker.buffer_size() == 8192);
 

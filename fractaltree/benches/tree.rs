@@ -1,11 +1,7 @@
-use std::ops::{AddAssign, SubAssign};
-
 use criterion::{
     black_box, criterion_group, criterion_main, BenchmarkId, Criterion,
-    Throughput,
 };
 
-use pulp::Arch;
 use rand::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -19,7 +15,7 @@ pub fn bench_large_tree(c: &mut Criterion)
         .map(|x| xxh3_64(&x.to_le_bytes()))
         .collect::<Vec<u64>>();
     values1024.shuffle(&mut rng);
-    let values1024 = black_box(values1024);
+    let _values1024 = black_box(values1024);
 
     let mut values1m = (0..(1024 * 1024_u64))
         .map(|x| xxh3_64(&x.to_le_bytes()))
@@ -114,13 +110,13 @@ pub fn bench_search(c: &mut Criterion)
         .map(|x| xxh3_64(&x.to_le_bytes()))
         .collect::<Vec<u64>>();
     values1024.shuffle(&mut rng);
-    let values1024 = black_box(values1024);
+    let _values1024 = black_box(values1024);
 
     let mut values1m = (0..(1024_u64 * 1024))
         .map(|x| xxh3_64(&x.to_le_bytes()))
         .collect::<Vec<u64>>();
     values1m.shuffle(&mut rng);
-    let values1m = black_box(values1m);
+    let _values1m = black_box(values1m);
 
     let mut values128m = (0..128_369_206_u64)
         .map(|x| xxh3_64(&x.to_le_bytes()))

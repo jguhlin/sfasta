@@ -31,7 +31,7 @@ impl Builder<Vec<u8>> for MaskingStoreBuilder
     {
         match self.inner.finalize() {
             Ok(_) => Ok(()),
-            Err(e) => Err("Unable to finalize masking store"),
+            Err(_e) => Err("Unable to finalize masking store"),
         }
     }
 }
@@ -194,11 +194,8 @@ impl Masking
 mod tests
 {
     use super::*;
-    use rand::Rng;
-    use std::{
-        io::Cursor,
-        sync::{Arc, Mutex},
-    };
+
+    use std::sync::Arc;
 
     #[test]
     fn test_masking_basics()
@@ -215,7 +212,7 @@ mod tests
     {
         let mut buffer = vec![0x0];
         buffer.reserve(64 * 1024);
-        let mut output_buffer = Arc::new(std::sync::Mutex::new(Box::new(
+        let output_buffer = Arc::new(std::sync::Mutex::new(Box::new(
             std::io::Cursor::new(buffer),
         )));
 
@@ -238,7 +235,7 @@ mod tests
             .with_output_queue(Arc::clone(&output_queue));
 
         compression_workers.start();
-        let mut compression_workers = Arc::new(compression_workers);
+        let compression_workers = Arc::new(compression_workers);
 
         let mut masking = MaskingStoreBuilder::default()
             .with_compression_worker(Arc::clone(&compression_workers));
@@ -260,7 +257,7 @@ mod tests
         }
 
         let seq = test_seqs[0].as_bytes();
-        let loc2 = masking.add(seq.to_vec());
+        let _loc2 = masking.add(seq.to_vec());
 
         let seq = test_seqs[3].as_bytes();
         let loc3 = masking.add(seq.to_vec());
