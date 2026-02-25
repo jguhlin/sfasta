@@ -48,8 +48,11 @@
 - [x] Legacy crate removed from build and command surface during cleanup after migration to `sfasta_index`.
 - No remaining runtime or build-path references exist to `fractaltree`.
 
+### 5) `libsfasta/src/datatypes/seq_loc.rs`
+- [x] `SeqLoc`/`Loc` records now use manual LE serialization in `encode_seqloc`/`decode_seqloc` and no longer depend on bincode for hot-path persistence.
+
 ## Places that are lower priority / acceptable to keep serde/bincode for now
-- `libsfasta/src/datatypes/simple/*`, `libsfasta/src/datatypes/seq_loc.rs`, `compression/src/lib.rs`:
+- `libsfasta/src/datatypes/simple/*`, `compression/src/lib.rs`:
   - these are config/metadata/container serializations and/or internal algorithm crates, not in the most latency-sensitive read path.
   - keep serde/bincode until we define a dedicated binary schema plan for those sections.
 

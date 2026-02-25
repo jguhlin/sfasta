@@ -36,3 +36,9 @@ name = "parse_sfasta"
 path = "fuzz_targets/parse_sfasta.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_seqloc"
+path = "fuzz_targets/fuzz_seqloc.rs"
+test = false
+doc = false

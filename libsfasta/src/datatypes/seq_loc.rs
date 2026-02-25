@@ -28,11 +28,9 @@ use std::{
     ops::Range,
 };
 
-use bincode::{Decode, Encode};
-
 use libcompression::*;
 use sfasta_index::{
-    fixed_width::{BlockLocator, FixedWidthValue, OffsetOnly},
+    fixed_width::{BlockLocator, OffsetOnly},
     paged_array::{PagedArray, PagedArrayBuilder},
 };
 
@@ -310,87 +308,61 @@ impl SeqLoc
     }
 }
 
-impl Encode for SeqLoc
-{
-    fn encode<E: bincode::enc::Encoder>(
-        &self,
-        encoder: &mut E,
-    ) -> core::result::Result<(), bincode::error::EncodeError>
-    {
-        let SeqLoc {
-            sequence,
-            masking,
-            scores,
-            signal,
-            headers,
-            ids,
-            mods,
-            locs,
-        } = self;
-
-        let values: [u16; 7] =
-            [*ids, *sequence, *masking, *scores, *signal, *headers, *mods];
-
-        // Keep Loc payload fixed-width on disk to avoid varint-dependent
-        // encoding differences across compiler/version combinations.
-        let locs = locs
-            .iter()
-            .flat_map(|loc| loc.to_block_locator().to_le_vec())
-            .collect::<Vec<u8>>();
-
-        bincode::Encode::encode(&values, encoder)?;
-        bincode::Encode::encode(&locs, encoder)?;
-        Ok(())
-    }
-}
-
-impl<Context> Decode<Context> for SeqLoc
-{
-    fn decode<D: bincode::de::Decoder>(
-        decoder: &mut D,
-    ) -> core::result::Result<Self, bincode::error::DecodeError>
-    {
-        let values: [u16; 7] = bincode::Decode::decode(decoder)?;
-
-        let locs: Vec<u8> = bincode::Decode::decode(decoder)?;
-        if locs.len() % BlockLocator::BYTE_LEN != 0 {
-            return Err(bincode::error::DecodeError::OtherString(
-                "invalid SeqLoc block locator payload length".into(),
-            ));
-        }
-
-        let locs = locs
-            .chunks_exact(BlockLocator::BYTE_LEN)
-            .map(|chunk| {
-                let mut bytes = [0u8; BlockLocator::BYTE_LEN];
-                bytes.copy_from_slice(chunk);
-                Loc::from_block_locator(BlockLocator::read_from_le(&bytes))
-            })
-            .collect::<Vec<Loc>>();
-
-        Ok(SeqLoc {
-            ids: values[0],
-            sequence: values[1],
-            masking: values[2],
-            scores: values[3],
-            signal: values[4],
-            headers: values[5],
-            mods: values[6],
-            locs,
-        })
-    }
-}
-
 const SEQLOC_PAGE_ITEMS: usize = 1024;
 const LENGTH_PREFIX_BYTES: usize = 8;
+const SEQLOC_HEADER_BYTES: usize = 14;
+const LOC_BYTES: usize = 12;
+
+#[inline]
+fn encode_u16_le(out: &mut Vec<u8>, value: u16)
+{
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn encode_u32_le(out: &mut Vec<u8>, value: u32)
+{
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn decode_u16_le(bytes: &[u8], offset: usize) -> u16
+{
+    let mut value = [0u8; 2];
+    value.copy_from_slice(&bytes[offset..offset + 2]);
+    u16::from_le_bytes(value)
+}
+
+#[inline]
+fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
+{
+    let mut value = [0u8; 4];
+    value.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_le_bytes(value)
+}
 
 fn encode_seqloc(
     seqloc: SeqLoc,
     compression: &CompressionConfig,
 ) -> Result<Vec<u8>, &'static str>
 {
-    let encoded = bincode::encode_to_vec(seqloc, crate::BINCODE_CONFIG)
-        .map_err(|_| "Unable to encode SeqLoc")?;
+    let mut encoded =
+        Vec::with_capacity(SEQLOC_HEADER_BYTES + seqloc.locs.len() * LOC_BYTES);
+
+    encode_u16_le(&mut encoded, seqloc.ids);
+    encode_u16_le(&mut encoded, seqloc.sequence);
+    encode_u16_le(&mut encoded, seqloc.masking);
+    encode_u16_le(&mut encoded, seqloc.scores);
+    encode_u16_le(&mut encoded, seqloc.signal);
+    encode_u16_le(&mut encoded, seqloc.headers);
+    encode_u16_le(&mut encoded, seqloc.mods);
+
+    for loc in &seqloc.locs {
+        encode_u32_le(&mut encoded, loc.block);
+        encode_u32_le(&mut encoded, loc.start);
+        encode_u32_le(&mut encoded, loc.len);
+    }
+
     compression
         .compress(&encoded)
         .map_err(|_| "Unable to compress SeqLoc")
@@ -405,11 +377,45 @@ fn decode_seqloc(
         .decompress(bytes)
         .map_err(|_| "Unable to decompress SeqLoc")?;
 
-    let (seqloc, _len): (SeqLoc, usize) =
-        bincode::decode_from_slice(&bytes, crate::BINCODE_CONFIG)
-            .map_err(|_| "Unable to decode SeqLoc")?;
+    if bytes.len() < SEQLOC_HEADER_BYTES {
+        return Err("Unable to decode SeqLoc");
+    }
 
-    Ok(seqloc)
+    if (bytes.len() - SEQLOC_HEADER_BYTES) % LOC_BYTES != 0 {
+        return Err("Unable to decode SeqLoc");
+    }
+
+    let ids = decode_u16_le(&bytes, 0);
+    let sequence = decode_u16_le(&bytes, 2);
+    let masking = decode_u16_le(&bytes, 4);
+    let scores = decode_u16_le(&bytes, 6);
+    let signal = decode_u16_le(&bytes, 8);
+    let headers = decode_u16_le(&bytes, 10);
+    let mods = decode_u16_le(&bytes, 12);
+
+    let mut offset = SEQLOC_HEADER_BYTES;
+    let mut locs =
+        Vec::with_capacity((bytes.len() - SEQLOC_HEADER_BYTES) / LOC_BYTES);
+    while offset < bytes.len() {
+        let block = decode_u32_le(&bytes, offset);
+        offset += 4;
+        let start = decode_u32_le(&bytes, offset);
+        offset += 4;
+        let len = decode_u32_le(&bytes, offset);
+        offset += 4;
+        locs.push(Loc::new(block, start, len));
+    }
+
+    Ok(SeqLoc {
+        ids,
+        sequence,
+        masking,
+        scores,
+        signal,
+        headers,
+        mods,
+        locs,
+    })
 }
 
 // TODO! Need tests...
@@ -511,9 +517,7 @@ impl SeqLocsStoreBuilder
     }
 }
 
-#[derive(
-    Debug, Copy, Clone, bincode::Encode, bincode::Decode, PartialEq, Eq, Hash,
-)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Loc
 {
     pub block: u32,
@@ -864,24 +868,94 @@ mod tests
             &[],
         );
 
-        let mut buf = Vec::new();
-        let mut buf = BufWriter::new(&mut buf);
+        let compression = CompressionConfig {
+            compression_type: CompressionType::NONE,
+            compression_level: 0,
+            compression_dict: None,
+        };
+        let encoded = encode_seqloc(seqloc.clone(), &compression).unwrap();
+        let decoded = decode_seqloc(&encoded, &compression).unwrap();
+        assert_eq!(seqloc, decoded);
+    }
 
-        bincode::encode_into_std_write(
-            &seqloc,
-            &mut buf,
-            crate::BINCODE_CONFIG,
-        )
-        .unwrap();
+    #[test]
+    fn encode_seqloc_wire_format()
+    {
+        let mut seqloc = SeqLoc::new();
+        seqloc.ids = 2;
+        seqloc.sequence = 1;
+        seqloc.masking = 3;
+        seqloc.scores = 4;
+        seqloc.signal = 5;
+        seqloc.headers = 6;
+        seqloc.mods = 7;
+        seqloc.locs = vec![Loc::new(1, 2, 3), Loc::new(257, 512, 1024)];
 
-        let buf = buf.into_inner().unwrap();
-        let mut buf = std::io::Cursor::new(buf);
+        let expected = vec![
+            2, 0, 1, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, // header
+            1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, // loc0
+            1, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, // loc1
+        ];
 
-        let decoded = bincode::decode_from_std_read::<SeqLoc, _, _>(
-            &mut buf,
-            crate::BINCODE_CONFIG,
-        )
-        .unwrap();
+        let compression = CompressionConfig {
+            compression_type: CompressionType::NONE,
+            compression_level: 0,
+            compression_dict: None,
+        };
+
+        let encoded = encode_seqloc(seqloc.clone(), &compression).unwrap();
+        let decoded = decode_seqloc(&encoded, &compression).unwrap();
+
+        assert_eq!(encoded, expected);
+        assert_eq!(seqloc, decoded);
+    }
+
+    #[test]
+    fn encode_seqloc_wire_format_extremes()
+    {
+        let seqloc = SeqLoc {
+            ids: u16::MAX,
+            sequence: u16::MAX,
+            masking: u16::MAX,
+            scores: u16::MAX,
+            signal: u16::MAX,
+            headers: u16::MAX,
+            mods: u16::MAX,
+            locs: vec![
+                Loc::new(u32::MAX, 1, u32::MAX),
+                Loc::new(u32::MAX - 1, u32::MAX - 2, u32::MAX - 3),
+            ],
+        };
+
+        let expected = {
+            let mut out = Vec::new();
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&(u32::MAX - 1).to_le_bytes());
+            out.extend_from_slice(&(u32::MAX - 2).to_le_bytes());
+            out.extend_from_slice(&(u32::MAX - 3).to_le_bytes());
+            out
+        };
+
+        let compression = CompressionConfig {
+            compression_type: CompressionType::NONE,
+            compression_level: 0,
+            compression_dict: None,
+        };
+
+        let encoded = encode_seqloc(seqloc.clone(), &compression).unwrap();
+        let decoded = decode_seqloc(&encoded, &compression).unwrap();
+
+        assert_eq!(encoded.len(), SEQLOC_HEADER_BYTES + 2 * LOC_BYTES);
+        assert_eq!(encoded, expected);
         assert_eq!(seqloc, decoded);
     }
 

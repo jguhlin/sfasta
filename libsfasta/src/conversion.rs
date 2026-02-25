@@ -891,7 +891,8 @@ impl Converter
                     // Scores
                     let score_locs = if let Some(quals) = x.qual() {
                         let quals = quals.to_vec();
-                        // TODO: evaluate lightweight precompression transforms for quals if needed
+                        // TODO: evaluate lightweight precompression transforms
+                        // for quals if needed
                         let loc = scores.add(quals);
                         loc.unwrap()
                     } else {
