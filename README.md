@@ -89,7 +89,7 @@ Should work anywhere that supports [Rust](https://www.rust-lang.org/). Tested on
 | Snappy | Implemented | Not recommended |
 | GZIP | Implemented | Not recommended |
 | BZIP2 | Implemented | Not recommended |
-| OpenZL | Optional | Requires compiling with `--features openzl` |
+| OpenZL | Enabled by default | Available for conversion/comparison codecs |
 | NONE | | No compression, supported |
 
 *Compression can be set per data type*

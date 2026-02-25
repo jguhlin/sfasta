@@ -13,7 +13,7 @@ name = "libcompression"
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["openzl"]
 openzl = ["dep:rust-openzl"]
 
 [dependencies]

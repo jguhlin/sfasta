@@ -44,7 +44,7 @@ stream-vbyte = "0.4.1"
 futures = "0.3.31"
 
 [features]
-default = []
+default = ["openzl"]
 openzl = ["compression/openzl"]
 
 [[bench]]
