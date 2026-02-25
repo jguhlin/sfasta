@@ -70,7 +70,7 @@ impl DirectoryOnDisk
 {
     pub fn sanity_check(&self, buffer_length: u64) -> Result<(), String>
     {
-        let values: [u64; 9] = [
+        let values: [u64; 10] = [
             self.index_loc,
             self.ids_loc,
             self.seqlocs_loc,
@@ -80,6 +80,7 @@ impl DirectoryOnDisk
             self.sequences_loc,
             self.flags_loc,
             self.modifications_loc,
+            self.signals_loc,
         ];
 
         let arch = Arch::new();

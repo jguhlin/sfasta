@@ -277,9 +277,6 @@ impl IdIndexBuildInputWriter
 
         {
             let mut out = BufWriter::new(File::create(&run_path)?);
-            let bincode_config = crate::BINCODE_CONFIG
-                .with_fixed_int_encoding()
-                .with_limit::<{ 4 * 1024 * 1024 }>();
 
             let run_count =
                 u64::try_from(self.pending.len()).map_err(|_| {
@@ -288,21 +285,21 @@ impl IdIndexBuildInputWriter
                         "id run chunk too large",
                     )
                 })?;
-            bincode::encode_into_std_write(run_count, &mut out, bincode_config)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Unable to write id run count",
-                    )
-                })?;
+            out.write_all(&run_count.to_le_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unable to write id run count",
+                )
+            })?;
 
             for (id, loc) in self.pending.drain(..) {
-                bincode::encode_into_std_write(
-                    id.len() as u32,
-                    &mut out,
-                    bincode_config,
-                )
-                .map_err(|_| {
+                let id_len = u32::try_from(id.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "id run key length exceeds u32",
+                    )
+                })?;
+                out.write_all(&id_len.to_le_bytes()).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Unable to write id run length",
@@ -314,8 +311,7 @@ impl IdIndexBuildInputWriter
                         "Unable to write id run bytes",
                     )
                 })?;
-                bincode::encode_into_std_write(loc, &mut out, bincode_config)
-                    .map_err(|_| {
+                out.write_all(&loc.to_le_bytes()).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Unable to write id run location",
@@ -384,18 +380,14 @@ impl IdIndexRunReader
     fn open(path: &Path) -> io::Result<Self>
     {
         let mut reader = BufReader::new(File::open(path)?);
-        let bincode_config = crate::BINCODE_CONFIG
-            .with_fixed_int_encoding()
-            .with_limit::<{ 4 * 1024 * 1024 }>();
-
-        let remaining: u64 =
-            bincode::decode_from_std_read(&mut reader, bincode_config)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unable to read id run count",
-                    )
-                })?;
+        let mut len_buf = [0u8; 8];
+        reader.read_exact(&mut len_buf).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unable to read id run count",
+            )
+        })?;
+        let remaining = u64::from_le_bytes(len_buf);
 
         Ok(Self { remaining, reader })
     }
@@ -406,18 +398,15 @@ impl IdIndexRunReader
             return Ok(None);
         }
 
-        let bincode_config = crate::BINCODE_CONFIG
-            .with_fixed_int_encoding()
-            .with_limit::<{ 4 * 1024 * 1024 }>();
+        let mut len_buf = [0u8; 4];
+        self.reader.read_exact(&mut len_buf).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unable to read id run key length",
+            )
+        })?;
+        let id_len = u32::from_le_bytes(len_buf);
 
-        let id_len: u32 =
-            bincode::decode_from_std_read(&mut self.reader, bincode_config)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unable to read id run key length",
-                    )
-                })?;
         let mut id = vec![
             0u8;
             usize::try_from(id_len).map_err(|_| {
@@ -434,14 +423,15 @@ impl IdIndexRunReader
             )
         })?;
 
-        let loc =
-            bincode::decode_from_std_read(&mut self.reader, bincode_config)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unable to read id run location",
-                    )
-                })?;
+        let mut loc_buf = [0u8; 4];
+        self.reader.read_exact(&mut loc_buf).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unable to read id run location",
+            )
+        })?;
+        let loc = u32::from_le_bytes(loc_buf);
+
         self.remaining -= 1;
 
         Ok(Some((id, loc)))
@@ -561,9 +551,6 @@ impl Converter
     where
         W: Write + Seek,
     {
-        // IMPORTANT: Headers must ALWAYS be fixed int encoding
-        let bincode_config = crate::BINCODE_CONFIG.with_fixed_int_encoding();
-
         let loc = out_fh
             .stream_position()
             .expect("Unable to work with seek API");
@@ -575,32 +562,20 @@ impl Converter
         // Write the directory, parameters, and metadata structs out...
 
         // Write the version
-        bincode::encode_into_std_write(
-            sfasta.version,
-            &mut out_fh,
-            bincode_config,
-        )
-        .expect("Unable to write directory to file");
+        write_u64_le(&mut out_fh, sfasta.version)
+            .expect("Unable to write sfasta version");
 
         let dir: DirectoryOnDisk = sfasta.directory.clone().into();
-        bincode::encode_into_std_write(dir, &mut out_fh, bincode_config)
+        write_directory_on_disk(&mut out_fh, &dir)
             .expect("Unable to write directory to file");
 
         // Write the parameters
-        bincode::encode_into_std_write(
-            &sfasta.parameters.as_ref().unwrap(),
-            &mut out_fh,
-            bincode_config,
-        )
-        .expect("Unable to write Parameters to file");
+        write_parameters(&mut out_fh, sfasta.parameters.as_ref().unwrap())
+            .expect("Unable to write Parameters to file");
 
         // Write the metadata
-        bincode::encode_into_std_write(
-            sfasta.metadata.as_ref().unwrap(),
-            &mut out_fh,
-            bincode_config,
-        )
-        .expect("Unable to write Metadata to file");
+        write_metadata(&mut out_fh, sfasta.metadata.as_ref().unwrap())
+            .expect("Unable to write Metadata to file");
 
         loc
     }
@@ -1251,8 +1226,6 @@ mod tests
     {
         init();
 
-        let bincode_config = crate::BINCODE_CONFIG.with_fixed_int_encoding();
-
         let out_buf = Box::new(Cursor::new(Vec::new()));
 
         println!("test_data/test_convert.fasta");
@@ -1278,26 +1251,22 @@ mod tests
             .expect("Unable to read SFASTA Marker");
         assert!(sfasta_marker == "sfasta".as_bytes());
 
-        let _version: u64 =
-            bincode::decode_from_std_read(&mut out_buf, bincode_config)
-                .unwrap();
+        let version = {
+            let mut bytes = [0u8; 8];
+            out_buf
+                .read_exact(&mut bytes)
+                .expect("Unable to read SFASTA version");
+            u64::from_le_bytes(bytes)
+        };
+        assert_eq!(version, 1);
 
-        let directory: DirectoryOnDisk =
-            bincode::decode_from_std_read(&mut out_buf, bincode_config)
-                .unwrap();
+        let _directory = read_directory_on_disk(&mut out_buf).unwrap();
 
-        let _dir = directory;
-
-        let parameters: Parameters =
-            bincode::decode_from_std_read(&mut out_buf, bincode_config)
-                .unwrap();
-
+        let parameters: Parameters = read_parameters(&mut out_buf).unwrap();
         println!("{:?}", parameters);
         assert!(parameters.block_size == 8);
 
-        let _metadata: Metadata =
-            bincode::decode_from_std_read(&mut out_buf, bincode_config)
-                .unwrap();
+        let _metadata: Metadata = read_metadata(&mut out_buf).unwrap();
 
         // TODO: Add more tests
     }

@@ -37,6 +37,245 @@ struct IdIndexPageIndex
 }
 
 const BPLUS_MAGIC_U32: u32 = 0x4250_4c43;
+const SFASTA_FORMAT_VERSION: u64 = 1;
+const SFASTA_METADATA_FORMAT_VERSION: u8 = 1;
+
+pub(crate) fn write_u8_le<W>(out: &mut W, value: u8) -> io::Result<()>
+where
+    W: Write,
+{
+    out.write_all(&[value])
+}
+
+pub(crate) fn write_u32_le<W>(out: &mut W, value: u32) -> io::Result<()>
+where
+    W: Write,
+{
+    out.write_all(&value.to_le_bytes())
+}
+
+pub(crate) fn write_u64_le<W>(out: &mut W, value: u64) -> io::Result<()>
+where
+    W: Write,
+{
+    out.write_all(&value.to_le_bytes())
+}
+
+fn write_usize_as_u64<W>(out: &mut W, value: usize) -> io::Result<()>
+where
+    W: Write,
+{
+    let value = u64::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "value does not fit in fixed u64 field",
+        )
+    })?;
+    write_u64_le(out, value)
+}
+
+fn read_u8_le<R>(input: &mut R) -> io::Result<u8>
+where
+    R: Read,
+{
+    let mut value = [0u8; 1];
+    input.read_exact(&mut value)?;
+    Ok(value[0])
+}
+
+fn read_u32_le<R>(input: &mut R) -> io::Result<u32>
+where
+    R: Read,
+{
+    let mut value = [0u8; 4];
+    input.read_exact(&mut value)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+fn read_u64_le<R>(input: &mut R) -> io::Result<u64>
+where
+    R: Read,
+{
+    let mut value = [0u8; 8];
+    input.read_exact(&mut value)?;
+    Ok(u64::from_le_bytes(value))
+}
+
+fn write_optional_string<W>(
+    out: &mut W,
+    value: &Option<String>,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    match value {
+        Some(value) => {
+            write_u8_le(out, 1)?;
+            let bytes = value.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "metadata string too long for fixed layout",
+                )
+            })?;
+            write_u32_le(out, len)?;
+            out.write_all(bytes)
+        }
+        None => write_u8_le(out, 0),
+    }
+}
+
+fn read_optional_string<R>(input: &mut R) -> io::Result<Option<String>>
+where
+    R: Read,
+{
+    match read_u8_le(input)? {
+        0 => Ok(None),
+        1 => {
+            let len = read_u32_le(input)? as usize;
+            let mut value = vec![0u8; len];
+            input.read_exact(&mut value)?;
+            Ok(Some(String::from_utf8(value).map_err(|x| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid UTF-8 in metadata string: {x}"),
+                )
+            })?))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid metadata string option marker: {other}"),
+        )),
+    }
+}
+
+pub(crate) fn write_directory_on_disk<W>(
+    out: &mut W,
+    dir: &DirectoryOnDisk,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    write_u64_le(out, dir.index_loc)?;
+    write_u64_le(out, dir.ids_loc)?;
+    write_u64_le(out, dir.seqlocs_loc)?;
+    write_u64_le(out, dir.scores_loc)?;
+    write_u64_le(out, dir.masking_loc)?;
+    write_u64_le(out, dir.headers_loc)?;
+    write_u64_le(out, dir.sequences_loc)?;
+    write_u64_le(out, dir.flags_loc)?;
+    write_u64_le(out, dir.modifications_loc)?;
+    write_u64_le(out, dir.signals_loc)?;
+    Ok(())
+}
+
+pub(crate) fn read_directory_on_disk<R>(
+    input: &mut R,
+) -> io::Result<DirectoryOnDisk>
+where
+    R: Read,
+{
+    Ok(DirectoryOnDisk {
+        index_loc: read_u64_le(input)?,
+        ids_loc: read_u64_le(input)?,
+        seqlocs_loc: read_u64_le(input)?,
+        scores_loc: read_u64_le(input)?,
+        masking_loc: read_u64_le(input)?,
+        headers_loc: read_u64_le(input)?,
+        sequences_loc: read_u64_le(input)?,
+        flags_loc: read_u64_le(input)?,
+        modifications_loc: read_u64_le(input)?,
+        signals_loc: read_u64_le(input)?,
+    })
+}
+
+pub(crate) fn write_parameters<W>(
+    out: &mut W,
+    parameters: &Parameters,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    write_u32_le(out, parameters.block_size)
+}
+
+pub(crate) fn read_parameters<R>(input: &mut R) -> io::Result<Parameters>
+where
+    R: Read,
+{
+    Ok(Parameters {
+        block_size: read_u32_le(input)?,
+    })
+}
+
+pub(crate) fn write_metadata<W>(
+    out: &mut W,
+    metadata: &Metadata,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    write_u8_le(out, SFASTA_METADATA_FORMAT_VERSION)?;
+    write_optional_string(out, &metadata.created_by)?;
+    write_optional_string(out, &metadata.citation_doi)?;
+    write_optional_string(out, &metadata.citation_url)?;
+    write_optional_string(out, &metadata.citation_authors)?;
+    write_u64_le(out, metadata.date_created)?;
+    write_optional_string(out, &metadata.title)?;
+    write_optional_string(out, &metadata.description)?;
+    write_optional_string(out, &metadata.notes)?;
+    write_optional_string(out, &metadata.download_url)?;
+    write_optional_string(out, &metadata.homepage_url)?;
+    match metadata.version {
+        Some(version) => {
+            write_u8_le(out, 1)?;
+            write_usize_as_u64(out, version)?;
+        }
+        None => write_u8_le(out, 0)?,
+    }
+    Ok(())
+}
+
+pub(crate) fn read_metadata<R>(input: &mut R) -> io::Result<Metadata>
+where
+    R: Read,
+{
+    let metadata_version = read_u8_le(input)?;
+    if metadata_version != SFASTA_METADATA_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unsupported metadata format version: {metadata_version}"),
+        ));
+    }
+
+    Ok(Metadata {
+        created_by: read_optional_string(input)?,
+        citation_doi: read_optional_string(input)?,
+        citation_url: read_optional_string(input)?,
+        citation_authors: read_optional_string(input)?,
+        date_created: read_u64_le(input)?,
+        title: read_optional_string(input)?,
+        description: read_optional_string(input)?,
+        notes: read_optional_string(input)?,
+        download_url: read_optional_string(input)?,
+        homepage_url: read_optional_string(input)?,
+        version: match read_u8_le(input)? {
+            0 => None,
+            1 => Some(usize::try_from(read_u64_le(input)?).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Metadata.version value does not fit usize",
+                )
+            })?),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid metadata version marker: {other}"),
+                ));
+            }
+        },
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct IdIndex
@@ -318,27 +557,20 @@ impl IdIndex
             });
         }
 
-        let bincode_config = crate::BINCODE_CONFIG
-            .with_fixed_int_encoding()
-            .with_limit::<{ 4 * 1024 * 1024 }>();
-
         in_buf
             .seek(SeekFrom::Start(pos))
             .map_err(|x| format!("Unable to seek id index: {x}"))?;
 
-        let count: u64 =
-            bincode::decode_from_std_read(&mut in_buf, bincode_config)
-                .map_err(|x| format!("Unable to read id index count: {x}"))?;
+        let count = Self::read_u64_le(&mut in_buf)
+            .map_err(|x| format!("Unable to read id index count: {x}"))?;
 
         let mut entries = Vec::with_capacity(
             usize::try_from(count).map_err(|_| "id index too large")?,
         );
         for _ in 0..count {
-            let id_len: u32 =
-                bincode::decode_from_std_read(&mut in_buf, bincode_config)
-                    .map_err(|x| {
-                        format!("Unable to read id index key length: {x}")
-                    })?;
+            let id_len = Self::read_u32_le(&mut in_buf).map_err(|x| {
+                format!("Unable to read id index key length: {x}")
+            })?;
             let mut id = vec![
                 0u8;
                 usize::try_from(id_len).map_err(
@@ -348,17 +580,29 @@ impl IdIndex
             in_buf
                 .read_exact(&mut id)
                 .map_err(|x| format!("Unable to read id index key: {x}"))?;
-            let loc: u32 =
-                bincode::decode_from_std_read(&mut in_buf, bincode_config)
-                    .map_err(|x| {
-                        format!("Unable to read id index location: {x}")
-                    })?;
+            let loc = Self::read_u32_le(&mut in_buf).map_err(|x| {
+                format!("Unable to read id index location: {x}")
+            })?;
             entries.push((id, loc));
         }
 
         Ok(Self {
             storage: IdIndexStorage::Legacy(entries),
         })
+    }
+
+    fn read_u32_le<R: Read>(in_buf: &mut R) -> io::Result<u32>
+    {
+        let mut bytes = [0u8; 4];
+        in_buf.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64_le<R: Read>(in_buf: &mut R) -> io::Result<u64>
+    {
+        let mut bytes = [0u8; 8];
+        in_buf.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
     }
 }
 
@@ -918,54 +1162,99 @@ impl<'sfa> SfastaParser<'sfa>
             ));
         }
 
-        let mut sfasta = Sfasta {
-            version: match bincode::decode_from_std_read(
-                &mut in_buf,
-                bincode_config_fixed,
-            ) {
-                Ok(x) => x,
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA directory: {y}"
-                    ));
-                }
-            },
-            ..Default::default()
+        let version = match read_u64_le(&mut in_buf) {
+            Ok(x) => x,
+            Err(y) => {
+                return Err(format!("Error reading SFASTA version: {y}"));
+            }
         };
-
-        if sfasta.version != 1 {
+        if version != SFASTA_FORMAT_VERSION {
             return Result::Err(format!(
                 "Invalid SFASTA Format. File is version {} but this library only supports version 1",
-                sfasta.version
+                version
             ));
         }
+
+        let headers_start = in_buf.stream_position().unwrap();
+        let (directory, parameters, metadata): (
+            DirectoryOnDisk,
+            Parameters,
+            Metadata,
+        ) = (|| -> Result<(DirectoryOnDisk, Parameters, Metadata), String> {
+            let directory = read_directory_on_disk(&mut in_buf).map_err(
+                |x| format!("Error reading SFASTA directory: {x}"),
+            )?;
+            let parameters = read_parameters(&mut in_buf).map_err(
+                |x| format!("Error reading SFASTA parameters: {x}"),
+            )?;
+            let metadata = read_metadata(&mut in_buf).map_err(
+                |x| format!("Error reading SFASTA metadata: {x}"),
+            )?;
+
+            Ok((directory, parameters, metadata))
+        })()
+        .or_else(|manual_error| {
+            in_buf
+                .seek(SeekFrom::Start(headers_start))
+                .map_err(|x| {
+                    format!(
+                        "{manual_error}. Unable to rewind for legacy read: {x}"
+                    )
+                })?;
+
+            Ok((
+                bincode::decode_from_std_read(
+                    &mut in_buf,
+                    bincode_config_fixed,
+                )
+                .map_err(|x| {
+                    format!(
+                        "Error reading legacy SFASTA directory: {x}. Details: {manual_error}"
+                    )
+                })?,
+                bincode::decode_from_std_read(
+                    &mut in_buf,
+                    bincode_config_fixed,
+                )
+                .map_err(|x| {
+                    format!(
+                        "Error reading legacy SFASTA parameters: {x}. Details: {manual_error}"
+                    )
+                })?,
+                bincode::decode_from_std_read(
+                    &mut in_buf,
+                    bincode_config_fixed,
+                )
+                .map_err(|x| {
+                    format!(
+                        "Error reading legacy SFASTA metadata: {x}. Details: {manual_error}"
+                    )
+                })?,
+            ))
+        })
+        .map_err(|x: String| {
+            format!("Unable to parse SFASTA headers: {x}")
+        })?;
 
         // TODO: In the future, with different versions, we will need to do
         // different things when we inevitabily introduce
         // incompatabilities...
 
-        log::info!("Parsing DirectoryOnDisk");
-
-        let dir: DirectoryOnDisk = match bincode::decode_from_std_read(
-            &mut in_buf,
-            bincode_config_fixed,
-        ) {
-            Ok(x) => x,
-            Err(y) => {
-                return Result::Err(format!(
-                    "Error reading SFASTA directory: {y}"
-                ));
-            }
+        let mut sfasta = Sfasta {
+            version,
+            parameters: Some(parameters),
+            metadata: Some(metadata),
+            ..Default::default()
         };
 
-        match dir.sanity_check(buffer_length) {
+        match directory.sanity_check(buffer_length) {
             Ok(_) => (),
             Err(x) => {
                 return Result::Err(format!("Invalid SFASTA directory: {x}"));
             }
         }
 
-        sfasta.directory = dir.into();
+        sfasta.directory = directory.into();
 
         log::info!("Loading Index");
         if sfasta.directory.index_loc.is_some() {
@@ -1439,5 +1728,41 @@ mod tests
         println!("{:#?}", out);
         sfasta.find("test4").unwrap().unwrap();
         sfasta.find("test5").unwrap().unwrap();
+    }
+
+    #[test]
+    pub fn test_id_index_from_buffer_legacy()
+    {
+        let mut index_data = Vec::new();
+        index_data.extend_from_slice(&(2u64).to_le_bytes());
+        index_data.extend_from_slice(&(3u32).to_le_bytes());
+        index_data.extend_from_slice(b"bar");
+        index_data.extend_from_slice(&(7u32).to_le_bytes());
+        index_data.extend_from_slice(&(3u32).to_le_bytes());
+        index_data.extend_from_slice(b"foo");
+        index_data.extend_from_slice(&(5u32).to_le_bytes());
+
+        let mut input = BufReader::new(Cursor::new(index_data));
+        let index = IdIndex::from_buffer(&mut input, 0)
+            .expect("Unable to read legacy id index");
+
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.find("bar"), Some(7));
+        assert_eq!(index.find("foo"), Some(5));
+        assert_eq!(index.find("baz"), None);
+    }
+
+    #[test]
+    pub fn test_id_index_from_buffer_legacy_handles_eof()
+    {
+        let mut index_data = Vec::new();
+        index_data.extend_from_slice(&(1u64).to_le_bytes());
+        index_data.extend_from_slice(&(4u32).to_le_bytes());
+        index_data.extend_from_slice(b"abc");
+
+        let mut input = BufReader::new(Cursor::new(index_data));
+        let err = IdIndex::from_buffer(&mut input, 0).unwrap_err();
+
+        assert!(err.contains("Unable to read id index key:"));
     }
 }

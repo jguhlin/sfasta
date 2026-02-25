@@ -7,6 +7,11 @@
 - [x] `libsfasta` now calls the above manual decoders in index lookup:
   - `libsfasta/src/formats/sfasta.rs`
 - [x] `sfasta_index` no longer depends on bincode directly and uses local patched bincode only via workspace resolution.
+- [x] Temp-run spill format in conversion is hand-rolled for ID-index input sorting.
+- [x] `Sfasta` header serialization/deserialization is now manual:
+  - `libsfasta/src/conversion.rs`
+  - `libsfasta/src/formats/sfasta.rs`
+- [x] Legacy ID-index parser path is now manual.
 
 ## Places to avoid serde/bincode and hand-roll (high priority)
 ### 1) `libsfasta/src/datatypes/stores/bytes_block_store.rs`
@@ -28,19 +33,16 @@
 
 ### 2) `libsfasta/src/conversion.rs`
 - `IdIndexBuildInputBuilder::flush_run`:
-  - external-run temp file writes use bincode for `(count, len, bytes, loc)`.
+  - [x] external-run temp file writes use hand-rolled LE for `(count, len, bytes, loc)`.
   - this is external merge pipeline; hand-rolled format reduces overhead and removes format ambiguity:
     - `u64 record_count`
     - repeated: `u32 id_len + id bytes + u32 loc`
 - `Sfasta` header writes/reads (`write_headers`, `from_buffer`-style reads in `formats/sfasta.rs`):
-  - directory/version/parameters/metadata are currently bincode.
-  - these are fixed schema elements in file format and can be made manual for strict control.
-  - _Do this when format stability is required and backward compatibility for these sections is handled explicitly._
+  - [x] directory/version/parameters/metadata are now manual LE codecs.
 
 ### 3) `libsfasta/src/formats/sfasta.rs`
-- Legacy id-index path:
-  - current fallback in `from_buffer` parses `(count, id_len, id, loc)` with bincode.
-  - this path is already for legacy migration, but if we want fully local, explicit manual decode should replace it.
+- [x] Legacy id-index path:
+  - fallback in `from_buffer` parses `(count, id_len, id, loc)` with manual LE codecs.
 
 ### 4) `fractaltree` crate (if still shipped)
 - `fractaltree/src/disk.rs`, `fractaltree/src/lib.rs`, and related benches use bincode broadly.
