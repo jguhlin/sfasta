@@ -1,0 +1,57 @@
+# Bincode Hand-Roll TODO
+
+## Status: Completed
+- `sfasta_index` page codecs are now manual LE encoders/decoders for hot paths:
+  - `sfasta_index/src/build.rs` (`BPlusTreeBuilder` serialization)
+  - `sfasta_index/src/search.rs` (`SearchFrame::from_leaf_page` / `from_internal_page`)
+- `libsfasta` now calls the above manual decoders in index lookup:
+  - `libsfasta/src/formats/sfasta.rs`
+- `sfasta_index` no longer depends on bincode directly and uses local patched bincode only via workspace resolution.
+
+## Places to avoid serde/bincode and hand-roll (high priority)
+### 1) `libsfasta/src/datatypes/stores/bytes_block_store.rs`
+- `write_header`:
+  - currently writes `compression_config`, `block_locations_pos`, `block_size` via bincode.
+  - this is per-file header and should become fixed-layout LE writes for deterministic bytes.
+- `get_block_uncached`:
+  - currently reads compressed block bytes via `bincode::decode_from_std_read`.
+  - this is in the read hot path for sequence access; replace with fixed prefix+payload format (e.g. `u64 len + raw payload`).
+- `from_buffer`:
+  - currently decodes header via bincode; should parse the header via fixed LE fields for symmetry.
+
+### 2) `libsfasta/src/conversion.rs`
+- `IdIndexBuildInputBuilder::flush_run`:
+  - external-run temp file writes use bincode for `(count, len, bytes, loc)`.
+  - this is external merge pipeline; hand-rolled format reduces overhead and removes format ambiguity:
+    - `u64 record_count`
+    - repeated: `u32 id_len + id bytes + u32 loc`
+- `Sfasta` header writes/reads (`write_headers`, `from_buffer`-style reads in `formats/sfasta.rs`):
+  - directory/version/parameters/metadata are currently bincode.
+  - these are fixed schema elements in file format and can be made manual for strict control.
+  - _Do this when format stability is required and backward compatibility for these sections is handled explicitly._
+
+### 3) `libsfasta/src/formats/sfasta.rs`
+- Legacy id-index path:
+  - current fallback in `from_buffer` parses `(count, id_len, id, loc)` with bincode.
+  - this path is already for legacy migration, but if we want fully local, explicit manual decode should replace it.
+
+### 4) `fractaltree` crate (if still shipped)
+- `fractaltree/src/disk.rs`, `fractaltree/src/lib.rs`, and related benches use bincode broadly.
+- If this crate remains in production, move it to fixed-layout codecs before considering it stable.
+- If fractaltree is kept only as a reference/legacy tree, this can be deferred.
+
+## Places that are lower priority / acceptable to keep serde/bincode for now
+- `libsfasta/src/datatypes/simple/*`, `libsfasta/src/datatypes/seq_loc.rs`, `compression/src/lib.rs`:
+  - these are config/metadata/container serializations and/or internal algorithm crates, not in the most latency-sensitive read path.
+  - keep serde/bincode until we define a dedicated binary schema plan for those sections.
+
+## Working rule for future code
+Use serde/bincode only when:
+- schema is unstable,
+- binary compatibility is not critical,
+- and the data is not on the hot read/write path.
+
+Use manual LE codecs when:
+- layout must be exactly fixed,
+- data is page-oriented or random-access hot path,
+- or cross-version deterministic layout is required.
