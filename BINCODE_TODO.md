@@ -45,8 +45,11 @@
   - fallback in `from_buffer` parses `(count, id_len, id, loc)` with manual LE codecs.
 
 ### 4) `fractaltree` crate (if still shipped)
-- `fractaltree/src/disk.rs`, `fractaltree/src/lib.rs`, and related benches use bincode broadly.
-- If this crate remains in production, move it to fixed-layout codecs before considering it stable.
+- [x] `fractaltree/src/disk.rs` now uses explicit LE fixed-layout framing for the tree/node record boundaries (magic fields, lengths, offsets, compression config, node payload sizes).
+  - Remaining value/key material is serialized via local bincode payloads for generic types where needed, but structural format is no longer fully bincode-driven.
+- `fractaltree/src/lib.rs` trait aliases are still bincode-bound and can be further simplified only if `fractaltree` is a long-term in-product primitive.
+- Benchmarks in `fractaltree/benches/integer_compression.rs` still compare plain-bincode as a baseline and are intentionally left as-is.
+- If this crate remains in production, evaluate removing bincode trait bounds from `Key`/`Value` and key/value payload codecs next.
 - If fractaltree is kept only as a reference/legacy tree, this can be deferred.
 
 ## Places that are lower priority / acceptable to keep serde/bincode for now

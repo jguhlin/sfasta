@@ -1,9 +1,8 @@
 use std::{
-    io::{BufRead, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     ops::SubAssign,
 };
 
-use bincode::{BorrowDecode, Decode, Encode};
 use pulp::Arch;
 
 use crate::*;
@@ -28,59 +27,188 @@ pub struct FractalTreeDisk<K: Key, V: Value>
     pub compression: Option<CompressionConfig>,
 }
 
-impl<K: Key, V: Value> Encode for FractalTreeDisk<K, V>
+fn write_u8<W>(out_buf: &mut W, value: u8) -> io::Result<()>
+where
+    W: Write,
 {
-    fn encode<E: bincode::enc::Encoder>(
-        &self,
-        encoder: &mut E,
-    ) -> core::result::Result<(), bincode::error::EncodeError>
-    {
-        bincode::Encode::encode(&self.compression, encoder)?;
-        bincode::Encode::encode(&self.start, encoder)?;
-        if self.compression.is_some() {
-            let encoded =
-                bincode::encode_to_vec(&self.root, *encoder.config()).unwrap();
-            let data = self
-                .compression
-                .as_ref()
-                .unwrap()
-                .compress(&encoded)
-                .unwrap();
-            bincode::Encode::encode(&data, encoder)
-        } else {
-            bincode::Encode::encode(&self.root, encoder)
-        }
+    out_buf.write_all(&[value])
+}
+
+fn write_i8<W>(out_buf: &mut W, value: i8) -> io::Result<()>
+where
+    W: Write,
+{
+    out_buf.write_all(&value.to_le_bytes())
+}
+
+fn write_u32<W>(out_buf: &mut W, value: u32) -> io::Result<()>
+where
+    W: Write,
+{
+    out_buf.write_all(&value.to_le_bytes())
+}
+
+fn write_u64<W>(out_buf: &mut W, value: u64) -> io::Result<()>
+where
+    W: Write,
+{
+    out_buf.write_all(&value.to_le_bytes())
+}
+
+fn read_u8<R>(in_buf: &mut R) -> io::Result<u8>
+where
+    R: Read,
+{
+    let mut bytes = [0u8; 1];
+    in_buf.read_exact(&mut bytes)?;
+    Ok(bytes[0])
+}
+
+fn read_i8<R>(in_buf: &mut R) -> io::Result<i8>
+where
+    R: Read,
+{
+    let mut bytes = [0u8; 1];
+    in_buf.read_exact(&mut bytes)?;
+    Ok(i8::from_le_bytes(bytes))
+}
+
+fn read_u32<R>(in_buf: &mut R) -> io::Result<u32>
+where
+    R: Read,
+{
+    let mut bytes = [0u8; 4];
+    in_buf.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64<R>(in_buf: &mut R) -> io::Result<u64>
+where
+    R: Read,
+{
+    let mut bytes = [0u8; 8];
+    in_buf.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_u8_len_vec<R>(in_buf: &mut R) -> io::Result<Vec<u8>>
+where
+    R: Read,
+{
+    let size = read_u32(in_buf)? as usize;
+    let mut data = vec![0; size];
+    in_buf.read_exact(&mut data)?;
+    Ok(data)
+}
+
+fn write_u8_len_vec<W>(out_buf: &mut W, values: &[u8]) -> io::Result<()>
+where
+    W: Write,
+{
+    write_u32(out_buf, values.len() as u32)?;
+    out_buf.write_all(values)
+}
+
+fn payload_config() -> bincode::config::Configuration
+{
+    bincode::config::standard().with_variable_int_encoding()
+}
+
+fn encode_compression_type(compression_type: &CompressionType) -> u8
+{
+    match compression_type {
+        CompressionType::ZSTD => 0,
+        CompressionType::LZ4 => 1,
+        CompressionType::SNAPPY => 2,
+        CompressionType::GZIP => 3,
+        CompressionType::NONE => 4,
+        CompressionType::XZ => 5,
+        CompressionType::BROTLI => 6,
+        CompressionType::BZIP2 => 7,
+        CompressionType::BIT2 => 8,
+        CompressionType::BIT4 => 9,
+        _ => 255,
     }
 }
 
-impl<K: Key, V: Value> Decode<()> for FractalTreeDisk<K, V>
+fn decode_compression_type(value: u8) -> io::Result<CompressionType>
 {
-    fn decode<D: bincode::de::Decoder<Context = ()>>(
-        decoder: &mut D,
-    ) -> core::result::Result<Self, bincode::error::DecodeError>
-    {
-        let compression: Option<CompressionConfig> =
-            bincode::Decode::decode(decoder)?;
-        let start: u64 = bincode::Decode::decode(decoder)?;
-        let root: NodeDisk<K, V> = if compression.is_some() {
-            let compressed: Vec<u8> = bincode::Decode::decode(decoder).unwrap();
-            let decompressed = compression
-                .as_ref()
-                .unwrap()
-                .decompress(&compressed)
-                .unwrap();
-            bincode::decode_from_slice(&decompressed, *decoder.config())
-                .unwrap()
-                .0
-        } else {
-            bincode::Decode::decode(decoder)?
-        };
-        Ok(FractalTreeDisk {
-            root,
-            start,
-            compression,
-        })
+    Ok(match value {
+        0 => CompressionType::ZSTD,
+        1 => CompressionType::LZ4,
+        2 => CompressionType::SNAPPY,
+        3 => CompressionType::GZIP,
+        4 => CompressionType::NONE,
+        5 => CompressionType::XZ,
+        6 => CompressionType::BROTLI,
+        7 => CompressionType::BZIP2,
+        8 => CompressionType::BIT2,
+        9 => CompressionType::BIT4,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid compression type",
+            ))
+        }
+    })
+}
+
+fn write_compression<W>(
+    out_buf: &mut W,
+    compression: &Option<CompressionConfig>,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    match compression {
+        Some(compression) => {
+            write_u8(out_buf, 1)?;
+            write_u8(
+                out_buf,
+                encode_compression_type(&compression.compression_type),
+            )?;
+            write_i8(out_buf, compression.compression_level)?;
+            match &compression.compression_dict {
+                Some(dict) => {
+                    write_u8(out_buf, 1)?;
+                    write_u8_len_vec(out_buf, dict)?;
+                }
+                None => {
+                    write_u8(out_buf, 0)?;
+                }
+            }
+        }
+        None => {
+            write_u8(out_buf, 0)?;
+        }
     }
+
+    Ok(())
+}
+
+fn read_compression<R>(in_buf: &mut R) -> io::Result<Option<CompressionConfig>>
+where
+    R: Read,
+{
+    let has_compression = read_u8(in_buf)?;
+    if has_compression == 0 {
+        return Ok(None);
+    }
+
+    let compression_type = decode_compression_type(read_u8(in_buf)?)?;
+    let compression_level = read_i8(in_buf)?;
+    let has_dict = read_u8(in_buf)?;
+    let compression_dict = if has_dict == 0 {
+        None
+    } else {
+        Some(read_u8_len_vec(in_buf)?)
+    };
+
+    Ok(Some(CompressionConfig {
+        compression_type,
+        compression_level,
+        compression_dict,
+    }))
 }
 
 impl<K: Key, V: Value> Default for FractalTreeDisk<K, V>
@@ -170,10 +298,26 @@ impl<K: Key, V: Value> FractalTreeDisk<K, V>
         self.root.store(&mut out_buf, &self.compression, start_pos);
 
         let tree_location = out_buf.seek(SeekFrom::Current(0)).unwrap();
-        let bincode_config =
-            bincode::config::standard().with_variable_int_encoding();
-        bincode::encode_into_std_write(&*self, &mut out_buf, bincode_config)
-            .unwrap();
+
+        write_u64(&mut out_buf, self.start).unwrap();
+        write_compression(&mut out_buf, &self.compression).unwrap();
+
+        if self.compression.is_some() {
+            let mut encoded_root = Vec::new();
+            self.root
+                .encode_payload_to_writer(&mut encoded_root)
+                .unwrap();
+            let compressed = self
+                .compression
+                .as_ref()
+                .unwrap()
+                .compress(&encoded_root)
+                .unwrap();
+            write_u32(&mut out_buf, compressed.len() as u32).unwrap();
+            out_buf.write_all(&compressed).unwrap();
+        } else {
+            self.root.encode_payload_to_writer(&mut out_buf).unwrap();
+        }
 
         Ok(tree_location)
     }
@@ -183,13 +327,28 @@ impl<K: Key, V: Value> FractalTreeDisk<K, V>
         R: Read + Seek + BufRead,
     {
         in_buf.seek(SeekFrom::Start(pos)).unwrap();
-        let bincode_config =
-            bincode::config::standard().with_variable_int_encoding();
+        let start = read_u64(&mut in_buf).unwrap();
+        let compression = read_compression(&mut in_buf).unwrap();
+        let root = if compression.is_some() {
+            let mut root = NodeDisk::from_reader_compressed(
+                &mut in_buf,
+                compression.as_ref().unwrap(),
+                false,
+            )
+            .unwrap();
+            root.state = NodeState::InMemory;
+            root
+        } else {
+            NodeDisk::from_reader_uncompressed(&mut in_buf, false).unwrap()
+        };
+        let mut root = root;
+        root.is_root = true;
 
-        let tree: FractalTreeDisk<K, V> =
-            bincode::decode_from_std_read(&mut in_buf, bincode_config).unwrap();
-
-        Ok(tree)
+        Ok(FractalTreeDisk {
+            root,
+            start,
+            compression,
+        })
     }
 }
 
@@ -255,109 +414,139 @@ pub struct NodeDisk<K, V>
     pub values: Option<Vec<V>>,
 }
 
-impl<K: Key, V: Value> Encode for NodeDisk<K, V>
+impl<K: Key, V: Value> NodeDisk<K, V>
 {
-    fn encode<E: bincode::enc::Encoder>(
-        &self,
-        encoder: &mut E,
-    ) -> core::result::Result<(), bincode::error::EncodeError>
+    fn encode_payload_to_writer<W>(&self, out_buf: &mut W) -> io::Result<()>
+    where
+        W: Write,
     {
-        bincode::Encode::encode(&self.is_leaf, encoder)?;
-        bincode::Encode::encode(&self.keys, encoder)?;
+        write_u8(out_buf, u8::from(self.is_leaf))?;
+
+        let keys = bincode::encode_to_vec(&self.keys, payload_config())
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "encode keys failed")
+            })?;
+        write_u8_len_vec(out_buf, &keys)?;
 
         if self.is_leaf {
-            bincode::Encode::encode(&self.values, encoder)?;
-        } else {
-            let locs = self
-                .children
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(|x| x.state.as_ref().unwrap())
-                .collect::<Vec<u32>>();
-
-            bincode::Encode::encode(&locs, encoder)?;
+            let values = bincode::encode_to_vec(
+                self.values.as_ref().unwrap(),
+                payload_config(),
+            )
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "encode values failed",
+                )
+            })?;
+            write_u8_len_vec(out_buf, &values)?;
+            return Ok(());
         }
+
+        let children = self.children.as_ref().unwrap();
+        write_u32(out_buf, children.len() as u32)?;
+        for child in children.iter() {
+            write_u32(out_buf, child.state.as_ref().unwrap())?;
+        }
+
         Ok(())
     }
-}
 
-impl<K: Key, V: Value> Decode<()> for NodeDisk<K, V>
-{
-    fn decode<D: bincode::de::Decoder<Context = ()>>(
-        decoder: &mut D,
-    ) -> core::result::Result<Self, bincode::error::DecodeError>
+    fn decode_payload_from_reader<R>(
+        in_buf: &mut R,
+        decode_delta: bool,
+    ) -> io::Result<Self>
+    where
+        R: Read,
     {
-        let is_leaf: bool = bincode::Decode::decode(decoder)?;
-        let keys: Vec<K> = bincode::Decode::decode(decoder)?;
+        let is_leaf = read_u8(in_buf)? != 0;
 
-        let values: Option<Vec<V>> = if is_leaf {
-            bincode::Decode::decode(decoder)?
-        } else {
-            None
-        };
+        let keys_buf = read_u8_len_vec(in_buf)?;
+        let mut keys: Vec<K> =
+            bincode::decode_from_slice(&keys_buf, payload_config())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decode keys failed",
+                    )
+                })?
+                .0;
+        if decode_delta {
+            delta_decode(&mut keys);
+        }
 
-        let children = if is_leaf {
-            None
-        } else {
-            let locs: Vec<u32> = bincode::Decode::decode(decoder)?;
-            let children: Vec<Box<NodeDisk<K, V>>> = locs
-                .iter()
-                .map(|x| Box::new(NodeDisk::<K, V>::from_loc(*x)))
-                .collect::<Vec<_>>();
-            Some(children)
-        };
+        if is_leaf {
+            let values_buf = read_u8_len_vec(in_buf)?;
+            let values: Vec<V> =
+                bincode::decode_from_slice(&values_buf, payload_config())
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "decode values failed",
+                        )
+                    })?
+                    .0;
+
+            return Ok(NodeDisk {
+                is_root: false,
+                is_leaf,
+                state: NodeState::InMemory,
+                keys,
+                children: None,
+                values: Some(values),
+            });
+        }
+
+        let child_count = read_u32(in_buf)? as usize;
+        let mut children = Vec::with_capacity(child_count);
+        for _ in 0..child_count {
+            children
+                .push(Box::new(NodeDisk::<K, V>::from_loc(read_u32(in_buf)?)));
+        }
 
         Ok(NodeDisk {
             is_root: false,
             is_leaf,
             state: NodeState::InMemory,
             keys,
-            children,
-            values,
+            children: Some(children),
+            values: None,
         })
     }
-}
 
-impl<K: Key, V: Value> BorrowDecode<'_, ()> for NodeDisk<K, V>
-{
-    fn borrow_decode<D: bincode::de::Decoder<Context = ()>>(
-        decoder: &mut D,
-    ) -> core::result::Result<Self, bincode::error::DecodeError>
+    fn from_reader_uncompressed<R>(
+        in_buf: &mut R,
+        decode_delta: bool,
+    ) -> io::Result<Self>
+    where
+        R: Read,
     {
-        let is_leaf: bool = bincode::Decode::decode(decoder)?;
-        let keys: Vec<K> = bincode::Decode::decode(decoder)?;
-
-        let values: Option<Vec<V>> = if is_leaf {
-            bincode::Decode::decode(decoder)?
-        } else {
-            None
-        };
-
-        let children = if is_leaf {
-            None
-        } else {
-            let locs: Vec<u32> = bincode::Decode::decode(decoder)?;
-            let children: Vec<Box<NodeDisk<K, V>>> = locs
-                .iter()
-                .map(|x| Box::new(NodeDisk::<K, V>::from_loc(*x)))
-                .collect::<Vec<_>>();
-            Some(children)
-        };
-
-        Ok(NodeDisk {
-            is_root: false,
-            is_leaf,
-            state: NodeState::InMemory,
-            keys: keys.to_vec(),
-            children,
-            values,
-        })
+        Self::decode_payload_from_reader(in_buf, decode_delta)
     }
-}
 
-impl<K: Key, V: Value> NodeDisk<K, V>
-{
+    fn from_reader_compressed<R>(
+        in_buf: &mut R,
+        compression: &CompressionConfig,
+        decode_delta: bool,
+    ) -> io::Result<Self>
+    where
+        R: Read,
+    {
+        let compressed_len = read_u32(in_buf)? as usize;
+        let mut compressed = vec![0u8; compressed_len];
+        in_buf.read_exact(&mut compressed)?;
+        let decompressed =
+            compression.decompress(&compressed).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("node decompress failed: {e}"),
+                )
+            })?;
+
+        let mut cursor = io::Cursor::new(decompressed);
+        Self::from_reader_uncompressed(&mut cursor, decode_delta)
+    }
+
     pub fn from_loc(loc: u32) -> Self
     {
         NodeDisk {
@@ -383,26 +572,15 @@ impl<K: Key, V: Value> NodeDisk<K, V>
             .unwrap();
 
         *self = if compression.is_some() {
-            let config = bincode::config::standard()
-                .with_variable_int_encoding()
-                .with_limit::<{ 8 * 1024 * 1024 }>();
-
-            let compressed: Vec<u8> =
-                bincode::decode_from_std_read(in_buf, config).unwrap();
-            let decompressed = compression
-                .as_ref()
-                .unwrap()
-                .decompress(&compressed)
-                .unwrap();
-            bincode::decode_from_slice(&decompressed, config).unwrap().0
+            Self::from_reader_compressed(
+                in_buf,
+                compression.as_ref().unwrap(),
+                true,
+            )
+            .unwrap()
         } else {
-            let config = bincode::config::standard()
-                .with_variable_int_encoding()
-                .with_limit::<{ 1024 * 1024 }>();
-            bincode::decode_from_std_read(in_buf, config).unwrap()
+            Self::from_reader_uncompressed(in_buf, true).unwrap()
         };
-
-        delta_decode(&mut self.keys);
     }
 
     // todo: This doesn't work, need to account for compression better
@@ -434,12 +612,6 @@ impl<K: Key, V: Value> NodeDisk<K, V>
     ) where
         W: Write + Seek,
     {
-        let config = bincode::config::standard()
-            .with_variable_int_encoding()
-            .with_limit::<{ 1024 * 1024 }>();
-
-        // let mut new_self = self.clone();
-
         // Make sure all the children are stored first...
         if !self.is_leaf {
             for child in self.children.as_mut().unwrap() {
@@ -453,15 +625,10 @@ impl<K: Key, V: Value> NodeDisk<K, V>
         // Don't store the root separately...
         if !self.is_root {
             delta_encode(&mut self.keys);
-
-            match bincode::encode_into_std_write(&*self, out_buf, config) {
-                Ok(size) => {
-                    sample_sizes.push(size);
-                }
-                Err(e) => {
-                    panic!("Error bincoding NodeDisk: {:?}", e)
-                }
-            }
+            let mut encoded = Vec::new();
+            self.encode_payload_to_writer(&mut encoded).unwrap();
+            out_buf.write_all(&encoded).unwrap();
+            sample_sizes.push(encoded.len());
 
             self.state = NodeState::OnDisk(cur_pos as u32);
             self.children = None;
@@ -490,43 +657,24 @@ impl<K: Key, V: Value> NodeDisk<K, V>
         // Don't store the root separately...
         if !self.is_root {
             if compression.is_some() {
-                let config = bincode::config::standard()
-                    .with_variable_int_encoding()
-                    .with_limit::<{ 1024 * 1024 }>();
-
                 delta_encode(&mut self.keys);
-                let uncompressed: Vec<u8> =
-                    bincode::encode_to_vec(&*self, config).unwrap();
+                let mut encoded = Vec::new();
+                self.encode_payload_to_writer(&mut encoded).unwrap();
 
-                let compressed = compression
-                    .as_ref()
-                    .unwrap()
-                    .compress(&uncompressed)
-                    .unwrap();
-                match bincode::encode_into_std_write(
-                    &compressed,
-                    out_buf,
-                    config,
-                ) {
-                    Ok(_size) => (), // log::debug!("Compressed size of
-                    // NodeDisk with {:?}: {}",
-                    // compression.as_ref().unwrap().
-                    // compression_type, size),
-                    Err(e) => {
-                        panic!("Error compressing NodeDisk: {:?}", e)
-                    }
-                }
-
+                let compressed =
+                    compression.as_ref().unwrap().compress(&encoded).unwrap();
+                write_u32(out_buf, compressed.len() as u32).unwrap();
+                out_buf.write_all(&compressed).unwrap();
+                // log::debug!("Compressed size of
+                // NodeDisk with {:?}: {}",
+                // compression.as_ref().unwrap().
+                // compression_type, size),
                 self.state = NodeState::OnDisk(cur_pos as u32 - start as u32);
                 self.children = None;
                 self.values = None;
             } else {
                 delta_encode(&mut self.keys);
-                let config = bincode::config::standard()
-                    .with_variable_int_encoding()
-                    .with_limit::<{ 1024 * 1024 }>();
-                bincode::encode_into_std_write(&*self, out_buf, config)
-                    .unwrap();
+                self.encode_payload_to_writer(out_buf).unwrap();
 
                 self.state = NodeState::OnDisk(cur_pos as u32 - start as u32);
                 self.children = None;
@@ -800,11 +948,7 @@ mod tests
 
         buf.seek(SeekFrom::Start(tree_loc)).unwrap();
         let mut tree: FractalTreeDisk<u32, u32> =
-            bincode::decode_from_std_read(
-                &mut buf,
-                bincode::config::standard().with_variable_int_encoding(),
-            )
-            .unwrap();
+            FractalTreeDisk::from_buffer(&mut buf, tree_loc).unwrap();
         assert!(tree.root.keys == orig_root_keys);
 
         let result = tree.search(&mut buf, &1);
@@ -890,11 +1034,7 @@ mod tests
 
         buf.seek(SeekFrom::Start(tree_loc)).unwrap();
         let mut tree: FractalTreeDisk<u32, u32> =
-            bincode::decode_from_std_read(
-                &mut buf,
-                bincode::config::standard().with_variable_int_encoding(),
-            )
-            .unwrap();
+            FractalTreeDisk::from_buffer(&mut buf, tree_loc).unwrap();
         assert!(tree.root.keys == orig_root_keys);
 
         let result = tree.search(&mut buf, &1);
