@@ -18,14 +18,6 @@ use sfasta_index::{
     paged_array::{PagedArray, PagedArrayBuilder},
 };
 
-const BYTES_BLOCK_STORE_HEADER_VERSION: u16 = 1;
-
-#[inline]
-fn write_u16_le<W: Write>(out_buf: &mut W, value: u16)
-{
-    out_buf.write_all(&value.to_le_bytes()).unwrap();
-}
-
 #[inline]
 fn write_u32_le<W: Write>(out_buf: &mut W, value: u32)
 {
@@ -48,14 +40,6 @@ fn write_i8<W: Write>(out_buf: &mut W, value: i8)
 fn write_u8<W: Write>(out_buf: &mut W, value: u8)
 {
     out_buf.write_all(&[value]).unwrap();
-}
-
-#[inline]
-fn read_u16_le<R: Read>(in_buf: &mut R) -> std::io::Result<u16>
-{
-    let mut buf = [0u8; 2];
-    in_buf.read_exact(&mut buf)?;
-    Ok(u16::from_le_bytes(buf))
 }
 
 #[inline]
@@ -536,7 +520,6 @@ impl BytesBlockStoreBuilder
         W: Write + Seek,
     {
         out_buf.seek(SeekFrom::Start(pos)).unwrap();
-        write_u16_le(&mut out_buf, BYTES_BLOCK_STORE_HEADER_VERSION);
         write_compression_config(
             &mut out_buf,
             self.compression_config.as_ref(),
@@ -749,14 +732,6 @@ impl BytesBlockStore
         R: Read + Seek + Send + Sync + BufRead,
     {
         in_buf.seek(SeekFrom::Start(starting_pos)).unwrap();
-        let version = read_u16_le(&mut in_buf)
-            .map_err(|e| format!("Error decoding block store version: {e}"))?;
-        if version != BYTES_BLOCK_STORE_HEADER_VERSION {
-            return Err(format!(
-                "Unsupported block store header version: {version}"
-            ));
-        }
-
         let compression_config = read_compression_config(&mut in_buf)
             .map_err(|e| format!("Error decoding compression config: {e}"))?;
         let block_locations_pos = read_u64_le(&mut in_buf)

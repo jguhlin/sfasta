@@ -12,6 +12,7 @@
 ### 1) `libsfasta/src/datatypes/stores/bytes_block_store.rs`
 - [x] `write_header`:
   - now writes `compression_config`, `block_locations_pos`, `block_size` as fixed-layout LE fields.
+- [x] removed per-section versioning from block store headers; file-level `sfasta` version remains authoritative (currently at the container header, right after `sfasta` magic).
 - [x] `get_block_uncached`:
   - now reads block payload as fixed `[u32 compressed_len][compressed_bytes]`.
 - [x] `from_buffer`:
