@@ -5,7 +5,6 @@ use std::{
 
 const MAX_PREFIX_LEN: usize = u16::MAX as usize;
 const FRONT_CODED_RESTART_MAGIC: &[u8; 4] = b"FRSC";
-const FRONT_CODED_RESTART_VERSION: u16 = 1;
 const FRONT_CODED_RESTART_FOOTER_LEN: usize =
     FRONT_CODED_RESTART_MAGIC.len() + 4;
 
@@ -296,16 +295,6 @@ fn parse_front_coded_restart_table(
 
     let meta_start = magic_start - meta_len;
     let mut cursor = meta_start;
-    let version = read_u16(&mut cursor, bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "front-coded restart metadata missing version",
-        )
-    })?;
-    if version != FRONT_CODED_RESTART_VERSION {
-        return Ok(None);
-    }
-
     let restart_interval = read_u16(&mut cursor, bytes).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -642,7 +631,6 @@ where
             }
 
             let mut meta = Vec::new();
-            write_u16(&mut meta, FRONT_CODED_RESTART_VERSION)?;
             write_u16(
                 &mut meta,
                 u16::try_from(interval).map_err(|_| {

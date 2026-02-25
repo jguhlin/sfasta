@@ -12,7 +12,6 @@ use std::{
 };
 
 const MAGIC: u32 = 0x4250_4c43;
-const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BPlusTreeMeta
@@ -390,7 +389,7 @@ where
         let meta = self.finish()?;
         let start = out.stream_position()?;
 
-        const MAGIC_LEN: usize = 8;
+        const MAGIC_LEN: usize = 4;
         const HEADER_LEN: usize = 9 * 8;
         const DIRECTORY_ENTRY_LEN: usize = 4 + 4 + 8 + 8 + 8 + 8;
         let header_len =
@@ -434,7 +433,6 @@ where
         }
 
         out.write_all(&MAGIC.to_le_bytes())?;
-        out.write_all(&VERSION.to_le_bytes())?;
         out.write_all(
             &u64::try_from(meta.order)
                 .map_err(|_| {
@@ -881,14 +879,6 @@ impl BPlusTreeMeta
             ));
         }
 
-        let version = read_u32(input)?;
-        if version != VERSION && version != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported B+ tree version",
-            ));
-        }
-
         let order = usize::try_from(read_u64(input)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "order exceeds usize")
         })?;
@@ -916,45 +906,36 @@ impl BPlusTreeMeta
                 )
             })?;
         let root_page = read_u64(input)?;
-        let (duplicate_policy, pages_sorted_by_id, page_ids_contiguous) =
-            if version >= 2 {
-                let duplicate_policy = match read_u64(input)? {
-                    0 => DuplicatePolicy::Allow,
-                    1 => DuplicatePolicy::Reject,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid duplicate policy",
-                        ));
-                    }
-                };
-
-                let pages_sorted_by_id = match read_u64(input)? {
-                    0 => false,
-                    1 => true,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid page order flag",
-                        ));
-                    }
-                };
-
-                let page_ids_contiguous = match read_u64(input)? {
-                    0 => false,
-                    1 => true,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid page id flag",
-                        ));
-                    }
-                };
-
-                (duplicate_policy, pages_sorted_by_id, page_ids_contiguous)
-            } else {
-                (DuplicatePolicy::Allow, true, true)
-            };
+        let duplicate_policy = match read_u64(input)? {
+            0 => DuplicatePolicy::Allow,
+            1 => DuplicatePolicy::Reject,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid duplicate policy",
+                ));
+            }
+        };
+        let pages_sorted_by_id = match read_u64(input)? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid page order flag",
+                ));
+            }
+        };
+        let page_ids_contiguous = match read_u64(input)? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid page id flag",
+                ));
+            }
+        };
 
         let page_count = leaf_pages.saturating_add(internal_pages);
         let mut pages = Vec::with_capacity(page_count);

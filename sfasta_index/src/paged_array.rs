@@ -6,7 +6,6 @@ use std::{
 };
 
 const PAGED_ARRAY_MAGIC: u32 = 0x5041_4745;
-const PAGED_ARRAY_VERSION: u32 = 2;
 
 /// Metadata for one packed page in a `PagedArray`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -278,7 +277,6 @@ impl<T: FixedWidthValue> PagedArray<T>
     {
         let start_pos = out.stream_position()?;
         out.write_all(&PAGED_ARRAY_MAGIC.to_le_bytes())?;
-        out.write_all(&PAGED_ARRAY_VERSION.to_le_bytes())?;
         out.write_all(
             &u64::try_from(self.logical_items_per_page)
                 .map_err(|_| {
@@ -346,14 +344,6 @@ impl<T: FixedWidthValue> PagedArray<T>
             ));
         }
 
-        let version = read_u32(input)?;
-        if !(version == 1 || version == PAGED_ARRAY_VERSION) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported paged array version",
-            ));
-        }
-
         let logical_items_per_page = usize::try_from(read_u64(input)?)
             .map_err(|_| {
                 io::Error::new(
@@ -373,27 +363,21 @@ impl<T: FixedWidthValue> PagedArray<T>
             )
         })?;
 
-        let page_compression = if version == PAGED_ARRAY_VERSION {
-            match read_u8(input)? {
-                0 => None,
-                1 => Some(CompressionConfig {
-                    compression_type: compression_type_from_code(read_u8(
-                        input,
-                    )?)?,
-                    compression_level: read_i8(input)?,
-                    compression_dict: None,
-                }),
-                marker => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
+        let page_compression = match read_u8(input)? {
+            0 => None,
+            1 => Some(CompressionConfig {
+                compression_type: compression_type_from_code(read_u8(input)?)?,
+                compression_level: read_i8(input)?,
+                compression_dict: None,
+            }),
+            marker => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
                         "unsupported paged array compression marker: {marker}"
                     ),
-                    ))
-                }
+                ));
             }
-        } else {
-            None
         };
 
         let logical_items_per_page_u64 = u64::try_from(logical_items_per_page)
@@ -732,7 +716,7 @@ mod tests
     }
 
     #[test]
-    fn paged_array_reads_legacy_v1()
+    fn paged_array_reads_v2_bytes()
     {
         let mut bytes = Vec::new();
 
@@ -743,10 +727,10 @@ mod tests
         };
 
         bytes.extend_from_slice(&PAGED_ARRAY_MAGIC.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
         bytes.extend_from_slice(&2u64.to_le_bytes());
         bytes.extend_from_slice(&3u64.to_le_bytes());
         bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.push(0u8);
 
         let mut page0 = Vec::new();
         append_offset_only(&mut page0, 10);

@@ -19,6 +19,12 @@
   - now parses header via fixed LE fields and explicit `CompressionType` code.
 - [x] `libsfasta/src/io/worker.rs`
   - now writes block payloads in the matching `[u32 len][bytes]` layout.
+- [x] `sfasta_index/src/build.rs`:
+  - removed internal B+ tree `version` field from on-disk writes/reads.
+- [x] `sfasta_index/src/paged_array.rs`:
+  - removed internal `version` field from on-disk writes/reads.
+- [x] `sfasta_index/src/codec.rs`:
+  - removed front-coded restart metadata version tag.
 
 ### 2) `libsfasta/src/conversion.rs`
 - `IdIndexBuildInputBuilder::flush_run`:
