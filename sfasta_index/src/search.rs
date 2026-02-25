@@ -41,8 +41,7 @@
 //! # }
 //! # let _ = example();
 //! ```
-use crate::codec::FrontCodedStringU32PageDecoder;
-use bincode::{config, decode_from_std_read, Decode};
+use crate::{codec::FrontCodedStringU32PageDecoder, read_u64, Key, Value};
 use std::io;
 
 #[derive(Debug, Clone)]
@@ -99,20 +98,19 @@ impl<K, V> SearchFrame<K, V>
 
 impl<K, V> SearchFrame<K, V>
 where
-    K: Decode<()>,
-    V: Decode<()>,
+    K: Key,
+    V: Value,
 {
-    pub fn from_bincode_leaf(page_id: u64, bytes: &[u8]) -> io::Result<Self>
+    pub fn from_leaf_page(page_id: u64, bytes: &[u8]) -> io::Result<Self>
     {
-        let mut in_buf = io::Cursor::new(bytes);
-        let bcfg = config::standard().with_fixed_int_encoding();
-        let tag: u8 =
-            decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "id index page tag decode failed",
-                )
-            })?;
+        let mut cursor = 0usize;
+        let tag = bytes.get(cursor).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "leaf page tag missing",
+            )
+        })?;
+        cursor = cursor.saturating_add(1);
 
         if tag != b'L' {
             return Err(io::Error::new(
@@ -121,13 +119,13 @@ where
             ));
         }
 
-        let key_count: u64 =
-            decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
+        let key_count =
+            u64::from_le_bytes(read_u64(bytes, &mut cursor).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "id index key count decode failed",
                 )
-            })?;
+            })?);
         let key_count = usize::try_from(key_count).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -138,15 +136,14 @@ where
         let mut keys = Vec::with_capacity(key_count);
         let mut values = Vec::with_capacity(key_count);
         for _ in 0..key_count {
-            let key =
-                decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "id index leaf key decode failed",
-                    )
-                })?;
+            let key = K::decode_from_le(bytes, &mut cursor).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "id index leaf key decode failed",
+                )
+            })?;
             let value =
-                decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
+                V::decode_from_le(bytes, &mut cursor).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "id index leaf value decode failed",
@@ -159,18 +156,16 @@ where
         Ok(Self::leaf(page_id, keys, values))
     }
 
-    pub fn from_bincode_internal(page_id: u64, bytes: &[u8])
-        -> io::Result<Self>
+    pub fn from_internal_page(page_id: u64, bytes: &[u8]) -> io::Result<Self>
     {
-        let mut in_buf = io::Cursor::new(bytes);
-        let bcfg = config::standard().with_fixed_int_encoding();
-        let tag: u8 =
-            decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "id index page tag decode failed",
-                )
-            })?;
+        let mut cursor = 0usize;
+        let tag = bytes.get(cursor).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "internal page tag missing",
+            )
+        })?;
+        cursor = cursor.saturating_add(1);
 
         if tag != b'I' {
             return Err(io::Error::new(
@@ -179,13 +174,13 @@ where
             ));
         }
 
-        let key_count: u64 =
-            decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
+        let key_count =
+            u64::from_le_bytes(read_u64(bytes, &mut cursor).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "id index key count decode failed",
                 )
-            })?;
+            })?);
         let key_count = usize::try_from(key_count).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -195,25 +190,25 @@ where
 
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
-            let key =
-                decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "id index internal key decode failed",
-                    )
-                })?;
+            let key = K::decode_from_le(bytes, &mut cursor).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "id index internal key decode failed",
+                )
+            })?;
             keys.push(key);
         }
 
         let mut children = Vec::with_capacity(key_count.saturating_add(1));
         for _ in 0..=key_count {
-            let child =
-                decode_from_std_read(&mut in_buf, bcfg).map_err(|_| {
+            let child = u64::from_le_bytes(
+                read_u64(bytes, &mut cursor).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "id index child decode failed",
                     )
-                })?;
+                })?,
+            );
             children.push(child);
         }
 

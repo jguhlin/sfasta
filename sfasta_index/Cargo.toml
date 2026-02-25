@@ -24,7 +24,6 @@ path = "src/lib.rs"
 pulp = "0.21"
 bumpalo = {version = "3.15.4", features = ["boxed", "collections"]}
 sorted-vec = "0.8.3"
-bincode = "2.0.1"
 compression = { path = "../compression" }
 binout = "0.3"
 log = "0.4"

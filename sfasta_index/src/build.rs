@@ -1,11 +1,14 @@
-use crate::codec::{
-    encode_front_coded_string_u32, encode_front_coded_string_u32_with_restart,
+use crate::{
+    codec::{
+        encode_front_coded_string_u32,
+        encode_front_coded_string_u32_with_restart,
+    },
+    Key, Value,
 };
-use bincode::{config, encode_into_std_write, Encode};
 use std::{
     cmp::Ordering,
     io,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
 };
 
 const MAGIC: u32 = 0x4250_4c43;
@@ -49,7 +52,7 @@ pub struct BPlusPageMeta
 
 enum LeafSerializer<K, V>
 {
-    Bincode,
+    Binary,
     FrontCodedStringU32(
         Box<dyn Fn(&[K], &[V]) -> io::Result<Vec<u8>> + 'static>,
     ),
@@ -110,8 +113,8 @@ impl<K: Clone, V> ActiveLevel<K, V>
 
 pub struct BPlusTreeBuilder<K, V>
 where
-    K: Ord + Clone + Encode + 'static,
-    V: Encode + 'static,
+    K: Key + 'static,
+    V: Value + 'static,
 {
     order: usize,
     branch_factor: usize,
@@ -129,8 +132,8 @@ where
 
 impl<K, V> BPlusTreeBuilder<K, V>
 where
-    K: Ord + Clone + Encode,
-    V: Encode,
+    K: Key,
+    V: Value,
 {
     pub fn new(order: usize, branch_factor: usize) -> Self
     {
@@ -145,7 +148,7 @@ where
             levels: vec![ActiveLevel::default()],
             page_id_next: 0,
             stored_pages: Vec::new(),
-            leaf_serializer: LeafSerializer::Bincode,
+            leaf_serializer: LeafSerializer::Binary,
             front_coded_leaves: false,
             finished: false,
             meta: None,
@@ -759,51 +762,38 @@ where
 
     fn serialize_leaf(&self, keys: &[K], values: &[V]) -> io::Result<Vec<u8>>
     where
-        K: Encode,
-        V: Encode,
+        K: Key,
+        V: Value,
     {
         match &self.leaf_serializer {
-            LeafSerializer::Bincode => {
-                self.serialize_leaf_bincode(keys, values)
-            }
+            LeafSerializer::Binary => self.serialize_leaf_binary(keys, values),
             LeafSerializer::FrontCodedStringU32(serialize_fn) => {
                 serialize_fn(keys, values)
             }
         }
     }
 
-    fn serialize_leaf_bincode(
+    fn serialize_leaf_binary(
         &self,
         keys: &[K],
         values: &[V],
     ) -> io::Result<Vec<u8>>
     where
-        K: Encode,
-        V: Encode,
+        K: Key,
+        V: Value,
     {
         let mut buf = Vec::new();
-        let mut cursor = Cursor::new(&mut buf);
-        let bcfg = config::standard().with_fixed_int_encoding();
-
-        encode_into_std_write(0x4c_u8, &mut cursor, bcfg).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "leaf node tag encode failed",
-            )
-        })?;
-        encode_into_std_write(
-            u64::try_from(keys.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "leaf key count")
-            })?,
-            &mut cursor,
-            bcfg,
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "leaf key count encode failed",
-            )
-        })?;
+        buf.push(0x4c_u8);
+        buf.extend_from_slice(
+            &u64::try_from(keys.len())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "leaf key count",
+                    )
+                })?
+                .to_le_bytes(),
+        );
 
         if keys.len() != values.len() {
             return Err(io::Error::new(
@@ -813,18 +803,8 @@ where
         }
 
         for (key, value) in keys.iter().zip(values.iter()) {
-            encode_into_std_write(key, &mut cursor, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "leaf key encode failed",
-                )
-            })?;
-            encode_into_std_write(value, &mut cursor, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "leaf value encode failed",
-                )
-            })?;
+            key.encode_to_le(&mut buf)?;
+            value.encode_to_le(&mut buf)?;
         }
 
         Ok(buf)
@@ -832,51 +812,27 @@ where
 
     fn serialize_internal(keys: &[K], children: &[u64]) -> io::Result<Vec<u8>>
     where
-        K: Encode,
+        K: Key,
     {
         let mut buf = Vec::new();
-        let mut cursor = Cursor::new(&mut buf);
-        let bcfg = config::standard().with_fixed_int_encoding();
-
-        encode_into_std_write(0x49_u8, &mut cursor, bcfg).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "internal node tag encode failed",
-            )
-        })?;
-        encode_into_std_write(
-            u64::try_from(keys.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "internal key count",
-                )
-            })?,
-            &mut cursor,
-            bcfg,
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "internal key count encode failed",
-            )
-        })?;
+        buf.push(0x49_u8);
+        buf.extend_from_slice(
+            &u64::try_from(keys.len())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "internal key count",
+                    )
+                })?
+                .to_le_bytes(),
+        );
 
         for key in keys {
-            encode_into_std_write(key, &mut cursor, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "internal key encode failed",
-                )
-            })?;
+            key.encode_to_le(&mut buf)?;
         }
 
         for child in children {
-            encode_into_std_write(child, &mut cursor, bcfg).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "internal child encode failed",
-                )
-            })?;
+            buf.extend_from_slice(&child.to_le_bytes());
         }
 
         Ok(buf)

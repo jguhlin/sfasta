@@ -8,6 +8,9 @@ members = [
 	# "preload",
 ]
 
+[patch.crates-io]
+bincode = { path = "../bincode" }
+
 [profile.release]
 # opt-level = 3
 lto = "fat"

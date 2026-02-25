@@ -188,11 +188,9 @@ impl IdIndex
                     page_id, bytes,
                 );
             }
-            return sfasta_index::SearchFrame::from_bincode_leaf(
-                page_id, bytes,
-            );
+            return sfasta_index::SearchFrame::from_leaf_page(page_id, bytes);
         }
-        sfasta_index::SearchFrame::from_bincode_internal(page_id, bytes)
+        sfasta_index::SearchFrame::from_internal_page(page_id, bytes)
     }
 
     fn write_sorted_pairs_bplus<I, W>(
