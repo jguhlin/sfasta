@@ -9,8 +9,9 @@
 //! SeqLocs are the complete data for a specific sequence
 //! Locs are the pointers to the sequence data (and strings, etc)
 //!
-//! SeqLocs are pointed to from the index (FractalTree<u64, (&str,
-//! u64)) todo: make u32 for the start of the seq in the file?
+//! SeqLocs are pointed to from the sequence ID index (u32 ordinal ->
+//! SeqLoc offset). The index now stores offsets via fixed-width
+//! `sfasta_index::paged_array`.
 
 // Stored as a row, as we will often need to decode everything
 
@@ -23,17 +24,17 @@
 // Just search through them all (or if prefetched, access direct...)
 
 use std::{
-    io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufRead, Read, Seek, SeekFrom, Write},
     ops::Range,
-    sync::{Arc, atomic::AtomicU32},
 };
 
 use bincode::{Decode, Encode};
-use flate2::Compression;
-use rand::seq;
 
 use libcompression::*;
-use libbulk_load_bplus_tree::BPlusTreeBuild;
+use sfasta_index::{
+    fixed_width::OffsetOnly,
+    paged_array::{PagedArray, PagedArrayBuilder},
+};
 
 // So each SeqLoc is:
 // Each seq, masking, scores, header, ids, are the number for each
@@ -42,7 +43,8 @@ use libbulk_load_bplus_tree::BPlusTreeBuild;
 // Compressed version is simply Vec<u8> of all the Locs
 // TODO: Base mods?
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SeqLoc {
+pub struct SeqLoc
+{
     pub sequence: u16,
     pub masking: u16,
     pub scores: u16,
@@ -53,8 +55,10 @@ pub struct SeqLoc {
     pub locs: Vec<Loc>,
 }
 
-impl SeqLoc {
-    pub const fn new() -> Self {
+impl SeqLoc
+{
+    pub const fn new() -> Self
+    {
         Self {
             ids: 0,
             sequence: 0,
@@ -67,25 +71,30 @@ impl SeqLoc {
         }
     }
 
-    pub fn ids_pos(&self) -> Range<usize> {
+    pub fn ids_pos(&self) -> Range<usize>
+    {
         0..self.ids as usize
     }
 
-    pub fn sequence_pos(&self) -> Range<usize> {
+    pub fn sequence_pos(&self) -> Range<usize>
+    {
         self.ids as usize..(self.sequence + self.ids) as usize
     }
 
-    pub fn masking_pos(&self) -> Range<usize> {
+    pub fn masking_pos(&self) -> Range<usize>
+    {
         (self.sequence + self.ids) as usize
             ..(self.sequence + self.ids + self.masking) as usize
     }
 
-    pub fn scores_pos(&self) -> Range<usize> {
+    pub fn scores_pos(&self) -> Range<usize>
+    {
         (self.sequence + self.masking + self.ids) as usize
             ..(self.sequence + self.masking + self.ids + self.scores) as usize
     }
 
-    pub fn signal_pos(&self) -> Range<usize> {
+    pub fn signal_pos(&self) -> Range<usize>
+    {
         (self.sequence + self.masking + self.scores + self.ids) as usize
             ..(self.sequence
                 + self.masking
@@ -94,7 +103,8 @@ impl SeqLoc {
                 + self.signal) as usize
     }
 
-    pub fn headers_pos(&self) -> Range<usize> {
+    pub fn headers_pos(&self) -> Range<usize>
+    {
         (self.sequence + self.masking + self.scores + self.signal + self.ids)
             as usize
             ..(self.sequence
@@ -105,7 +115,8 @@ impl SeqLoc {
                 + self.headers) as usize
     }
 
-    pub fn mods_pos(&self) -> Range<usize> {
+    pub fn mods_pos(&self) -> Range<usize>
+    {
         (self.sequence
             + self.masking
             + self.scores
@@ -121,27 +132,33 @@ impl SeqLoc {
                 + self.mods) as usize
     }
 
-    pub fn get_sequence(&self) -> &[Loc] {
+    pub fn get_sequence(&self) -> &[Loc]
+    {
         &self.locs[self.sequence_pos()]
     }
 
-    pub fn get_masking(&self) -> &[Loc] {
+    pub fn get_masking(&self) -> &[Loc]
+    {
         &self.locs[self.masking_pos()]
     }
 
-    pub fn get_scores(&self) -> &[Loc] {
+    pub fn get_scores(&self) -> &[Loc]
+    {
         &self.locs[self.scores_pos()]
     }
 
-    pub fn get_signal(&self) -> &[Loc] {
+    pub fn get_signal(&self) -> &[Loc]
+    {
         &self.locs[self.signal_pos()]
     }
 
-    pub fn get_headers(&self) -> &[Loc] {
+    pub fn get_headers(&self) -> &[Loc]
+    {
         &self.locs[self.headers_pos()]
     }
 
-    pub fn get_ids(&self) -> &[Loc] {
+    pub fn get_ids(&self) -> &[Loc]
+    {
         &self.locs[self.ids_pos()]
     }
 
@@ -154,7 +171,8 @@ impl SeqLoc {
         headers: &[Loc],
         mods: &[Loc],
         signal: &[Loc],
-    ) {
+    )
+    {
         self.sequence = sequence.len() as u16;
         self.masking = masking.len() as u16;
         self.scores = scores.len() as u16;
@@ -172,37 +190,45 @@ impl SeqLoc {
         self.locs.extend_from_slice(mods);
     }
 
-    pub fn has_headers(&self) -> bool {
+    pub fn has_headers(&self) -> bool
+    {
         self.headers > 0
     }
 
-    pub fn has_ids(&self) -> bool {
+    pub fn has_ids(&self) -> bool
+    {
         self.ids > 0
     }
 
-    pub fn has_masking(&self) -> bool {
+    pub fn has_masking(&self) -> bool
+    {
         self.masking > 0
     }
 
-    pub fn has_scores(&self) -> bool {
+    pub fn has_scores(&self) -> bool
+    {
         self.scores > 0
     }
 
-    pub fn has_signal(&self) -> bool {
+    pub fn has_signal(&self) -> bool
+    {
         self.signal > 0
     }
 
-    pub fn has_sequence(&self) -> bool {
+    pub fn has_sequence(&self) -> bool
+    {
         self.sequence > 0
     }
 
     #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+    {
         self.locs.iter().map(|loc| loc.len as usize).sum()
     }
 
     // Convert Vec of Locs to the ranges of the sequence...
-    pub fn seq_location_splits(sequence: &[Loc]) -> Vec<std::ops::Range<u32>> {
+    pub fn seq_location_splits(sequence: &[Loc]) -> Vec<std::ops::Range<u32>>
+    {
         let mut locations = Vec::with_capacity(sequence.len());
 
         if sequence.is_empty() {
@@ -228,7 +254,8 @@ impl SeqLoc {
         &self,
         block_size: u32,
         range: std::ops::Range<u32>,
-    ) -> Vec<Loc> {
+    ) -> Vec<Loc>
+    {
         let mut new_locs = Vec::new();
 
         let locs = self.get_sequence();
@@ -283,11 +310,13 @@ impl SeqLoc {
     }
 }
 
-impl Encode for SeqLoc {
+impl Encode for SeqLoc
+{
     fn encode<E: bincode::enc::Encoder>(
         &self,
         encoder: &mut E,
-    ) -> core::result::Result<(), bincode::error::EncodeError> {
+    ) -> core::result::Result<(), bincode::error::EncodeError>
+    {
         let SeqLoc {
             sequence,
             masking,
@@ -317,10 +346,12 @@ impl Encode for SeqLoc {
     }
 }
 
-impl Decode for SeqLoc {
+impl<Context> Decode<Context> for SeqLoc
+{
     fn decode<D: bincode::de::Decoder>(
         decoder: &mut D,
-    ) -> core::result::Result<Self, bincode::error::DecodeError> {
+    ) -> core::result::Result<Self, bincode::error::DecodeError>
+    {
         let values: [u16; 7] = bincode::Decode::decode(decoder)?;
 
         let locs: Vec<u32> = bincode::Decode::decode(decoder)?;
@@ -342,23 +373,59 @@ impl Decode for SeqLoc {
     }
 }
 
+const SEQLOC_PAGE_ITEMS: usize = 1024;
+const LENGTH_PREFIX_BYTES: usize = 8;
+
+fn encode_seqloc(
+    seqloc: SeqLoc,
+    compression: &CompressionConfig,
+) -> Result<Vec<u8>, &'static str>
+{
+    let encoded = bincode::encode_to_vec(seqloc, crate::BINCODE_CONFIG)
+        .map_err(|_| "Unable to encode SeqLoc")?;
+    compression
+        .compress(&encoded)
+        .map_err(|_| "Unable to compress SeqLoc")
+}
+
+fn decode_seqloc(
+    bytes: &[u8],
+    compression: &CompressionConfig,
+) -> Result<SeqLoc, &'static str>
+{
+    let bytes = compression
+        .decompress(bytes)
+        .map_err(|_| "Unable to decompress SeqLoc")?;
+
+    let (seqloc, _len): (SeqLoc, usize) =
+        bincode::decode_from_slice(&bytes, crate::BINCODE_CONFIG)
+            .map_err(|_| "Unable to decode SeqLoc")?;
+
+    Ok(seqloc)
+}
+
 // TODO! Need tests...
 // TODO: When data gets too large, pre-emptively compress it into
 // memory (such as nt db, >200Gb).
 
 /// Handles access to SeqLocs
-pub struct SeqLocsStoreBuilder {
+pub struct SeqLocsStoreBuilder
+{
     pub location: u64,
-    pub tree: BPlusTreeBuild<u32, SeqLoc>,
+    pub index: Vec<u64>,
+    pub seqloc_data: Vec<u8>,
     pub compression: CompressionConfig,
     count: usize,
 }
 
-impl Default for SeqLocsStoreBuilder {
-    fn default() -> Self {
+impl Default for SeqLocsStoreBuilder
+{
+    fn default() -> Self
+    {
         SeqLocsStoreBuilder {
             location: 0,
-            tree: BPlusTreeBuild::new(2048),
+            index: vec![0],
+            seqloc_data: Vec::new(),
             compression: CompressionConfig {
                 compression_type: CompressionType::ZSTD,
                 compression_level: 1,
@@ -369,29 +436,37 @@ impl Default for SeqLocsStoreBuilder {
     }
 }
 
-impl SeqLocsStoreBuilder {
+impl SeqLocsStoreBuilder
+{
     /// Create a new SeqLocs object
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    {
         SeqLocsStoreBuilder::default()
     }
 
-    pub fn with_compression(mut self, compression: CompressionConfig) -> Self {
+    pub fn with_compression(mut self, compression: CompressionConfig) -> Self
+    {
         self.compression = compression;
         self
     }
 
     /// Add a SeqLoc to the store
-    pub fn add_to_index(&mut self, seqloc: SeqLoc) -> u32 {
-        // let location = Arc::new(AtomicU32::new(0));
-        // self.data.push((seqloc, Arc::clone(&location)));
-        self.tree.insert(self.count as u32, seqloc);
+    pub fn add_to_index(&mut self, seqloc: SeqLoc) -> u32
+    {
+        let encoded = encode_seqloc(seqloc, &self.compression)
+            .expect("Unable to encode SeqLoc");
+
+        self.seqloc_data.extend_from_slice(&encoded);
+        self.index.push(self.seqloc_data.len() as u64);
+
         self.count += 1;
         assert!(self.count < u32::MAX as usize, "Too many SeqLocs");
         self.count.saturating_sub(1) as u32
     }
 
     /// Set the location u64 of the SeqLocs object
-    pub fn with_location(mut self, location: u64) -> Self {
+    pub fn with_location(mut self, location: u64) -> Self
+    {
         self.location = location;
         self
     }
@@ -407,28 +482,42 @@ impl SeqLocsStoreBuilder {
     {
         self.location = out_buf.stream_position().unwrap();
 
-        let mut tree: FractalTreeDisk<u32, SeqLoc> = self.tree.into();
-        tree.set_compression(CompressionConfig {
-            compression_type: CompressionType::ZSTD,
-            compression_level: 1,
-            compression_dict: None,
-        });
-        tree.write_to_buffer(&mut out_buf)
+        let payload_len = self.seqloc_data.len() as u64;
+        out_buf
+            .write_all(&payload_len.to_le_bytes())
+            .map_err(|_| "Unable to write payload length")?;
+        out_buf
+            .write_all(&self.seqloc_data)
+            .map_err(|_| "Unable to write seqloc payload")?;
+
+        let mut index = PagedArrayBuilder::<OffsetOnly>::new(SEQLOC_PAGE_ITEMS);
+        self.index
+            .into_iter()
+            .map(OffsetOnly::new)
+            .for_each(|off| index.push(off));
+
+        index
+            .write_to_disk(&mut out_buf)
+            .map(|_| self.location)
+            .map_err(|_| "Unable to write seqloc index")
     }
 }
 
 #[derive(
     Debug, Clone, bincode::Encode, bincode::Decode, PartialEq, Eq, Hash,
 )]
-pub struct Loc {
+pub struct Loc
+{
     pub block: u32,
     pub start: u32,
     pub len: u32,
 }
 
 // TODO: Bytemuck around here somewhere...
-impl From<&[u32]> for Loc {
-    fn from(loc: &[u32]) -> Self {
+impl From<&[u32]> for Loc
+{
+    fn from(loc: &[u32]) -> Self
+    {
         #[cfg(debug_assertions)]
         assert!(loc.len() == 3, "Loc must be 3 u32's long");
 
@@ -440,19 +529,23 @@ impl From<&[u32]> for Loc {
     }
 }
 
-impl Loc {
+impl Loc
+{
     #[inline]
-    pub fn get_values(&self) -> [u32; 3] {
+    pub fn get_values(&self) -> [u32; 3]
+    {
         [self.block, self.start, self.len]
     }
 
     #[inline]
-    pub fn new(block: u32, start: u32, len: u32) -> Self {
+    pub fn new(block: u32, start: u32, len: u32) -> Self
+    {
         Self { block, start, len }
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool
+    {
         self.len == 0
     }
 
@@ -462,7 +555,8 @@ impl Loc {
     /// itself...
     // TODO: Implement for RangeInclusive
     #[inline]
-    pub fn slice(&self, range: std::ops::Range<u32>) -> Loc {
+    pub fn slice(&self, range: std::ops::Range<u32>) -> Loc
+    {
         Loc {
             block: self.block,
             start: std::cmp::max(
@@ -474,13 +568,17 @@ impl Loc {
     }
 }
 
-pub struct SeqLocsStore {
+pub struct SeqLocsStore
+{
     preloaded: bool,
     location: u64,
-    tree: FractalTreeDisk<u32, SeqLoc>,
+    index: PagedArray<OffsetOnly>,
+    pub preloaded_data: Vec<SeqLoc>,
+    compression: CompressionConfig,
 }
 
-impl SeqLocsStore {
+impl SeqLocsStore
+{
     /// Prefetch the SeqLocs index into memory. Speeds up successive
     /// access, but can be a hefty one-time cost for large files.
     pub fn prefetch<R>(&mut self, in_buf: &mut R)
@@ -490,7 +588,7 @@ impl SeqLocsStore {
         self.get_all_seqlocs(in_buf)
             .expect("Unable to Prefetch All SeqLocs");
 
-        log::info!("Prefetched {} seqlocs", self.tree.len().unwrap());
+        log::info!("Prefetched {} seqlocs", self.preloaded_data.len());
     }
 
     pub fn len<R>(&mut self, in_buf: &mut R) -> usize
@@ -502,7 +600,7 @@ impl SeqLocsStore {
                 .expect("Unable to get all SeqLocs");
         }
 
-        self.tree.len().unwrap()
+        self.index.len().saturating_sub(1)
     }
 
     /// Get SeqLoc object from a file (buffer)
@@ -510,10 +608,30 @@ impl SeqLocsStore {
     where
         R: Read + Seek + BufRead,
     {
+        in_buf
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+
+        let mut length = [0u8; LENGTH_PREFIX_BYTES];
+        in_buf.read_exact(&mut length).map_err(|e| e.to_string())?;
+        let payload_len = u64::from_le_bytes(length);
+        let index_pos = pos
+            .saturating_add(LENGTH_PREFIX_BYTES as u64)
+            .saturating_add(payload_len);
+
+        let index = PagedArray::<OffsetOnly>::from_buffer(in_buf, index_pos)
+            .map_err(|e| e.to_string())?;
+
         let store = SeqLocsStore {
             location: pos,
             preloaded: false,
-            tree: FractalTreeDisk::from_buffer(in_buf, pos)?,
+            index,
+            preloaded_data: Vec::new(),
+            compression: CompressionConfig {
+                compression_type: CompressionType::ZSTD,
+                compression_level: 1,
+                compression_dict: None,
+            },
         };
 
         Ok(store)
@@ -529,7 +647,18 @@ impl SeqLocsStore {
     {
         log::info!("Prefetching SeqLocs");
         self.preloaded = true;
-        self.tree.load_tree(in_buf)
+
+        let seqloc_count = self.index.len().saturating_sub(1);
+        self.preloaded_data.reserve(seqloc_count);
+
+        for loc in 0..seqloc_count {
+            let seqloc = self
+                .get_seqloc(in_buf, loc as u32)
+                .and_then(|x| x.ok_or("Missing seqloc"))?;
+            self.preloaded_data.push(seqloc);
+        }
+
+        Ok(())
     }
 
     /// Get a particular SeqLoc from the store
@@ -539,25 +668,52 @@ impl SeqLocsStore {
         loc: u32,
     ) -> Result<Option<SeqLoc>, &'static str>
     where
-        R: Read + Seek + Send + Sync,
+        R: Read + Seek,
     {
-        Ok(self.tree.search(in_buf, &loc).clone())
-        // let bincode_config = crate::BINCODE_CONFIG.with_limit::<{
-        // 512 * 1024 }>(); // 512kbp
+        if self.preloaded {
+            return Ok(self.preloaded_data.get(loc as usize).cloned());
+        }
 
-        // in_buf.seek(SeekFrom::Start(self.location + loc as
-        // u64)).unwrap(); let seqloc: SeqLoc =
-        // bincode::decode_from_std_read(in_buf,
-        // bincode_config).unwrap(); Ok(Some(seqloc))
+        let current = self.index.lookup(loc as u64);
+        let next = self.index.lookup(loc as u64 + 1);
+
+        if current.is_none() || next.is_none() {
+            return Ok(None);
+        }
+
+        let (start, end) = (current.unwrap().offset(), next.unwrap().offset());
+        if start > end {
+            return Err("Invalid seqloc index layout");
+        }
+
+        let len = end.saturating_sub(start) as usize;
+        let mut data = vec![0u8; len];
+
+        let data_offset = self.location + LENGTH_PREFIX_BYTES as u64 + start;
+        in_buf
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|_| "Unable to seek seqloc payload")?;
+
+        in_buf
+            .read_exact(&mut data)
+            .map_err(|_| "Unable to read seqloc payload")?;
+
+        Ok(Some(
+            decode_seqloc(&data, &self.compression)
+                .map_err(|_| "Unable to decode seqloc")?,
+        ))
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
+    use std::io::BufWriter;
 
     #[test]
-    fn test_seqloc_slice() {
+    fn test_seqloc_slice()
+    {
         let mut seqloc = SeqLoc::new();
 
         seqloc.sequence = 5;
@@ -659,13 +815,15 @@ mod tests {
 
     // Make sure if seqloc has no header it returns a 0 length &[Loc]
     #[test]
-    fn header_zero() {
+    fn header_zero()
+    {
         let seqloc = SeqLoc::new();
         assert_eq!(seqloc.get_headers().len(), 0);
     }
 
     #[test]
-    fn encode_decode_seqloc() {
+    fn encode_decode_seqloc()
+    {
         let mut seqloc = SeqLoc::new();
         seqloc.sequence = 5;
         seqloc.add_locs(
@@ -706,7 +864,8 @@ mod tests {
     }
 
     #[test]
-    pub fn encode_decode_seqlocstore() {
+    pub fn encode_decode_seqlocstore()
+    {
         let mut seqloc = SeqLoc::new();
         seqloc.add_locs(
             &vec![
@@ -783,7 +942,8 @@ mod tests {
     }
 
     #[test]
-    fn test_pos() {
+    fn test_pos()
+    {
         let mut seqloc = SeqLoc::new();
         seqloc.sequence = 5;
         seqloc.add_locs(

@@ -6,22 +6,25 @@ use std::{cmp::min, fmt, io::Read};
 use crossbeam::channel;
 
 // From: https://stackoverflow.com/questions/72571846/crossbeam-receiver-to-bufread
-pub struct CrossbeamReader {
+pub struct CrossbeamReader
+{
     input: channel::Receiver<ReaderData>,
     buffer: Vec<u8>,
     offset: usize,
     closed: bool,
 }
 
-pub enum ReaderData {
+pub enum ReaderData
+{
     Data(Vec<u8>),
     EOF,
 }
 
-impl CrossbeamReader {
-    pub fn from_channel(
-        input: channel::Receiver<ReaderData>,
-    ) -> CrossbeamReader {
+impl CrossbeamReader
+{
+    pub fn from_channel(input: channel::Receiver<ReaderData>)
+    -> CrossbeamReader
+    {
         CrossbeamReader {
             input,
             buffer: Vec::with_capacity(2048),
@@ -31,8 +34,10 @@ impl CrossbeamReader {
     }
 }
 
-impl Read for CrossbeamReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl Read for CrossbeamReader
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>
+    {
         if self.closed {
             return Ok(0);
         }
@@ -56,7 +61,8 @@ impl Read for CrossbeamReader {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
     use std::io::BufRead;
     // #[test]
@@ -92,7 +98,8 @@ mod tests {
     // }
     // Test crossbeam reader channel
     #[test]
-    pub fn test_crossbeam_reader() {
+    pub fn test_crossbeam_reader()
+    {
         let (s, r) = crossbeam::channel::unbounded();
         for _ in 0..100 {
             s.send(ReaderData::Data(

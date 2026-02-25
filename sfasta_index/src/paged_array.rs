@@ -88,10 +88,7 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
         self
     }
 
-    pub fn with_page_zstd_compression(
-        mut self,
-        level: i8,
-    ) -> Self
+    pub fn with_page_zstd_compression(mut self, level: i8) -> Self
     {
         self.page_compression = Some(
             CompressionConfig::new()
@@ -316,7 +313,9 @@ impl<T: FixedWidthValue> PagedArray<T>
         match &self.page_compression {
             Some(config) => {
                 out.write_all(&[1u8])?;
-                out.write_all(&[compression_type_code(config.compression_type)])?;
+                out.write_all(&[compression_type_code(
+                    config.compression_type,
+                )])?;
                 out.write_all(&config.compression_level.to_le_bytes())?;
             }
             None => {
@@ -378,7 +377,9 @@ impl<T: FixedWidthValue> PagedArray<T>
             match read_u8(input)? {
                 0 => None,
                 1 => Some(CompressionConfig {
-                    compression_type: compression_type_from_code(read_u8(input)?)?,
+                    compression_type: compression_type_from_code(read_u8(
+                        input,
+                    )?)?,
                     compression_level: read_i8(input)?,
                     compression_dict: None,
                 }),
@@ -386,8 +387,8 @@ impl<T: FixedWidthValue> PagedArray<T>
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "unsupported paged array compression marker: {marker}"
-                        ),
+                        "unsupported paged array compression marker: {marker}"
+                    ),
                     ))
                 }
             }
@@ -429,15 +430,16 @@ impl<T: FixedWidthValue> PagedArray<T>
         let mut page_offset = 0u64;
 
         for mut meta in raw_page_meta {
-            let mut page_payload = vec![
-                0u8;
-                usize::try_from(meta.byte_len).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "page byte length exceeds usize",
-                    )
-                })?
-            ];
+            let mut page_payload =
+                vec![
+                    0u8;
+                    usize::try_from(meta.byte_len).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "page byte length exceeds usize",
+                        )
+                    })?
+                ];
             input.read_exact(&mut page_payload)?;
 
             let decoded_page = match &page_compression {
@@ -469,8 +471,8 @@ impl<T: FixedWidthValue> PagedArray<T>
                 ));
             }
 
-            let decoded_len = u64::try_from(decoded_page.len())
-                .map_err(|_| {
+            let decoded_len =
+                u64::try_from(decoded_page.len()).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "decoded page length exceeds u64::MAX",
@@ -734,12 +736,11 @@ mod tests
     {
         let mut bytes = Vec::new();
 
-        let append_offset_only =
-            |buffer: &mut Vec<u8>, value: u64| {
-                let mut item = [0u8; OffsetOnly::BYTE_LEN];
-                OffsetOnly::new(value).write_to_le(&mut item);
-                buffer.extend_from_slice(&item);
-            };
+        let append_offset_only = |buffer: &mut Vec<u8>, value: u64| {
+            let mut item = [0u8; OffsetOnly::BYTE_LEN];
+            OffsetOnly::new(value).write_to_le(&mut item);
+            buffer.extend_from_slice(&item);
+        };
 
         bytes.extend_from_slice(&PAGED_ARRAY_MAGIC.to_le_bytes());
         bytes.extend_from_slice(&1u32.to_le_bytes());
@@ -782,5 +783,4 @@ mod tests
         assert_eq!(array.lookup(2), Some(OffsetOnly::new(30)));
         assert_eq!(array.lookup(3), None);
     }
-
 }

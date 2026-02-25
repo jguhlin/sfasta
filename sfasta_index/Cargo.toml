@@ -43,3 +43,7 @@ wide = "0.7.16"
 pco = "0.4.1"
 stream-vbyte = "0.4.1"
 futures = "0.3.31"
+
+[[bench]]
+name = "front_coded"
+harness = false

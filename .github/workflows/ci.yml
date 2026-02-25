@@ -23,3 +23,4 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - run: cargo build --verbose
       - run: cargo test --verbose
+      - run: cargo bench -p sfasta_index --bench front_coded -- --sample-size 20

@@ -21,21 +21,23 @@ pub trait Key = 'static
     + Clone
     + Default
     + Encode
-    + Decode
+    + Decode<()>
     + Default
     + num::traits::Unsigned
     + Copy
     + SubAssign
     + AddAssign;
 
-pub trait Value = 'static + std::fmt::Debug + Encode + Decode + Clone;
+pub trait Value = 'static + std::fmt::Debug + Encode + Decode<()> + Clone;
 
 #[cfg(test)]
-mod test {
+mod test
+{
     use super::*;
 
     #[test]
-    fn test_duplicate_tree() {
+    fn test_duplicate_tree()
+    {
         let mut tree = FractalTreeBuild::new(8, 16);
         for _ in 0..8192 {
             tree.insert(1, 1);

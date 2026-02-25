@@ -1,4 +1,6 @@
-use crate::codec::encode_front_coded_string_u32;
+use crate::codec::{
+    encode_front_coded_string_u32, encode_front_coded_string_u32_with_restart,
+};
 use bincode::{config, encode_into_std_write, Encode};
 use std::{
     cmp::Ordering,
@@ -181,6 +183,41 @@ where
             }
 
             let mut buf = encode_front_coded_string_u32(pairs)?;
+            buf.insert(0, 0x46);
+            Ok(buf)
+        };
+
+        self.leaf_serializer =
+            LeafSerializer::FrontCodedStringU32(Box::new(serializer));
+        self.front_coded_leaves = true;
+        self
+    }
+
+    pub fn with_front_coded_string_u32_leaves_with_restart(
+        mut self,
+        interval: usize,
+    ) -> Self
+    where
+        K: AsRef<[u8]>,
+        V: Into<u32> + Copy,
+    {
+        let serializer = move |keys: &[K], values: &[V]| {
+            if keys.len() != values.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "leaf key/value length mismatch",
+                ));
+            }
+
+            let mut pairs = Vec::with_capacity(keys.len());
+            for (key, value) in keys.iter().zip(values.iter()) {
+                pairs.push((key.as_ref().to_vec(), (*value).into()));
+            }
+
+            let mut buf = encode_front_coded_string_u32_with_restart(
+                pairs,
+                Some(interval),
+            )?;
             buf.insert(0, 0x46);
             Ok(buf)
         };
@@ -730,7 +767,7 @@ where
                 self.serialize_leaf_bincode(keys, values)
             }
             LeafSerializer::FrontCodedStringU32(serialize_fn) => {
-                (serialize_fn)(keys, values)
+                serialize_fn(keys, values)
             }
         }
     }
@@ -1079,5 +1116,39 @@ mod tests
             SearchFrame::from_front_coded_leaf(leaf.page_id, &bytes).unwrap();
         assert_eq!(frame.keys, vec![b"chr1".to_vec(), b"chr2".to_vec()]);
         assert_eq!(frame.values, vec![10u32, 20u32]);
+    }
+
+    #[test]
+    fn bplus_tree_builder_front_coded_leaf_payload_has_restart_table()
+    {
+        let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(4, 4)
+            .with_front_coded_string_u32_leaves_with_restart(2);
+        builder
+            .append_sorted_batch(vec![
+                (b"chr1".to_vec(), 10u32),
+                (b"chr2".to_vec(), 20u32),
+                (b"chr3".to_vec(), 30u32),
+                (b"chr4".to_vec(), 40u32),
+            ])
+            .unwrap();
+
+        let mut out = Cursor::new(Vec::new());
+        let start = builder.write_to_buffer(&mut out).unwrap();
+
+        out.rewind().unwrap();
+        let (_, pages) =
+            BPlusTreeMeta::decode_from_reader(&mut out, start).unwrap();
+
+        let leaf = pages.iter().find(|page| page.is_leaf).unwrap();
+        out.seek(SeekFrom::Start(leaf.byte_offset)).unwrap();
+        let mut bytes = vec![0u8; leaf.byte_len as usize];
+        out.read_exact(&mut bytes).unwrap();
+        assert!(leaf.front_coded_leaf);
+        assert_eq!(bytes[0], 0x46);
+
+        let value =
+            crate::find_front_coded_string_u32_value(&bytes[1..], b"chr3")
+                .unwrap();
+        assert_eq!(value, Some(30u32));
     }
 }

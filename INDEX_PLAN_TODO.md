@@ -67,7 +67,9 @@
   - [x] `encode_front_coded_string_u32` in `sfasta_index/src/codec.rs`.
   - [x] `FrontCodedStringU32PageDecoder` with iterator semantics.
   - [x] Front-coding is wired into ID leaf payload in `IdIndex` decode path.
-  - [ ] Add optional restart-point acceleration if leaf pages exceed scanning comfort.
+  - [x] Add optional restart-point acceleration for leaf pages larger than single restart interval.
+    - Added restart metadata footer (`FRSC`) and `find_front_coded_string_u32_value` runtime search.
+    - Wired ID index writes to use restart interval `16`.
 
 - [x] 6. External sort for ID pairs
   - [x] In-memory + spill pipeline implemented in `libsfasta/src/conversion.rs`.
@@ -92,6 +94,6 @@
   - [x] Build/binary compatibility for key index write/read (`test_id_index_write_input_sorted_spill`).
   - [x] B+ traversal tests (`search.rs`) and front-code tests are in place.
   - [x] Paging and conversion smoke tests for round-trip flows pass.
-  - [x] Add `convert -> open -> find` checks for duplicate and missing keys.
-  - [x] Add async read-path integration coverage.
-  - [ ] Add `cargo test` + bench targets for index-specific performance in CI matrix.
+ - [x] Add `convert -> open -> find` checks for duplicate and missing keys.
+ - [x] Add async read-path integration coverage.
+  - [x] Add `cargo test` + `cargo bench` targets for index-specific performance in CI matrix.

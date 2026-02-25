@@ -57,6 +57,7 @@ impl Default for IdIndex
 impl IdIndex
 {
     const ID_INDEX_BRANCH_FACTOR: usize = 256;
+    const ID_INDEX_FRONT_CODED_RESTART: usize = 16;
     const ID_INDEX_ORDER: usize = 256;
 
     pub fn from_records(entries: Vec<(Vec<u8>, u32)>) -> Self
@@ -110,7 +111,7 @@ impl IdIndex
         };
 
         let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
-        let mut state = cursor.start_search(target, *root_page);
+        let mut state = cursor.start_search(target.clone(), *root_page);
         let mut cached_frames: HashMap<
             u64,
             sfasta_index::SearchFrame<Vec<u8>, u32>,
@@ -137,6 +138,23 @@ impl IdIndex
                 .is_err()
             {
                 return None;
+            }
+
+            if page_meta.is_leaf && page_meta.front_coded_leaf {
+                match sfasta_index::find_front_coded_string_u32_value(
+                    &bytes, &target,
+                ) {
+                    Ok(Some(value)) => {
+                        state = sfasta_index::SearchState::Found(value);
+                    }
+                    Ok(None) => {
+                        state = sfasta_index::SearchState::NotFound;
+                    }
+                    Err(_) => {
+                        return None;
+                    }
+                }
+                continue;
             }
 
             let Ok(frame) = Self::decode_id_page(
@@ -199,7 +217,9 @@ impl IdIndex
             Self::ID_INDEX_ORDER,
             Self::ID_INDEX_BRANCH_FACTOR,
         )
-        .with_front_coded_string_u32_leaves();
+        .with_front_coded_string_u32_leaves_with_restart(
+            Self::ID_INDEX_FRONT_CODED_RESTART,
+        );
         let mut prev: Option<Vec<u8>> = None;
 
         for (id, loc) in records {

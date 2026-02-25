@@ -11,7 +11,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use libfractaltree::*;
 
-pub fn bench_large_tree(c: &mut Criterion) {
+pub fn bench_large_tree(c: &mut Criterion)
+{
     let mut rng = thread_rng();
 
     let mut values1024 = (0..1024_u64)
@@ -105,7 +106,8 @@ pub fn bench_large_tree(c: &mut Criterion) {
     group.finish();
 }
 
-pub fn bench_search(c: &mut Criterion) {
+pub fn bench_search(c: &mut Criterion)
+{
     let mut rng = thread_rng();
 
     let mut values1024 = (0..1024_u64)

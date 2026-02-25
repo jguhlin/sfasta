@@ -38,6 +38,7 @@ pub use build::{
     BPlusPageMeta, BPlusTreeBuilder, BPlusTreeMeta, DuplicatePolicy,
 };
 pub use codec::{
-    encode_front_coded_string_u32, FrontCodedStringU32PageDecoder,
+    encode_front_coded_string_u32, encode_front_coded_string_u32_with_restart,
+    find_front_coded_string_u32_value, FrontCodedStringU32PageDecoder,
 };
 pub use search::{SearchCursor, SearchFrame, SearchState};
