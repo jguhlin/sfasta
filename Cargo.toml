@@ -4,7 +4,7 @@ members = [
 	"libsfasta",
 	"sfa",
 	"compression", 
-	"bulk_load_bplus_tree",
+	"sfasta_index",
 	# "preload",
 ]
 
@@ -20,4 +20,3 @@ debug = true
 
 [profile.dev.package."*"]
 opt-level = 3
-

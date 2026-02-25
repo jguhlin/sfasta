@@ -4,21 +4,24 @@
 //! default.
 
 // Easy, high-performance conversion functions
-use crossbeam::{thread, utils::Backoff};
+use crossbeam::utils::Backoff;
 use humansize::{DECIMAL, make_format};
 use needletail::parse_fastx_reader;
-use xxhash_rust::xxh3::xxh3_64;
 
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    collections::BinaryHeap,
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{datatypes::*, formats::*};
 use libcompression::*;
-use libfractaltree::FractalTreeDisk;
+use sfasta_index::BPlusTreeBuilder;
+use std::cmp::Reverse;
 
 /// Main conversion struct
 ///
@@ -29,13 +32,15 @@ use libfractaltree::FractalTreeDisk;
 /// let mut converter = Converter::default()
 ///    .with_threads(4);
 /// ```
-pub struct Converter {
+pub struct Converter
+{
     index: bool,
     threads: usize,
     dict: bool,
     dict_samples: u64,
     dict_size: u64,
     compression_profile: CompressionProfile,
+    id_index_chunk_records: usize,
     metadata: Option<Metadata>,
 }
 
@@ -49,28 +54,407 @@ pub struct Converter {
 /// * quality scores: off
 /// * compression_type: ZSTD
 /// * compression_level: Default (3 for ZSTD)
-impl Default for Converter {
-    fn default() -> Self {
+impl Default for Converter
+{
+    fn default() -> Self
+    {
         Converter {
             threads: 8,
             index: true,
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
+            id_index_chunk_records: 1_000_000,
             compression_profile: CompressionProfile::default(),
             metadata: None,
         }
     }
 }
 
-impl Converter {
+#[derive(Debug)]
+pub(crate) enum IdIndexBuildInput
+{
+    InMemory(Vec<(Vec<u8>, u32)>),
+    SortedRuns
+    {
+        run_paths: Vec<PathBuf>,
+        temp_dir: PathBuf,
+        total_records: u64,
+    },
+}
+
+impl IdIndexBuildInput
+{
+    const ID_INDEX_BRANCH_FACTOR: usize = 256;
+    const ID_INDEX_ORDER: usize = 256;
+
+    fn write_id_index_tree<W, I>(out: &mut W, records: I) -> io::Result<u64>
+    where
+        I: IntoIterator<Item = (Vec<u8>, u32)>,
+        W: Write + Seek,
+    {
+        let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
+            Self::ID_INDEX_ORDER,
+            Self::ID_INDEX_BRANCH_FACTOR,
+        );
+        let mut prev_key: Option<Vec<u8>> = None;
+
+        for (id, loc) in records {
+            if let Some(prev) = prev_key.as_deref() {
+                if prev > id.as_slice() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "id index keys must be sorted",
+                    ));
+                }
+            }
+
+            builder.append_sorted(id.clone(), loc)?;
+            prev_key = Some(id);
+        }
+
+        builder.write_to_buffer(out)
+    }
+
+    fn write_to_buffer<W>(self, mut out: &mut W) -> io::Result<u64>
+    where
+        W: Write + Seek,
+    {
+        match self {
+            IdIndexBuildInput::InMemory(mut entries) => {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Self::write_id_index_tree(out, entries.into_iter())
+            }
+            IdIndexBuildInput::SortedRuns {
+                run_paths,
+                temp_dir,
+                ..
+            } => {
+                let mut readers = Vec::with_capacity(run_paths.len());
+                for path in &run_paths {
+                    match IdIndexRunReader::open(path) {
+                        Ok(reader) => readers.push(reader),
+                        Err(err) => {
+                            for cleanup in run_paths.iter() {
+                                let _ = fs::remove_file(cleanup);
+                            }
+                            let _ = fs::remove_dir_all(&temp_dir);
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let mut heap: BinaryHeap<Reverse<(Vec<u8>, usize, u32)>> =
+                    BinaryHeap::new();
+                for (idx, reader) in readers.iter_mut().enumerate() {
+                    if let Some((id, loc)) = reader.next_pair()? {
+                        heap.push(Reverse((id, idx, loc)));
+                    }
+                }
+
+                let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
+                    Self::ID_INDEX_ORDER,
+                    Self::ID_INDEX_BRANCH_FACTOR,
+                );
+                let mut prev_key: Option<Vec<u8>> = None;
+
+                let write_result = loop {
+                    let Some(Reverse((id, idx, loc))) = heap.pop() else {
+                        break Ok(());
+                    };
+
+                    if let Some(prev) = prev_key.as_deref() {
+                        if prev > id.as_slice() {
+                            break Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "id index keys must be sorted",
+                            ));
+                        }
+                    }
+                    builder.append_sorted(id.clone(), loc)?;
+                    prev_key = Some(id.clone());
+
+                    match readers[idx].next_pair() {
+                        Ok(Some((next_id, next_loc))) => {
+                            heap.push(Reverse((next_id, idx, next_loc)));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            break Err(err);
+                        }
+                    }
+                };
+
+                let result = write_result
+                    .and_then(|_| builder.write_to_buffer(&mut out));
+
+                for path in run_paths {
+                    let _ = fs::remove_file(&path);
+                }
+                let _ = fs::remove_dir_all(&temp_dir);
+                result
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IdIndexBuildInputWriter
+{
+    chunk_size: usize,
+    pending: Vec<(Vec<u8>, u32)>,
+    total_records: u64,
+    run_paths: Vec<PathBuf>,
+    temp_dir: PathBuf,
+    next_run_id: usize,
+    cleaned: bool,
+}
+
+impl IdIndexBuildInputWriter
+{
+    fn new(chunk_size: usize) -> io::Result<Self>
+    {
+        assert!(chunk_size > 0, "chunk_size must be greater than 0");
+        let temp_dir = Self::unique_temp_dir()?;
+        fs::create_dir_all(&temp_dir)?;
+
+        Ok(Self {
+            chunk_size,
+            pending: Vec::new(),
+            total_records: 0,
+            run_paths: Vec::new(),
+            temp_dir,
+            next_run_id: 0,
+            cleaned: false,
+        })
+    }
+
+    fn push(&mut self, id: Vec<u8>, loc: u32) -> io::Result<()>
+    {
+        self.pending.push((id, loc));
+        self.total_records += 1;
+
+        if self.pending.len() >= self.chunk_size {
+            self.flush_run()?;
+        }
+
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<IdIndexBuildInput>
+    {
+        if !self.pending.is_empty() {
+            self.flush_run()?;
+        }
+
+        if self.run_paths.is_empty() {
+            let mut entries = Vec::new();
+            std::mem::swap(&mut entries, &mut self.pending);
+            self.cleaned = true;
+            let _ = fs::remove_dir_all(&self.temp_dir);
+            Ok(IdIndexBuildInput::InMemory(entries))
+        } else {
+            let run_paths = std::mem::take(&mut self.run_paths);
+            let temp_dir = std::mem::take(&mut self.temp_dir);
+            self.cleaned = true;
+            Ok(IdIndexBuildInput::SortedRuns {
+                run_paths,
+                temp_dir,
+                total_records: self.total_records,
+            })
+        }
+    }
+
+    fn flush_run(&mut self) -> io::Result<()>
+    {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+
+        self.pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let run_path = self.temp_run_path();
+        self.next_run_id += 1;
+
+        {
+            let mut out = BufWriter::new(File::create(&run_path)?);
+            let bincode_config = crate::BINCODE_CONFIG
+                .with_fixed_int_encoding()
+                .with_limit::<{ 4 * 1024 * 1024 }>();
+
+            let run_count =
+                u64::try_from(self.pending.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "id run chunk too large",
+                    )
+                })?;
+            bincode::encode_into_std_write(run_count, &mut out, bincode_config)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unable to write id run count",
+                    )
+                })?;
+
+            for (id, loc) in self.pending.drain(..) {
+                bincode::encode_into_std_write(
+                    id.len() as u32,
+                    &mut out,
+                    bincode_config,
+                )
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unable to write id run length",
+                    )
+                })?;
+                out.write_all(&id).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unable to write id run bytes",
+                    )
+                })?;
+                bincode::encode_into_std_write(loc, &mut out, bincode_config)
+                    .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unable to write id run location",
+                    )
+                })?;
+            }
+            out.flush()?;
+        }
+
+        self.run_paths.push(run_path);
+        Ok(())
+    }
+
+    fn temp_run_path(&self) -> PathBuf
+    {
+        self.temp_dir
+            .join(format!("sfasta_id_index_run_{:010}.dat", self.next_run_id))
+    }
+
+    fn unique_temp_dir() -> io::Result<PathBuf>
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "system clock before UNIX epoch",
+                )
+            })?
+            .as_nanos();
+        let pid = std::process::id();
+        Ok(std::env::temp_dir()
+            .join(format!("sfasta_id_index_tmp_{}_{}", pid, nanos)))
+    }
+
+    fn cleanup(&mut self)
+    {
+        if self.cleaned {
+            return;
+        }
+
+        for path in self.run_paths.drain(..) {
+            let _ = fs::remove_file(&path);
+        }
+        let _ = fs::remove_dir_all(&self.temp_dir);
+        self.cleaned = true;
+    }
+}
+
+impl Drop for IdIndexBuildInputWriter
+{
+    fn drop(&mut self)
+    {
+        self.cleanup();
+    }
+}
+
+struct IdIndexRunReader
+{
+    remaining: u64,
+    reader: BufReader<File>,
+}
+
+impl IdIndexRunReader
+{
+    fn open(path: &Path) -> io::Result<Self>
+    {
+        let mut reader = BufReader::new(File::open(path)?);
+        let bincode_config = crate::BINCODE_CONFIG
+            .with_fixed_int_encoding()
+            .with_limit::<{ 4 * 1024 * 1024 }>();
+
+        let remaining: u64 =
+            bincode::decode_from_std_read(&mut reader, bincode_config)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unable to read id run count",
+                    )
+                })?;
+
+        Ok(Self { remaining, reader })
+    }
+
+    fn next_pair(&mut self) -> io::Result<Option<(Vec<u8>, u32)>>
+    {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+
+        let bincode_config = crate::BINCODE_CONFIG
+            .with_fixed_int_encoding()
+            .with_limit::<{ 4 * 1024 * 1024 }>();
+
+        let id_len: u32 =
+            bincode::decode_from_std_read(&mut self.reader, bincode_config)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unable to read id run key length",
+                    )
+                })?;
+        let mut id = vec![
+            0u8;
+            usize::try_from(id_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "id run key length overflow",
+                )
+            })?
+        ];
+        self.reader.read_exact(&mut id).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unable to read id run key bytes",
+            )
+        })?;
+
+        let loc =
+            bincode::decode_from_std_read(&mut self.reader, bincode_config)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unable to read id run location",
+                    )
+                })?;
+        self.remaining -= 1;
+
+        Ok(Some((id, loc)))
+    }
+}
+
+impl Converter
+{
     // Builder configuration functions...
     /// Specify a dictionary to use for compression. Untested.
-    pub fn with_dict(
-        &mut self,
-        dict_samples: u64,
-        dict_size: u64,
-    ) -> &mut Self {
+    pub fn with_dict(&mut self, dict_samples: u64, dict_size: u64)
+    -> &mut Self
+    {
         self.dict = true;
         self.dict_samples = dict_samples;
         self.dict_size = dict_size;
@@ -78,25 +462,29 @@ impl Converter {
     }
 
     /// Disable dictionary
-    pub fn without_dict(&mut self) -> &mut Self {
+    pub fn without_dict(&mut self) -> &mut Self
+    {
         self.dict = false;
         self
     }
 
     /// Enable seq index
-    pub fn with_index(&mut self) -> &mut Self {
+    pub fn with_index(&mut self) -> &mut Self
+    {
         self.index = true;
         self
     }
 
     /// Disable index
-    pub fn without_index(&mut self) -> &mut Self {
+    pub fn without_index(&mut self) -> &mut Self
+    {
         self.index = false;
         self
     }
 
     /// Set the number of threads to use
-    pub fn with_threads(&mut self, threads: usize) -> &mut Self {
+    pub fn with_threads(&mut self, threads: usize) -> &mut Self
+    {
         assert!(
             threads < u16::MAX as usize,
             "Maximum number of supported threads is u16::MAX"
@@ -105,12 +493,14 @@ impl Converter {
         self
     }
 
-    pub fn threads(&self) -> usize {
+    pub fn threads(&self) -> usize
+    {
         self.threads
     }
 
     /// Set the block size for the sequence blocks
-    pub fn with_block_size(&mut self, block_size: usize) -> &mut Self {
+    pub fn with_block_size(&mut self, block_size: usize) -> &mut Self
+    {
         assert!(
             block_size * 1024 < u32::MAX as usize,
             "Block size must be less than u32::MAX (~4Gb)"
@@ -125,7 +515,8 @@ impl Converter {
         &mut self,
         ct: CompressionType,
         level: i8,
-    ) -> &mut Self {
+    ) -> &mut Self
+    {
         log::info!("Setting compression to {:?} at level {}", ct, level);
         log::info!("Custom compression profiles often perform better...");
         self.compression_profile = CompressionProfile::set_global(ct, level);
@@ -136,13 +527,30 @@ impl Converter {
     pub fn with_compression_profile(
         &mut self,
         profile: CompressionProfile,
-    ) -> &mut Self {
+    ) -> &mut Self
+    {
         self.compression_profile = profile;
         self
     }
 
+    /// Set the max number of ID index records to keep in memory
+    /// before spilling sorted chunks to disk.
+    pub fn with_id_index_chunk_records(
+        &mut self,
+        max_records: usize,
+    ) -> &mut Self
+    {
+        assert!(
+            max_records > 0,
+            "id_index_chunk_records must be greater than 0"
+        );
+        self.id_index_chunk_records = max_records;
+        self
+    }
+
     /// Set the metadata for the SFASTA file
-    pub fn with_metadata(&mut self, metadata: Metadata) -> &mut Self {
+    pub fn with_metadata(&mut self, metadata: Metadata) -> &mut Self
+    {
         self.metadata = Some(metadata);
         self
     }
@@ -285,27 +693,13 @@ impl Converter {
         // sequence is...
         //
         // TODO: Optional index can probably be handled better...
-        let mut fractaltree_pos = 0;
-
-        let mut seqlocs_location = 0;
+        let mut seqlocs_location: u64;
 
         let mut out_buffer_thread = out_buffer.lock().unwrap();
 
-        // Build the index in another thread...
-        thread::scope(|s| {
-            let mut indexer = libfractaltree::FractalTreeBuild::new(1024, 2048);
+        let mut index_loc = None;
 
-            let index_handle = Some(s.spawn(|_| {
-                for (id, loc) in ids_to_locs.into_iter() {
-                    let id = xxh3_64(&id);
-                    // let loc = loc.load(Ordering::SeqCst);
-                    indexer.insert(id as u32, loc);
-                }
-                indexer.flush_all();
-
-                indexer
-            }));
-
+        {
             let formatter = make_format(DECIMAL);
 
             let start = out_buffer_thread.stream_position().unwrap();
@@ -321,30 +715,25 @@ impl Converter {
             );
 
             if self.index {
-                let index = index_handle.unwrap().join().unwrap();
                 let start = out_buffer_thread.stream_position().unwrap();
 
-                let mut index: FractalTreeDisk<u32, u32> = index.into();
-                // todo can the index be made into a dict?
-                index
-                    .set_compression(self.compression_profile.id_index.clone());
-
-                fractaltree_pos = index
+                // Persist a sorted id->ordinal table as an on-disk B+ tree.
+                let location = ids_to_locs
                     .write_to_buffer(&mut *out_buffer_thread)
-                    .expect("Unable to write index to file");
+                    .expect("Unable to write id index to file");
 
+                index_loc = Some(location);
                 let end = out_buffer_thread.stream_position().unwrap();
 
                 log::info!("Index Size: {}", formatter(end - start));
                 debug_size.push(("index".to_string(), (end - start) as usize));
             }
-        })
-        .expect("Error");
+        }
 
         drop(out_buffer_thread);
 
         sfasta.directory.seqlocs_loc = NonZeroU64::new(seqlocs_location);
-        sfasta.directory.index_loc = NonZeroU64::new(fractaltree_pos);
+        sfasta.directory.index_loc = index_loc.and_then(NonZeroU64::new);
         sfasta.directory.headers_loc = headers_location;
         sfasta.directory.ids_loc = ids_location;
         sfasta.directory.masking_loc = masking_location;
@@ -385,7 +774,7 @@ impl Converter {
     }
 
     /// Process buffer that outputs Seq objects
-    pub fn process<'convert, W, R>(
+    pub(crate) fn process<'convert, W, R>(
         &self,
         in_buf: &mut R,
         out_fh: Arc<Mutex<Box<W>>>,
@@ -397,7 +786,7 @@ impl Converter {
         Option<NonZeroU64>,
         Option<NonZeroU64>,
         Option<NonZeroU64>,
-        Vec<(std::sync::Arc<Vec<u8>>, u32)>, // todo: cow?
+        IdIndexBuildInput,
     )
     where
         W: WriteAndSeek + 'convert + Send + Sync + 'static,
@@ -434,8 +823,9 @@ impl Converter {
         let sequences_location;
         let scores_location;
 
-        let mut ids_string = Vec::new();
-        let mut ids_to_locs = Vec::new();
+        let mut ids_to_locs =
+            IdIndexBuildInputWriter::new(self.id_index_chunk_records)
+                .expect("Unable to create id index spill writer");
 
         // TODO: Multithread this part -- maybe, now with compression logic
         // into a threadpool maybe not... Idea: split into queue's for
@@ -460,15 +850,11 @@ impl Converter {
             )
             .with_compression_worker(Arc::clone(&compression_workers_thread));
 
-        // let headers = ThreadBuilder::new(headers);
-
         let mut ids = StringBlockStoreBuilder::default()
             .with_block_size(block_size as usize)
             .with_compression(self.compression_profile.data.ids.clone())
             .with_tree_compression(self.compression_profile.index.ids.clone())
             .with_compression_worker(Arc::clone(&compression_workers_thread));
-
-        // let ids = ThreadBuilder::new(ids);
 
         let mut masking = MaskingStoreBuilder::default()
             .with_compression_worker(Arc::clone(&compression_workers_thread))
@@ -478,16 +864,12 @@ impl Converter {
             )
             .with_block_size(block_size as usize);
 
-        // let masking = ThreadBuilder::new(masking);
-
         let mut sequences = BytesBlockStoreBuilder::default()
             .with_block_size(block_size as usize)
             .with_compression(self.compression_profile.data.sequence.clone())
             .with_compression_worker(Arc::clone(&compression_workers_thread));
 
         log::info!("Block Size: {}", block_size);
-
-        // let sequences = ThreadBuilder::new(sequences);
 
         let mut scores = BytesBlockStoreBuilder::default()
             .with_block_size(block_size as usize)
@@ -496,8 +878,6 @@ impl Converter {
                 self.compression_profile.index.quality.clone(),
             )
             .with_compression_worker(Arc::clone(&compression_workers_thread));
-
-        // let scores = ThreadBuilder::new(scores);
 
         if self.dict {
             ids = ids
@@ -552,7 +932,7 @@ impl Converter {
                     let loc = sequences.add(seq);
                     let sequence_locs = loc.unwrap();
 
-                    let myid = std::sync::Arc::new(seqid.to_vec());
+                    let myid = seqid.to_vec();
                     let id_locs = ids.add(myid.to_vec());
 
                     let headers_loc = if let Some(x) = seqheader {
@@ -573,9 +953,9 @@ impl Converter {
                     );
 
                     let loc = seqlocs.add_to_index(seqloc);
-
-                    ids_string.push(Arc::clone(&myid));
-                    ids_to_locs.push((myid, loc));
+                    ids_to_locs
+                        .push(myid, loc)
+                        .expect("Unable to buffer id index pair");
                 }
                 Err(x) => {
                     log::error!("Error parsing sequence: {:?}", x);
@@ -731,6 +1111,10 @@ impl Converter {
 
         out_buffer.flush().expect("Unable to flush output buffer");
 
+        let ids_to_locs = ids_to_locs
+            .finish()
+            .expect("Unable to finalize id index spill state");
+
         (
             seqlocs,
             headers_location,
@@ -744,16 +1128,127 @@ impl Converter {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
-    use std::{fs::File, io::Cursor};
+    use std::{
+        fs::File,
+        io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    };
 
-    fn init() {
+    fn init()
+    {
         let _ = env_logger::builder().is_test(true).try_init();
     }
 
     #[test]
-    pub fn test_create_sfasta() {
+    pub fn test_id_index_write_input_sorted_spill()
+    {
+        init();
+        let mut writer = IdIndexBuildInputWriter::new(2)
+            .expect("Unable to create id index spill writer");
+
+        writer
+            .push(b"zeta".to_vec(), 3)
+            .expect("Unable to push pair");
+        writer
+            .push(b"alpha".to_vec(), 1)
+            .expect("Unable to push pair");
+        writer
+            .push(b"mid".to_vec(), 2)
+            .expect("Unable to push pair");
+
+        let ids = writer.finish().expect("Unable to finish writer");
+        let mut output = Cursor::new(Vec::new());
+        let index_pos = ids
+            .write_to_buffer(&mut output)
+            .expect("Unable to write sorted id index");
+        let mut cursor = output;
+        let mut index = IdIndex::from_buffer(&mut cursor, index_pos)
+            .expect("Unable to read id index");
+
+        cursor
+            .seek(SeekFrom::Start(index_pos))
+            .expect("seek to index");
+        let (meta, pages) = sfasta_index::BPlusTreeMeta::decode_from_reader(
+            &mut cursor,
+            index_pos,
+        )
+        .expect("decode meta");
+        let _root = pages
+            .iter()
+            .find(|page| page.page_id == meta.root_page)
+            .expect("root page");
+
+        assert_eq!(index.len(), 3);
+        assert_eq!(index.find_in_buffer(&mut cursor, "alpha"), Some(1));
+        assert_eq!(index.find_in_buffer(&mut cursor, "mid"), Some(2));
+        assert_eq!(index.find_in_buffer(&mut cursor, "zeta"), Some(3));
+    }
+
+    #[test]
+    pub fn test_id_index_duplicates_and_missing_key()
+    {
+        let mut writer = IdIndexBuildInputWriter::new(2)
+            .expect("Unable to create id index spill writer");
+
+        writer
+            .push(b"dup".to_vec(), 10)
+            .expect("Unable to push pair");
+        writer
+            .push(b"dup".to_vec(), 20)
+            .expect("Unable to push pair");
+        writer
+            .push(b"zzz".to_vec(), 30)
+            .expect("Unable to push pair");
+
+        let ids = writer.finish().expect("Unable to finalize id index");
+        let mut output = Cursor::new(Vec::new());
+        let index_pos = ids
+            .write_to_buffer(&mut output)
+            .expect("Unable to write sorted id index");
+
+        let mut cursor = output;
+        let index = IdIndex::from_buffer(&mut cursor, index_pos)
+            .expect("Unable to read id index");
+
+        cursor
+            .seek(SeekFrom::Start(index_pos))
+            .expect("seek to index");
+        assert_eq!(index.len(), 3);
+        assert!(index.find_in_buffer(&mut cursor, "dup").is_some());
+        assert_eq!(index.find_in_buffer(&mut cursor, "missing"), None);
+    }
+
+    #[test]
+    pub fn test_convert_open_find_duplicate_and_missing_keys()
+    {
+        let mut in_buf = BufReader::new(Cursor::new(
+            b">dup first\nACGT\n>dup second\nTTAA\n>other\nGG\n".to_vec(),
+        ));
+
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let mut out_buf = out_buf;
+
+        out_buf
+            .seek(SeekFrom::Start(0))
+            .expect("Unable to seek to start of output");
+
+        let mut sfasta = SfastaParser::open_from_buffer(out_buf)
+            .expect("Unable to open converted sfasta");
+        sfasta.index_load().expect("Unable to load index");
+
+        assert!(sfasta.find("dup").unwrap().is_some());
+        assert_eq!(sfasta.find("missing").unwrap(), None);
+    }
+
+    #[test]
+    pub fn test_create_sfasta()
+    {
         init();
 
         let bincode_config = crate::BINCODE_CONFIG.with_fixed_int_encoding();

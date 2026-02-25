@@ -4,29 +4,344 @@
 //! including iterators to iterate over contained sequences.
 
 use std::{
-    io::{BufRead, Read, Seek, SeekFrom},
+    collections::HashMap,
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     sync::RwLock,
 };
 
-use bytes::Bytes;
-use libcompression::*;
-use libfractaltree::FractalTreeDisk;
-
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::datatypes::*;
 
+#[derive(Debug, Clone)]
+enum IdIndexStorage
+{
+    Legacy(Vec<(Vec<u8>, u32)>),
+    OnDisk
+    {
+        root_page: u64,
+        entries: usize,
+        pages: Vec<IdIndexPageIndex>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdIndexPageIndex
+{
+    page_id: u64,
+    is_leaf: bool,
+    byte_offset: u64,
+    byte_len: usize,
+}
+
+const BPLUS_MAGIC_U32: u32 = 0x4250_4c43;
+
+#[derive(Debug, Clone)]
+pub struct IdIndex
+{
+    storage: IdIndexStorage,
+}
+
+impl Default for IdIndex
+{
+    fn default() -> Self
+    {
+        Self {
+            storage: IdIndexStorage::Legacy(Vec::new()),
+        }
+    }
+}
+
+impl IdIndex
+{
+    const ID_INDEX_BRANCH_FACTOR: usize = 256;
+    const ID_INDEX_ORDER: usize = 256;
+
+    pub fn from_records(entries: Vec<(Vec<u8>, u32)>) -> Self
+    {
+        Self {
+            storage: IdIndexStorage::Legacy(entries),
+        }
+    }
+
+    pub fn sort_by_id(&mut self)
+    {
+        if let IdIndexStorage::Legacy(entries) = &mut self.storage {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    pub fn len(&self) -> usize
+    {
+        match &self.storage {
+            IdIndexStorage::Legacy(entries) => entries.len(),
+            IdIndexStorage::OnDisk { entries, .. } => *entries,
+        }
+    }
+
+    fn find_bytes(&self, key: &[u8]) -> Option<u32>
+    {
+        match &self.storage {
+            IdIndexStorage::Legacy(entries) => entries
+                .binary_search_by(|(id, _)| id.as_slice().cmp(key))
+                .ok()
+                .map(|idx| entries[idx].1),
+            IdIndexStorage::OnDisk { .. } => None,
+        }
+    }
+
+    pub fn find(&self, key: &str) -> Option<u32>
+    {
+        self.find_bytes(key.as_bytes())
+    }
+
+    pub fn find_in_buffer<R>(&self, input: &mut R, key: &str) -> Option<u32>
+    where
+        R: Read + Seek,
+    {
+        let target = key.as_bytes().to_vec();
+        let IdIndexStorage::OnDisk {
+            root_page, pages, ..
+        } = &self.storage
+        else {
+            return self.find_bytes(&target);
+        };
+
+        let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
+        let mut state = cursor.start_search(target, *root_page);
+        let mut cached_frames: HashMap<
+            u64,
+            sfasta_index::SearchFrame<Vec<u8>, u32>,
+        > = HashMap::new();
+
+        while let sfasta_index::SearchState::NeedPage(page_id) = state {
+            if let Some(frame) = cached_frames.get(&page_id) {
+                state = cursor.resume(frame.clone());
+                continue;
+            }
+
+            let Some(page_meta) = pages
+                .binary_search_by_key(&page_id, |entry| entry.page_id)
+                .ok()
+                .and_then(|idx| pages.get(idx))
+            else {
+                return None;
+            };
+
+            let mut bytes = vec![0u8; page_meta.byte_len];
+            if input
+                .seek(SeekFrom::Start(page_meta.byte_offset))
+                .and_then(|_| input.read_exact(&mut bytes))
+                .is_err()
+            {
+                return None;
+            }
+
+            let Ok(frame) =
+                Self::decode_id_page(page_id, page_meta.is_leaf, &bytes)
+            else {
+                return None;
+            };
+            cached_frames.insert(page_id, frame.clone());
+            state = cursor.resume(frame);
+        }
+
+        match state {
+            sfasta_index::SearchState::Found(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn decode_id_page(
+        page_id: u64,
+        is_leaf_hint: bool,
+        bytes: &[u8],
+    ) -> io::Result<sfasta_index::SearchFrame<Vec<u8>, u32>>
+    {
+        if is_leaf_hint {
+            return sfasta_index::SearchFrame::from_bincode_leaf(
+                page_id, bytes,
+            );
+        }
+        sfasta_index::SearchFrame::from_bincode_internal(page_id, bytes)
+    }
+
+    fn write_sorted_pairs_bplus<I, W>(
+        out: &mut W,
+        count: u64,
+        records: I,
+    ) -> Result<u64, &'static str>
+    where
+        I: Iterator<Item = (Vec<u8>, u32)>,
+        W: Write + Seek,
+    {
+        let mut records: Vec<(Vec<u8>, u32)> = records.collect();
+        let expected =
+            usize::try_from(count).map_err(|_| "id index count too large")?;
+        if records.len() != expected {
+            return Err("id index count mismatch");
+        }
+
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(
+            Self::ID_INDEX_ORDER,
+            Self::ID_INDEX_BRANCH_FACTOR,
+        );
+        let mut prev: Option<Vec<u8>> = None;
+
+        for (id, loc) in records {
+            if let Some(prev_key) = prev.as_deref() {
+                if prev_key > id.as_slice() {
+                    return Err("id index keys must be sorted");
+                }
+            }
+
+            builder
+                .append_sorted(id.clone(), loc)
+                .map_err(|_| "id index insertion failed")?;
+            prev = Some(id);
+        }
+
+        builder
+            .write_to_buffer(out)
+            .map_err(|_| "unable to write id index bplus tree")
+    }
+
+    pub fn write_sorted_pairs<I, W>(
+        out: &mut W,
+        count: u64,
+        records: I,
+    ) -> Result<u64, &'static str>
+    where
+        I: Iterator<Item = (Vec<u8>, u32)>,
+        W: Write + Seek,
+    {
+        Self::write_sorted_pairs_bplus(out, count, records)
+    }
+
+    pub fn write_to_buffer<W>(&self, out: &mut W) -> Result<u64, &'static str>
+    where
+        W: Write + Seek,
+    {
+        let mut sorted = self.clone();
+        sorted.sort_by_id();
+
+        match sorted.storage {
+            IdIndexStorage::Legacy(entries) => Self::write_sorted_pairs(
+                out,
+                entries.len() as u64,
+                entries.into_iter(),
+            ),
+            IdIndexStorage::OnDisk { .. } => {
+                Err("Cannot serialize in-memory on-disk index state")
+            }
+        }
+    }
+
+    pub fn from_buffer<R>(mut in_buf: &mut R, pos: u64) -> Result<Self, String>
+    where
+        R: Read + Seek + BufRead,
+    {
+        let mut magic = [0u8; 4];
+        in_buf
+            .seek(SeekFrom::Start(pos))
+            .map_err(|x| format!("Unable to seek id index: {x}"))?;
+        in_buf
+            .read_exact(&mut magic)
+            .map_err(|x| format!("Unable to read id index magic: {x}"))?;
+
+        if u32::from_le_bytes(magic) == BPLUS_MAGIC_U32 {
+            let (meta, pages) =
+                sfasta_index::BPlusTreeMeta::decode_from_reader(
+                    &mut in_buf,
+                    pos,
+                )
+                .map_err(|x| {
+                    format!("Unable to read id index tree metadata: {x}")
+                })?;
+
+            let mut page_index = pages
+                .into_iter()
+                .map(|page| {
+                    let byte_len = usize::try_from(page.byte_len)
+                        .map_err(|_| "id index page too large")?;
+
+                    Ok(IdIndexPageIndex {
+                        page_id: page.page_id,
+                        is_leaf: page.is_leaf,
+                        byte_offset: page.byte_offset,
+                        byte_len,
+                    })
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+
+            page_index.sort_unstable_by_key(|page| page.page_id);
+
+            return Ok(Self {
+                storage: IdIndexStorage::OnDisk {
+                    root_page: meta.root_page,
+                    entries: meta.entries,
+                    pages: page_index,
+                },
+            });
+        }
+
+        let bincode_config = crate::BINCODE_CONFIG
+            .with_fixed_int_encoding()
+            .with_limit::<{ 4 * 1024 * 1024 }>();
+
+        in_buf
+            .seek(SeekFrom::Start(pos))
+            .map_err(|x| format!("Unable to seek id index: {x}"))?;
+
+        let count: u64 =
+            bincode::decode_from_std_read(&mut in_buf, bincode_config)
+                .map_err(|x| format!("Unable to read id index count: {x}"))?;
+
+        let mut entries = Vec::with_capacity(
+            usize::try_from(count).map_err(|_| "id index too large")?,
+        );
+        for _ in 0..count {
+            let id_len: u32 =
+                bincode::decode_from_std_read(&mut in_buf, bincode_config)
+                    .map_err(|x| {
+                        format!("Unable to read id index key length: {x}")
+                    })?;
+            let mut id = vec![
+                0u8;
+                usize::try_from(id_len).map_err(
+                    |_| "id index key length too large"
+                )?
+            ];
+            in_buf
+                .read_exact(&mut id)
+                .map_err(|x| format!("Unable to read id index key: {x}"))?;
+            let loc: u32 =
+                bincode::decode_from_std_read(&mut in_buf, bincode_config)
+                    .map_err(|x| {
+                        format!("Unable to read id index location: {x}")
+                    })?;
+            entries.push((id, loc));
+        }
+
+        Ok(Self {
+            storage: IdIndexStorage::Legacy(entries),
+        })
+    }
+}
+
 /// Main Sfasta struct
-pub struct Sfasta<'sfa> {
+pub struct Sfasta<'sfa>
+{
     pub version: u64, /* I'm going to regret this, but
                        * 18,446,744,073,709,551,615 versions should be
                        * enough for anybody. */
     pub directory: Directory,
     pub parameters: Option<Parameters>,
     pub metadata: Option<Metadata>,
-    pub index: Option<FractalTreeDisk<u32, u32>>,
+    pub index: Option<IdIndex>,
     buf: Option<RwLock<Box<dyn ReadAndSeek + Send + Sync + 'sfa>>>,
     pub sequenceblocks: Option<BytesBlockStore>,
     pub seqlocs: Option<SeqLocsStore>,
@@ -35,8 +350,10 @@ pub struct Sfasta<'sfa> {
     pub masking: Option<Masking>,
 }
 
-impl<'sfa> Default for Sfasta<'sfa> {
-    fn default() -> Self {
+impl<'sfa> Default for Sfasta<'sfa>
+{
+    fn default() -> Self
+    {
         Sfasta {
             version: 1,
             directory: Directory::default(),
@@ -53,8 +370,10 @@ impl<'sfa> Default for Sfasta<'sfa> {
     }
 }
 
-impl<'sfa> Sfasta<'sfa> {
-    pub fn conversion(mut self) -> Self {
+impl<'sfa> Sfasta<'sfa>
+{
+    pub fn conversion(mut self) -> Self
+    {
         self.parameters = Some(Parameters::default());
         self.metadata = Some(Metadata::default());
         self
@@ -70,12 +389,14 @@ impl<'sfa> Sfasta<'sfa> {
         self
     }
 
-    pub fn block_size(mut self, block_size: u32) -> Self {
+    pub fn block_size(mut self, block_size: u32) -> Self
+    {
         self.parameters.as_mut().unwrap().block_size = block_size;
         self
     }
 
-    pub fn get_block_size(&self) -> u32 {
+    pub fn get_block_size(&self) -> u32
+    {
         self.parameters.as_ref().unwrap().block_size * 1024
     }
 
@@ -83,7 +404,8 @@ impl<'sfa> Sfasta<'sfa> {
         &mut self,
         seqloc: &SeqLoc,
         range: std::ops::Range<u32>,
-    ) -> Vec<Loc> {
+    ) -> Vec<Loc>
+    {
         let block_size = self.get_block_size();
 
         seqloc.seq_slice(block_size, range)
@@ -97,7 +419,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_by_id(
         &mut self,
         id: &str,
-    ) -> Result<Option<Sequence>, &str> {
+    ) -> Result<Option<Sequence>, &str>
+    {
         let matches = self.find(id).expect("Unable to find entry");
         if matches.is_none() {
             return Ok(None);
@@ -151,7 +474,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_by_index(
         &mut self,
         idx: usize,
-    ) -> Result<Option<Sequence>, &'static str> {
+    ) -> Result<Option<Sequence>, &'static str>
+    {
         let seqloc = match self.get_seqloc(idx) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(None),
@@ -167,7 +491,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_by_seqloc(
         &mut self,
         seqloc: &SeqLoc,
-    ) -> Result<Option<Sequence>, &'static str> {
+    ) -> Result<Option<Sequence>, &'static str>
+    {
         let id = if seqloc.ids > 0 {
             Some(self.get_id(seqloc.get_ids()).unwrap().into_bytes()) // todo
         } else {
@@ -211,7 +536,8 @@ impl<'sfa> Sfasta<'sfa> {
         &mut self,
         seqloc: &SeqLoc,
         cache: bool,
-    ) -> Result<Option<Sequence>, &'static str> {
+    ) -> Result<Option<Sequence>, &'static str>
+    {
         let sequence = if seqloc.sequence > 0 {
             if cache {
                 Some(
@@ -241,7 +567,8 @@ impl<'sfa> Sfasta<'sfa> {
         &mut self,
         locs: &[Loc],
         cache: bool,
-    ) -> Result<Option<Sequence>, &'static str> {
+    ) -> Result<Option<Sequence>, &'static str>
+    {
         let sequence = if cache {
             Some(self.get_sequence_by_locs(locs).unwrap())
         } else {
@@ -266,7 +593,8 @@ impl<'sfa> Sfasta<'sfa> {
         &mut self,
         seqloc: &[Loc],
         maskingloc: &[Loc],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, &'static str>
+    {
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
 
         let mut seq: Vec<u8> = Vec::new();
@@ -293,7 +621,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_nocache(
         &mut self,
         seqloc: &SeqLoc,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, &'static str>
+    {
         let mut seq: Vec<u8> = Vec::new();
 
         assert!(seqloc.sequence > 0);
@@ -327,7 +656,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_by_locs(
         &mut self,
         locs: &[Loc],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, &'static str>
+    {
         let mut seq: Vec<u8> = Vec::with_capacity(1024);
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
@@ -351,7 +681,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_sequence_by_locs_nocache(
         &mut self,
         locs: &[Loc],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, &'static str>
+    {
         let mut seq: Vec<u8> = Vec::with_capacity(256);
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
@@ -372,13 +703,13 @@ impl<'sfa> Sfasta<'sfa> {
         Ok(seq)
     }
 
-    pub fn find(&mut self, x: &str) -> Result<Option<SeqLoc>, &str> {
+    pub fn find(&mut self, x: &str) -> Result<Option<SeqLoc>, &str>
+    {
         assert!(self.index.is_some(), "Sfasta index not present");
 
-        let idx = self.index.as_mut().unwrap();
+        let idx = self.index.as_ref().unwrap();
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        let key = xxh3_64(x.as_bytes());
-        let found = idx.search(&mut buf, &(key as u32));
+        let found = idx.find_in_buffer(&mut buf, x);
         let seqlocs = self.seqlocs.as_mut().unwrap();
 
         if found.is_none() {
@@ -386,36 +717,46 @@ impl<'sfa> Sfasta<'sfa> {
         }
 
         // TODO: Allow returning multiple if there are multiple matches...
-        log::debug!("Getting seqloc");
-        seqlocs.get_seqloc(&mut buf, found.unwrap())
+        match found {
+            Some(location) => {
+                log::debug!("Getting seqloc");
+                seqlocs.get_seqloc(&mut buf, location)
+            }
+            None => Ok(None),
+        }
     }
 
-    pub fn get_header(&mut self, locs: &[Loc]) -> Result<String, &'static str> {
+    pub fn get_header(&mut self, locs: &[Loc]) -> Result<String, &'static str>
+    {
         let headers = self.headers.as_mut().unwrap();
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
 
         Ok(headers.get(&mut buf, &locs))
     }
 
-    pub fn get_id(&mut self, locs: &[Loc]) -> Result<String, &'static str> {
+    pub fn get_id(&mut self, locs: &[Loc]) -> Result<String, &'static str>
+    {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         let ids = self.ids.as_mut().unwrap();
         Ok(ids.get(&mut buf, &locs))
     }
 
-    pub fn get_id_loaded(&self, locs: &[Loc]) -> Result<String, &'static str> {
+    pub fn get_id_loaded(&self, locs: &[Loc]) -> Result<String, &'static str>
+    {
         let ids = self.ids.as_ref().unwrap();
 
         Ok(ids.get_loaded(&locs))
     }
 
-    pub fn len(&mut self) -> usize {
+    pub fn len(&mut self) -> usize
+    {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs.as_mut().unwrap().len(&mut buf)
     }
 
     // Get length from SeqLoc (only for sequence)
-    pub fn seqloc_len(&mut self, seqloc: &SeqLoc) -> usize {
+    pub fn seqloc_len(&mut self, seqloc: &SeqLoc) -> usize
+    {
         seqloc.len()
     }
 
@@ -435,7 +776,8 @@ impl<'sfa> Sfasta<'sfa> {
     pub fn get_seqloc(
         &mut self,
         i: usize,
-    ) -> Result<Option<SeqLoc>, &'static str> {
+    ) -> Result<Option<SeqLoc>, &'static str>
+    {
         // assert!(i < self.len(), "Index out of bounds");
         assert!(i < std::u32::MAX as usize, "Index out of bounds");
 
@@ -447,7 +789,8 @@ impl<'sfa> Sfasta<'sfa> {
     }
 
     /// Get all seqlocs
-    pub fn get_seqlocs(&mut self) -> Result<(), &'static str> {
+    pub fn get_seqlocs(&mut self) -> Result<(), &'static str>
+    {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs.as_mut().unwrap().prefetch(&mut buf);
 
@@ -457,25 +800,34 @@ impl<'sfa> Sfasta<'sfa> {
     }
 
     /// This is more expensive than getting it from the seqlocs
-    pub fn index_len(&self) -> Result<usize, &'static str> {
+    pub fn index_len(&self) -> Result<usize, &'static str>
+    {
         if self.index.is_none() {
             return Err("Index does not exist");
         }
 
-        self.index.as_ref().unwrap().len()
+        Ok(self.index.as_ref().unwrap().len())
     }
 
-    pub fn index_load(&mut self) -> Result<(), &'static str> {
-        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        self.index.as_mut().unwrap().load_tree(buf)
+    pub fn index_load(&mut self) -> Result<(), &'static str>
+    {
+        if self.index.is_none() {
+            return Err("Index does not exist");
+        }
+
+        // Placeholder index is already in-memory and requires no explicit
+        // load/build step.
+        Ok(())
     }
 }
 
-pub struct SfastaParser<'sfa> {
+pub struct SfastaParser<'sfa>
+{
     pub sfasta: Sfasta<'sfa>,
 }
 
-impl<'sfa> SfastaParser<'sfa> {
+impl<'sfa> SfastaParser<'sfa>
+{
     /// Convenience function to open a file and parse it.
     ///
     /// ```no_run
@@ -484,7 +836,8 @@ impl<'sfa> SfastaParser<'sfa> {
     /// ```
     pub fn open<P: AsRef<std::path::Path>>(
         path: P,
-    ) -> Result<Sfasta<'sfa>, String> {
+    ) -> Result<Sfasta<'sfa>, String>
+    {
         // Check file size is reasonable:
         let metadata = std::fs::metadata(&path).unwrap();
         if metadata.len() < 128 {
@@ -586,12 +939,12 @@ impl<'sfa> SfastaParser<'sfa> {
 
         log::info!("Loading Index");
         if sfasta.directory.index_loc.is_some() {
-            let tree = FractalTreeDisk::from_buffer(
+            let index = IdIndex::from_buffer(
                 &mut in_buf,
                 sfasta.directory.index_loc.unwrap().get(),
             )
-            .unwrap();
-            sfasta.index = Some(tree);
+            .map_err(|x| format!("Error reading SFASTA id index: {x}"))?;
+            sfasta.index = Some(index);
         } else {
             sfasta.index = None;
         }
@@ -686,18 +1039,22 @@ impl<'sfa> SfastaParser<'sfa> {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub enum SeqMode {
+pub enum SeqMode
+{
     Linear,
     Random,
 }
 
-impl Default for SeqMode {
-    fn default() -> Self {
+impl Default for SeqMode
+{
+    fn default() -> Self
+    {
         SeqMode::Linear
     }
 }
 
-pub struct Sequences<'sfa> {
+pub struct Sequences<'sfa>
+{
     sfasta: Sfasta<'sfa>,
     cur_idx: usize,
     mode: SeqMode,
@@ -710,8 +1067,10 @@ pub struct Sequences<'sfa> {
 }
 
 #[allow(dead_code)]
-impl<'sfa> Sequences<'sfa> {
-    pub fn new(sfasta: Sfasta) -> Sequences {
+impl<'sfa> Sequences<'sfa>
+{
+    pub fn new(sfasta: Sfasta) -> Sequences
+    {
         Sequences {
             sfasta,
             cur_idx: 0,
@@ -726,7 +1085,8 @@ impl<'sfa> Sequences<'sfa> {
     }
 
     // Resets the iterator to the beginning of the sequences
-    pub fn set_mode(&mut self, mode: SeqMode) {
+    pub fn set_mode(&mut self, mode: SeqMode)
+    {
         self.mode = mode;
         self.remaining_index = None;
         self.cur_idx = 0;
@@ -734,60 +1094,72 @@ impl<'sfa> Sequences<'sfa> {
 
     /// Convenience function. Likely to be less performant. Prefetch
     /// is off by default.
-    pub fn from_file(path: String) -> Sequences<'sfa> {
+    pub fn from_file(path: String) -> Sequences<'sfa>
+    {
         Sequences::new(SfastaParser::open(path).expect("Unable to open file"))
     }
 
-    pub fn with_header(mut self) -> Sequences<'sfa> {
+    pub fn with_header(mut self) -> Sequences<'sfa>
+    {
         self.with_header = true;
         self
     }
 
-    pub fn without_header(mut self) -> Sequences<'sfa> {
+    pub fn without_header(mut self) -> Sequences<'sfa>
+    {
         self.with_header = false;
         self
     }
 
-    pub fn with_scores(mut self) -> Sequences<'sfa> {
+    pub fn with_scores(mut self) -> Sequences<'sfa>
+    {
         self.with_scores = true;
         self
     }
 
-    pub fn without_scores(mut self) -> Sequences<'sfa> {
+    pub fn without_scores(mut self) -> Sequences<'sfa>
+    {
         self.with_scores = false;
         self
     }
 
-    pub fn with_seed(mut self, seed: u64) -> Sequences<'sfa> {
+    pub fn with_seed(mut self, seed: u64) -> Sequences<'sfa>
+    {
         self.seed = Some(seed);
         self
     }
 
-    pub fn with_ids(mut self) -> Sequences<'sfa> {
+    pub fn with_ids(mut self) -> Sequences<'sfa>
+    {
         self.with_ids = true;
         self
     }
 
-    pub fn without_ids(mut self) -> Sequences<'sfa> {
+    pub fn without_ids(mut self) -> Sequences<'sfa>
+    {
         self.with_ids = false;
         self
     }
 
-    pub fn with_sequences(mut self) -> Sequences<'sfa> {
+    pub fn with_sequences(mut self) -> Sequences<'sfa>
+    {
         self.with_sequences = true;
         self
     }
 
-    pub fn without_sequences(mut self) -> Sequences<'sfa> {
+    pub fn without_sequences(mut self) -> Sequences<'sfa>
+    {
         self.with_sequences = false;
         self
     }
 }
 
-impl<'sfa> Iterator for Sequences<'sfa> {
+impl<'sfa> Iterator for Sequences<'sfa>
+{
     type Item = Sequence;
 
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next(&mut self) -> Option<Self::Item>
+    {
         if self.sfasta.index.is_none() || self.cur_idx >= self.sfasta.len() {
             return None;
         }
@@ -797,7 +1169,7 @@ impl<'sfa> Iterator for Sequences<'sfa> {
                 let mut rng = if let Some(seed) = self.seed {
                     ChaCha20Rng::seed_from_u64(seed)
                 } else {
-                    ChaCha20Rng::from_entropy()
+                    ChaCha20Rng::from_rng(&mut rand::rng())
                 };
 
                 let mut remaining_index: Vec<usize> =
@@ -876,7 +1248,8 @@ impl<'sfa> Iterator for Sequences<'sfa> {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
     use crate::conversion::Converter;
     use std::{
@@ -885,7 +1258,8 @@ mod tests {
     };
 
     #[test]
-    pub fn test_sfasta_find_and_retrieve_sequence() {
+    pub fn test_sfasta_find_and_retrieve_sequence()
+    {
         let _ = env_logger::builder().is_test(true).try_init();
         let out_buf = Box::new(Cursor::new(Vec::new()));
 
@@ -942,7 +1316,8 @@ mod tests {
     }
 
     #[test]
-    pub fn test_parse_multiple_blocks() {
+    pub fn test_parse_multiple_blocks()
+    {
         let _ = env_logger::builder().is_test(true).try_init();
         let out_buf = Box::new(Cursor::new(Vec::new()));
 
@@ -1003,7 +1378,8 @@ mod tests {
     }
 
     #[test]
-    pub fn test_find_does_not_trigger_infinite_loops() {
+    pub fn test_find_does_not_trigger_infinite_loops()
+    {
         let mut out_buf = Box::new(Cursor::new(Vec::new()));
 
         let mut in_buf = BufReader::new(
