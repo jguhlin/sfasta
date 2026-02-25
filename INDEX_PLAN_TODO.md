@@ -12,7 +12,7 @@
     - `OffsetLen12`, `OffsetLen24` and layout constants.
   - [x] Keep exact on-disk byte widths via packed structs and custom encode/decode.
   - [ ] Replace ad hoc width-specific structs in remaining stores once `SeqLocs` and block locators migrate fully.
-  - [ ] Add exhaustive overflow and round-trip tests for every packed value type.
+  - [x] Add overflow and round-trip tests for every packed value type.
 
 - [x] 2. PagedArray for implicit keys (`0..n-1`)
   - [x] Implement `sfasta_index/src/paged_array.rs`.
