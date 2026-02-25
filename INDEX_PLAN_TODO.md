@@ -28,10 +28,12 @@
     - `page_meta(&self, key: u64) -> Option<PageMeta>`
     - `read_page_unchecked(&self, key: u64) -> &[u8]`
     - `page_for_key = key / logical_items_per_page`.
-  - [x] Persist/restore APIs are in place:
+- [x] Persist/restore APIs are in place:
     - `write_to_buffer(&self, out: &mut (impl Write + Seek)) -> io::Result<u64>`
     - `from_buffer(input: &mut (impl Read + Seek), pos: u64) -> io::Result<Self>`.
-  - [ ] Decide on and implement page compression strategy (if enabled, compression must be page-local; logical item count math remains fixed).
+- [x] Page-local compression is implemented in `sfasta_index/src/paged_array.rs`:
+  - Header stores versioned compression metadata (`flag`, `type`, `level`).
+  - Supports compressed and uncompressed versioned page payloads.
 
 - [x] 3. I/O-free traversal state machine
   - [x] `sfasta_index/src/search.rs` has explicit cursor model:
