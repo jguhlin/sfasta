@@ -44,13 +44,9 @@
 - [x] Legacy id-index path:
   - fallback in `from_buffer` parses `(count, id_len, id, loc)` with manual LE codecs.
 
-### 4) `fractaltree` crate (if still shipped)
-- [x] `fractaltree/src/disk.rs` now uses explicit LE fixed-layout framing for the tree/node record boundaries (magic fields, lengths, offsets, compression config, node payload sizes).
-  - Remaining value/key material is serialized via local bincode payloads for generic types where needed, but structural format is no longer fully bincode-driven.
-- `fractaltree/src/lib.rs` trait aliases are still bincode-bound and can be further simplified only if `fractaltree` is a long-term in-product primitive.
-- Benchmarks in `fractaltree/benches/integer_compression.rs` still compare plain-bincode as a baseline and are intentionally left as-is.
-- If this crate remains in production, evaluate removing bincode trait bounds from `Key`/`Value` and key/value payload codecs next.
-- If fractaltree is kept only as a reference/legacy tree, this can be deferred.
+### 4) `fractaltree` crate (legacy)
+- [x] Legacy crate removed from build and command surface during cleanup after migration to `sfasta_index`.
+- No remaining runtime or build-path references exist to `fractaltree`.
 
 ## Places that are lower priority / acceptable to keep serde/bincode for now
 - `libsfasta/src/datatypes/simple/*`, `libsfasta/src/datatypes/seq_loc.rs`, `compression/src/lib.rs`:

@@ -1,6 +1,6 @@
 # Short Term
 ## Urgent
-- Store SeqLocs in a fractal tree so bincoding / compression can be on "chunks" instead of single seqlocs?
+- Evaluate whether chunked SeqLocs write paths can reduce overhead for very large files.
 - Need the dummy byte?
 
 ## Not as urgent
@@ -8,7 +8,7 @@
 - Struct's should handle encoding / decoding, so if they require fixed int encoding it's always that way (rather than remembering it elsewhere)
 * Output block should have an "is_raw" flag to avoid double bincoding
 - Double bincoding is both a serious problem (esp. switching between variable and fixed int encoding) and necessary for compressed blocks
-- Block locs should be fractaltree as well u32, u64 so that we don't have to decompress all of them!
+- Replace SeqLoc block loc decompression strategy with direct fixed-width storage or paged indirection where safe.
 
 ## Notes
 - Rayon does not speed up bincoding seqlocs...

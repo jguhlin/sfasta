@@ -891,8 +891,7 @@ impl Converter
                     // Scores
                     let score_locs = if let Some(quals) = x.qual() {
                         let quals = quals.to_vec();
-                        // Makes it larger for some reason...
-                        // libfractaltree::disk::delta_encode(&mut quals);
+                        // TODO: evaluate lightweight precompression transforms for quals if needed
                         let loc = scores.add(quals);
                         loc.unwrap()
                     } else {

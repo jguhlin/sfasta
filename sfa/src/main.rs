@@ -30,12 +30,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use libsfasta::prelude::*;
 
-#[cfg(feature = "faidx-all")]
-mod faidx_all;
-
-#[cfg(feature = "faidx-all")]
-use faidx_all::*;
-
 // const GIT_VERSION: &str = git_version!();
 
 fn style_pb(pb: ProgressBar) -> ProgressBar
@@ -73,11 +67,6 @@ enum Commands
         input: String
     },
     List
-    {
-        input: String
-    },
-    #[cfg(feature = "faidx-all")]
-    FaidxIndex
     {
         input: String
     },
@@ -212,8 +201,6 @@ fn main()
         Commands::View { input } => view(&input),
         Commands::List { input } => list(&input),
         Commands::Faidx { input, ids } => faidx(&input, &ids),
-        #[cfg(feature = "faidx-all")]
-        Commands::FaidxIndex { input } => create_index(&input),
         Commands::Convert {
             input,
             threads,

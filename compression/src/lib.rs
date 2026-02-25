@@ -239,8 +239,7 @@ impl CompressionConfig
                 Ok(output)
             }
             _ => {
-                // Todo: implement others. This isn't just used for
-                // fractaltrees...
+                // Todo: implement others.
                 panic!(
                     "Unsupported compression type: {:?}",
                     self.compression_type
