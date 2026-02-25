@@ -32,7 +32,7 @@ use bincode::{Decode, Encode};
 
 use libcompression::*;
 use sfasta_index::{
-    fixed_width::OffsetOnly,
+    fixed_width::{BlockLocator, FixedWidthValue, OffsetOnly},
     paged_array::{PagedArray, PagedArrayBuilder},
 };
 
@@ -331,14 +331,12 @@ impl Encode for SeqLoc
         let values: [u16; 7] =
             [*ids, *sequence, *masking, *scores, *signal, *headers, *mods];
 
-        // TODO: Is there a way to directly access the Vec<Loc> to get
-        // Vec<u32>'s? Check out bytemuck (and reddit question I asked
-        // about it)
+        // Keep Loc payload fixed-width on disk to avoid varint-dependent
+        // encoding differences across compiler/version combinations.
         let locs = locs
             .iter()
-            .map(|loc| loc.get_values())
-            .flatten()
-            .collect::<Vec<u32>>();
+            .flat_map(|loc| loc.to_block_locator().to_le_vec())
+            .collect::<Vec<u8>>();
 
         bincode::Encode::encode(&values, encoder)?;
         bincode::Encode::encode(&locs, encoder)?;
@@ -354,10 +352,20 @@ impl<Context> Decode<Context> for SeqLoc
     {
         let values: [u16; 7] = bincode::Decode::decode(decoder)?;
 
-        let locs: Vec<u32> = bincode::Decode::decode(decoder)?;
+        let locs: Vec<u8> = bincode::Decode::decode(decoder)?;
+        if locs.len() % BlockLocator::BYTE_LEN != 0 {
+            return Err(bincode::error::DecodeError::OtherString(
+                "invalid SeqLoc block locator payload length".into(),
+            ));
+        }
+
         let locs = locs
-            .chunks_exact(3)
-            .map(|chunk| Loc::from(chunk))
+            .chunks_exact(BlockLocator::BYTE_LEN)
+            .map(|chunk| {
+                let mut bytes = [0u8; BlockLocator::BYTE_LEN];
+                bytes.copy_from_slice(chunk);
+                Loc::from_block_locator(BlockLocator::read_from_le(&bytes))
+            })
             .collect::<Vec<Loc>>();
 
         Ok(SeqLoc {
@@ -504,7 +512,7 @@ impl SeqLocsStoreBuilder
 }
 
 #[derive(
-    Debug, Clone, bincode::Encode, bincode::Decode, PartialEq, Eq, Hash,
+    Debug, Copy, Clone, bincode::Encode, bincode::Decode, PartialEq, Eq, Hash,
 )]
 pub struct Loc
 {
@@ -531,6 +539,20 @@ impl From<&[u32]> for Loc
 
 impl Loc
 {
+    pub fn to_block_locator(self) -> BlockLocator
+    {
+        BlockLocator::new(self.block, self.start, self.len)
+    }
+
+    pub fn from_block_locator(locator: BlockLocator) -> Self
+    {
+        Self {
+            block: locator.block(),
+            start: locator.start(),
+            len: locator.len(),
+        }
+    }
+
     #[inline]
     pub fn get_values(&self) -> [u32; 3]
     {

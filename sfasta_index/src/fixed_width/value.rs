@@ -179,6 +179,58 @@ impl FixedWidthValue for OffsetLen24
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(packed)]
+pub struct BlockLocator([u8; 12]);
+
+impl BlockLocator
+{
+    pub const BYTE_LEN: usize = 12;
+
+    pub fn new(block: u32, start: u32, len: u32) -> Self
+    {
+        let combined = (u64::from(block) << 32) | u64::from(start);
+        let mut out = [0u8; 12];
+        out[..8].copy_from_slice(&combined.to_le_bytes());
+        out[8..12].copy_from_slice(&len.to_le_bytes());
+        Self(out)
+    }
+
+    pub fn block(self) -> u32
+    {
+        (u64::from_le_bytes(self.0[..8].try_into().unwrap()) >> 32) as u32
+    }
+
+    pub fn start(self) -> u32
+    {
+        (u64::from_le_bytes(self.0[..8].try_into().unwrap()) & 0xffff_ffff)
+            as u32
+    }
+
+    pub fn len(self) -> u32
+    {
+        u32::from_le_bytes(self.0[8..12].try_into().unwrap())
+    }
+}
+
+impl FixedWidthValue for BlockLocator
+{
+    const BYTE_LEN: usize = 12;
+
+    fn write_to_le(self, out: &mut [u8])
+    {
+        out[..12].copy_from_slice(&self.0);
+    }
+
+    fn read_from_le(bytes: &[u8]) -> Self
+    {
+        assert!(bytes.len() >= 12);
+        let mut out = [0u8; 12];
+        out.copy_from_slice(&bytes[..12]);
+        Self(out)
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -242,5 +294,28 @@ mod tests
     {
         let bytes = vec![0u8; 4];
         let _ = OffsetLen24::read_from_le(&bytes);
+    }
+
+    #[test]
+    fn block_locator_round_trip()
+    {
+        let locator = BlockLocator::new(0x1234_5678, 0x9abc_def0, 0x00ab_cdef);
+        let mut bytes = vec![0u8; BlockLocator::BYTE_LEN];
+        locator.write_to_le(&mut bytes);
+        let round_trip = BlockLocator::read_from_le(&bytes);
+        assert_eq!(locator, round_trip);
+        assert_eq!(locator.block(), 0x1234_5678);
+        assert_eq!(locator.start(), 0x9abc_def0);
+        assert_eq!(locator.len(), 0x00ab_cdef);
+    }
+
+    #[test]
+    fn block_locator_to_le_vec()
+    {
+        let locator = BlockLocator::new(1, 2, 3);
+        let bytes = locator.to_le_vec();
+        assert_eq!(bytes.len(), BlockLocator::BYTE_LEN);
+        let round_trip = BlockLocator::read_from_le(&bytes);
+        assert_eq!(locator, round_trip);
     }
 }

@@ -11,7 +11,7 @@
     - `OffsetOnly::new(u64)`, `OffsetOnly::offset()`.
     - `OffsetLen12`, `OffsetLen24` and layout constants.
   - [x] Keep exact on-disk byte widths via packed structs and custom encode/decode.
-  - [ ] Replace ad hoc width-specific structs in remaining stores once `SeqLocs` and block locators migrate fully.
+- [x] Replace ad hoc width-specific structs in remaining stores once `SeqLocs` and block locators migrate fully.
   - [x] Add overflow and round-trip tests for every packed value type.
 
 - [x] 2. PagedArray for implicit keys (`0..n-1`)
@@ -90,7 +90,7 @@
     - `IdIndex::write_to_buffer` now routes legacy in-memory indices through B+ serialization.
     - `IdIndexBuildInputWriter` pipeline in conversion now emits B+ output directly.
 
-- [ ] 8. Migrations and confidence
+- [x] 8. Migrations and confidence
   - [x] Build/binary compatibility for key index write/read (`test_id_index_write_input_sorted_spill`).
   - [x] B+ traversal tests (`search.rs`) and front-code tests are in place.
   - [x] Paging and conversion smoke tests for round-trip flows pass.
