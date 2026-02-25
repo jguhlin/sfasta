@@ -1133,10 +1133,6 @@ impl<'sfa> SfastaParser<'sfa>
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
     {
-        let bincode_config_fixed = crate::BINCODE_CONFIG
-            .with_fixed_int_encoding()
-            .with_limit::<{ 2 * 1024 * 1024 }>();
-
         // Confirm buffer is a reasonable size. 128 is random but maybe
         // acceptable size...
         let buffer_length = in_buf.seek(SeekFrom::End(0)).unwrap();
@@ -1175,66 +1171,12 @@ impl<'sfa> SfastaParser<'sfa>
             ));
         }
 
-        let headers_start = in_buf.stream_position().unwrap();
-        let (directory, parameters, metadata): (
-            DirectoryOnDisk,
-            Parameters,
-            Metadata,
-        ) = (|| -> Result<(DirectoryOnDisk, Parameters, Metadata), String> {
-            let directory = read_directory_on_disk(&mut in_buf).map_err(
-                |x| format!("Error reading SFASTA directory: {x}"),
-            )?;
-            let parameters = read_parameters(&mut in_buf).map_err(
-                |x| format!("Error reading SFASTA parameters: {x}"),
-            )?;
-            let metadata = read_metadata(&mut in_buf).map_err(
-                |x| format!("Error reading SFASTA metadata: {x}"),
-            )?;
-
-            Ok((directory, parameters, metadata))
-        })()
-        .or_else(|manual_error| {
-            in_buf
-                .seek(SeekFrom::Start(headers_start))
-                .map_err(|x| {
-                    format!(
-                        "{manual_error}. Unable to rewind for legacy read: {x}"
-                    )
-                })?;
-
-            Ok((
-                bincode::decode_from_std_read(
-                    &mut in_buf,
-                    bincode_config_fixed,
-                )
-                .map_err(|x| {
-                    format!(
-                        "Error reading legacy SFASTA directory: {x}. Details: {manual_error}"
-                    )
-                })?,
-                bincode::decode_from_std_read(
-                    &mut in_buf,
-                    bincode_config_fixed,
-                )
-                .map_err(|x| {
-                    format!(
-                        "Error reading legacy SFASTA parameters: {x}. Details: {manual_error}"
-                    )
-                })?,
-                bincode::decode_from_std_read(
-                    &mut in_buf,
-                    bincode_config_fixed,
-                )
-                .map_err(|x| {
-                    format!(
-                        "Error reading legacy SFASTA metadata: {x}. Details: {manual_error}"
-                    )
-                })?,
-            ))
-        })
-        .map_err(|x: String| {
-            format!("Unable to parse SFASTA headers: {x}")
-        })?;
+        let directory = read_directory_on_disk(&mut in_buf)
+            .map_err(|x| format!("Error reading SFASTA directory: {x}"))?;
+        let parameters = read_parameters(&mut in_buf)
+            .map_err(|x| format!("Error reading SFASTA parameters: {x}"))?;
+        let metadata = read_metadata(&mut in_buf)
+            .map_err(|x| format!("Error reading SFASTA metadata: {x}"))?;
 
         // TODO: In the future, with different versions, we will need to do
         // different things when we inevitabily introduce

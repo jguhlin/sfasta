@@ -102,7 +102,7 @@ fuzz_target!(|data: &[u8]| {
             .write_to_buffer(&mut out)
             .expect("Unable to write SeqLoc store")
     };
-    assert!(location > 0);
+    assert_eq!(location, 0);
 
     let mut input = std::io::Cursor::new(buffer);
     let mut store = SeqLocsStore::from_existing(0, &mut input)
