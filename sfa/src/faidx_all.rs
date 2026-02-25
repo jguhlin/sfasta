@@ -1,5 +1,5 @@
 use libcompression::*;
-use libfractaltree::{FractalTreeBuild, FractalTreeDisk};
+use libfractaltree::FractalTreeBuild;
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek};
 
@@ -11,10 +11,8 @@ impl<T: Read + Seek> ReadAndSeek for T {}
 // create an index file (add .frai to extension)
 pub fn create_index(input_file: &str)
 {
-    let output_file = format!("{}.frai", file);
-    let mut file_reader = BufReader::new(std::fs::File::open(file).unwrap());
-    let mut writer =
-        BufWriter::new(std::fs::File::create(output_file).unwrap());
+    let output_file = format!("{}.frai", input_file);
+    let _writer = BufWriter::new(std::fs::File::create(output_file).unwrap());
 
     println!("File: {}", input_file);
 
@@ -185,16 +183,19 @@ mod tests
 
         let mut line = String::new();
         let bytes_read = reader.read_line(&mut line).unwrap();
+        assert!(bytes_read > 0, "should read first line");
         println!("Line: {}", line);
         let bytes_read = reader.read_line(&mut line).unwrap();
+        assert!(bytes_read > 0, "should read second line");
         println!("Line: {}", line);
         let bytes_read = reader.read_line(&mut line).unwrap();
+        assert!(bytes_read > 0, "should read third line");
         println!("Line: {}", line);
         let bytes_read = reader.read_line(&mut line).unwrap();
+        assert!(bytes_read > 0, "should read fourth line");
         println!("Line: {}", line);
         let bytes_read = reader.read_line(&mut line).unwrap();
+        assert!(bytes_read > 0, "should read fifth line");
         println!("Line: {}", line);
-
-        panic!();
     }
 }
