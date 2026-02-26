@@ -1494,6 +1494,22 @@ impl<'sfa> Sfasta<'sfa>
         Ok(self.index.as_ref().unwrap().len())
     }
 
+    /// Returns page-id-based offsets for on-disk ID index pages.
+    /// This supports async page loaders that resolve bytes by page
+    /// id.
+    pub fn id_index_pages(&self) -> Option<Vec<(u64, u64, usize)>>
+    {
+        self.index.as_ref().and_then(|index| match &index.storage {
+            IdIndexStorage::OnDisk { pages, .. } => Some(
+                pages
+                    .iter()
+                    .map(|page| (page.page_id, page.byte_offset, page.byte_len))
+                    .collect(),
+            ),
+            IdIndexStorage::Pending(_) => None,
+        })
+    }
+
     pub fn index_load(&mut self) -> Result<(), &'static str>
     {
         if self.index.is_none() {

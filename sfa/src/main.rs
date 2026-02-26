@@ -18,14 +18,16 @@ extern crate rand_chacha;
 
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
 use clap::{Parser, Subcommand};
+use futures::executor::block_on;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use libsfasta::prelude::*;
@@ -72,7 +74,10 @@ enum Commands
     },
     Faidx
     {
-        input: String, ids: Vec<String>
+        input: String,
+        ids: Vec<String>,
+        #[clap(long = "async")]
+        async_mode: bool,
     },
     Convert
     {
@@ -204,7 +209,11 @@ fn main()
     match cli.command {
         Commands::View { input } => view(&input),
         Commands::List { input } => list(&input),
-        Commands::Faidx { input, ids } => faidx(&input, &ids),
+        Commands::Faidx {
+            input,
+            ids,
+            async_mode,
+        } => faidx(&input, &ids, async_mode),
         Commands::Convert {
             input,
             threads,
@@ -413,7 +422,7 @@ fn print_sequence(
 }
 
 // TODO: Subsequence support
-fn faidx(input: &str, ids: &Vec<String>)
+fn faidx(input: &str, ids: &Vec<String>, async_mode: bool)
 {
     let sfasta_filename = input;
 
@@ -434,6 +443,72 @@ fn faidx(input: &str, ids: &Vec<String>)
 
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
+
+    if async_mode {
+        let page_map = sfasta
+            .id_index_pages()
+            .expect("ID index pages unavailable for async mode");
+        let file = Arc::new(Mutex::new(File::open(sfasta_filename).unwrap()));
+        let mut fetch_page = {
+            let file = Arc::clone(&file);
+            let page_map = page_map.clone();
+
+            move |page_id| {
+                let file = Arc::clone(&file);
+                let page =
+                    page_map.iter().find(|entry| entry.0 == page_id).copied();
+                async move {
+                    let Some((_, offset, len)) = page else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Unknown index page",
+                        ));
+                    };
+
+                    let mut file = file.lock().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "Async file lock poisoned",
+                        )
+                    })?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut bytes = vec![0u8; len];
+                    file.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                }
+            }
+        };
+
+        let queries: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let sequences = block_on(
+            sfasta.get_sequence_by_ids_async(&queries, &mut fetch_page),
+        )
+        .expect("Unable to fetch sequences");
+
+        for (query, sequence) in ids.iter().zip(sequences.into_iter()) {
+            let sequence = match sequence {
+                Some(sequence) => sequence,
+                None => panic!("No sequence found"),
+            };
+
+            let header = sequence.header.as_ref().map_or_else(
+                || "".to_string(),
+                |header| format!(" {}", std::str::from_utf8(header).unwrap()),
+            );
+
+            write!(stdout, ">{}{}\n", query, header)
+                .expect("Unable to write to stdout");
+
+            if let Some(sequence) = sequence.sequence {
+                print_sequence(&mut stdout, &sequence, 60);
+            } else {
+                write!(stdout, "\n")
+                    .expect("Unable to write sequence terminator");
+            }
+            let _ = stdout.flush();
+        }
+        return;
+    }
 
     for i in ids {
         let result = match sfasta.find(i) {
