@@ -3,6 +3,7 @@ name = "sfasta_index"
 version = "0.0.1"
 authors = ["Joseph Guhlin <joseph.guhlin@gmail.com>"]
 edition = "2021"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "WORM-first B+ indexing primitives for libsfasta"
 repository = "https://github.com/jguhlin/sfasta"

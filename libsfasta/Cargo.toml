@@ -3,6 +3,7 @@ name = "libsfasta"
 version = "0.3.4"
 authors = ["Joseph Guhlin <joseph.guhlin@gmail.com>"]
 edition = "2024"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Better FASTA sequence compression and querying"
 repository = "https://github.com/jguhlin/sfasta"
