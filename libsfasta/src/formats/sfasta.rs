@@ -2175,6 +2175,114 @@ mod tests
     }
 
     #[test]
+    pub fn test_sfasta_get_sequence_by_ids_matches_find()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let ids = ["needle", "does-not-exist", "needle_last"];
+        let batch = sfasta.get_sequence_by_ids(&ids).expect("batch failed");
+
+        let mut expected = Vec::with_capacity(ids.len());
+        for id in ids {
+            let seqloc = sfasta.find(id).expect("Unable to find id");
+            match seqloc {
+                Some(loc) => {
+                    expected.push(sfasta.get_sequence_by_seqloc(&loc).unwrap())
+                }
+                None => expected.push(None),
+            }
+        }
+
+        assert_eq!(batch, expected);
+    }
+
+    #[test]
+    pub fn test_sfasta_get_sequence_by_ids_async_matches_get_sequence_by_ids()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let pages = match &sfasta.index.as_ref().unwrap().storage {
+            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
+            _ => panic!("expected on-disk index"),
+        };
+
+        let mut fetch_page = {
+            let data = bytes.clone();
+            let page_meta = pages.clone();
+
+            move |page_id| {
+                let data: std::sync::Arc<Vec<u8>> =
+                    std::sync::Arc::new(data.clone());
+                let page_meta = page_meta.clone();
+                async move {
+                    let Some(page_meta) =
+                        page_meta.iter().find(|entry| entry.page_id == page_id)
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown page id",
+                        ));
+                    };
+
+                    let start = page_meta.byte_offset as usize;
+                    let end = start.saturating_add(page_meta.byte_len);
+                    if end > data.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "page bytes out of bounds",
+                        ));
+                    }
+
+                    Ok(data[start..end].to_vec())
+                }
+            }
+        };
+
+        let ids = ["needle", "does-not-exist", "needle_last"];
+        let batch_async =
+            block_on(sfasta.get_sequence_by_ids_async(&ids, &mut fetch_page))
+                .expect("batch async failed");
+        let batch_sync =
+            sfasta.get_sequence_by_ids(&ids).expect("batch sync failed");
+
+        assert_eq!(batch_async, batch_sync);
+    }
+
+    #[test]
     pub fn test_parse_multiple_blocks()
     {
         let _ = env_logger::builder().is_test(true).try_init();
