@@ -17,10 +17,11 @@ extern crate rand;
 extern crate rand_chacha;
 
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    thread,
 };
 
 #[cfg(unix)]
@@ -78,6 +79,8 @@ enum Commands
         ids: Vec<String>,
         #[clap(long = "async")]
         async_mode: bool,
+        #[clap(short, long, default_value_t = 1)]
+        threads: usize,
     },
     Convert
     {
@@ -213,7 +216,8 @@ fn main()
             input,
             ids,
             async_mode,
-        } => faidx(&input, &ids, async_mode),
+            threads,
+        } => faidx(&input, &ids, async_mode, threads),
         Commands::Convert {
             input,
             threads,
@@ -422,11 +426,85 @@ fn print_sequence(
 }
 
 // TODO: Subsequence support
-fn faidx(input: &str, ids: &Vec<String>, async_mode: bool)
+fn faidx(input: &str, ids: &Vec<String>, async_mode: bool, threads: usize)
 {
-    let sfasta_filename = input;
+    if ids.is_empty() {
+        return;
+    }
 
-    let in_buf = File::open(sfasta_filename).expect("Unable to open file");
+    let sfasta_filename = input.to_string();
+    let line_length = 60;
+    let requested_threads = if threads == 0 { 1 } else { threads };
+    let mut queries = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        queries.push((index, id.clone()));
+    }
+
+    if requested_threads == 1 {
+        let output = faidx_worker_lookup(
+            &sfasta_filename,
+            queries,
+            async_mode,
+            line_length,
+        )
+        .expect("Unable to execute faidx");
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        output.into_iter().for_each(|(_, record)| {
+            stdout
+                .write_all(record.as_bytes())
+                .expect("Unable to write to stdout");
+        });
+        let _ = stdout.flush();
+        return;
+    }
+
+    let mut chunks = vec![Vec::new(); requested_threads];
+    for (chunk_idx, item) in queries.into_iter().enumerate() {
+        let target = chunk_idx % requested_threads;
+        chunks[target].push(item);
+    }
+
+    let mut handles = Vec::with_capacity(chunks.len());
+    for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+        let filename = sfasta_filename.clone();
+        let async_mode = async_mode;
+        let line_length = line_length;
+        handles.push(thread::spawn(move || {
+            faidx_worker_lookup(&filename, chunk, async_mode, line_length)
+                .unwrap_or_else(|why| panic!("Worker failed: {why}"))
+        }));
+    }
+
+    let mut ordered = Vec::new();
+    for handle in handles {
+        let mut batch = handle.join().expect("Worker thread panicked");
+        ordered.append(&mut batch);
+    }
+
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    for (_, record) in ordered.into_iter() {
+        stdout
+            .write_all(record.as_bytes())
+            .expect("Unable to write to stdout");
+    }
+    let _ = stdout.flush();
+}
+
+fn faidx_worker_lookup(
+    filename: &str,
+    ids: Vec<(usize, String)>,
+    async_mode: bool,
+    line_length: usize,
+) -> Result<Vec<(usize, String)>, String>
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let in_buf = File::open(filename).expect("Unable to open file");
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
@@ -438,105 +516,97 @@ fn faidx(input: &str, ids: &Vec<String>, async_mode: bool)
     .expect("Fadvise Failed");
 
     let in_buf = BufReader::new(in_buf);
-
     let mut sfasta = SfastaParser::open_from_buffer(in_buf).unwrap();
 
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
+    let strings: Vec<String> = ids.iter().map(|(_, id)| id.clone()).collect();
+    let borrowed: Vec<&str> = strings.iter().map(String::as_str).collect();
 
-    if async_mode {
-        let page_map = sfasta
-            .id_index_pages()
-            .expect("ID index pages unavailable for async mode");
-        let file = Arc::new(Mutex::new(File::open(sfasta_filename).unwrap()));
+    let sequences = if async_mode {
+        let page_map = sfasta.id_index_pages().ok_or_else(|| {
+            "ID index pages unavailable for async mode".to_string()
+        })?;
+        let mut index_pages = HashMap::with_capacity(page_map.len());
+        page_map.into_iter().for_each(|(page_id, offset, len)| {
+            index_pages.insert(page_id, (offset, len));
+        });
         let mut fetch_page = {
-            let file = Arc::clone(&file);
-            let page_map = page_map.clone();
-
+            let index_pages = index_pages;
+            let filename = filename.to_string();
             move |page_id| {
-                let file = Arc::clone(&file);
-                let page =
-                    page_map.iter().find(|entry| entry.0 == page_id).copied();
+                let page = index_pages.get(&page_id).copied();
+                let filename = filename.clone();
                 async move {
-                    let Some((_, offset, len)) = page else {
+                    let Some(page) = page else {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "Unknown index page",
                         ));
                     };
 
-                    let mut file = file.lock().map_err(|_| {
+                    let mut file = File::open(&filename).map_err(|why| {
                         std::io::Error::new(
                             std::io::ErrorKind::Other,
-                            "Async file lock poisoned",
+                            why.to_string(),
                         )
                     })?;
-                    file.seek(SeekFrom::Start(offset))?;
-                    let mut bytes = vec![0u8; len];
-                    file.read_exact(&mut bytes)?;
-                    Ok(bytes)
+                    let mut buffer = vec![0u8; page.1];
+                    file.seek(SeekFrom::Start(page.0))?;
+                    file.read_exact(&mut buffer)?;
+                    Ok(buffer)
                 }
             }
         };
 
-        let queries: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let sequences = block_on(
-            sfasta.get_sequence_by_ids_async(&queries, &mut fetch_page),
-        )
-        .expect("Unable to fetch sequences");
+        block_on(sfasta.get_sequence_by_ids_async(&borrowed, &mut fetch_page))
+            .map_err(|why| why.to_string())?
+    } else {
+        sfasta
+            .get_sequence_by_ids(&borrowed)
+            .map_err(|why| why.to_string())?
+    };
 
-        for (query, sequence) in ids.iter().zip(sequences.into_iter()) {
-            let sequence = match sequence {
-                Some(sequence) => sequence,
-                None => panic!("No sequence found"),
-            };
-
-            let header = sequence.header.as_ref().map_or_else(
-                || "".to_string(),
-                |header| format!(" {}", std::str::from_utf8(header).unwrap()),
-            );
-
-            write!(stdout, ">{}{}\n", query, header)
-                .expect("Unable to write to stdout");
-
-            if let Some(sequence) = sequence.sequence {
-                print_sequence(&mut stdout, &sequence, 60);
-            } else {
-                write!(stdout, "\n")
-                    .expect("Unable to write sequence terminator");
-            }
-            let _ = stdout.flush();
-        }
-        return;
-    }
-
-    for i in ids {
-        let result = match sfasta.find(i) {
-            Ok(Some(x)) => x,
-            Ok(None) => panic!("No SeqLoc found"),
-            Err(_) => panic!("Unable to fetch seqloc"),
+    let mut output = Vec::with_capacity(ids.len());
+    for ((idx, id), sequence) in ids.iter().zip(sequences.into_iter()) {
+        let sequence = match sequence {
+            Some(sequence) => sequence,
+            None => panic!("No sequence found for {id}"),
         };
 
-        let headers = result.get_headers();
-        let header = if result.has_headers() {
-            format!(
-                " {}",
-                sfasta.get_header(&headers).expect("Unable to fetch header")
-            )
-        } else {
-            "".to_string()
-        };
-
-        write!(stdout, ">{}{}\n", i, header)
-            .expect("Unable to write to stdout");
-
-        let sequence = sfasta
-            .get_sequence(result.get_sequence(), result.get_masking())
-            .expect("Unable to fetch sequence");
-
-        print_sequence(&mut stdout, &sequence, 60);
-        let _ = stdout.flush();
+        output.push((*idx, format_faidx_record(id, &sequence, line_length)));
     }
+
+    Ok(output)
+}
+
+fn format_faidx_record(
+    query: &str,
+    sequence: &Sequence,
+    line_length: usize,
+) -> String
+{
+    let mut out = String::new();
+    let header = sequence.header.as_ref().map_or_else(String::new, |header| {
+        format!(" {}", std::str::from_utf8(header).unwrap())
+    });
+
+    out.push('>');
+    out.push_str(query);
+    out.push_str(&header);
+    out.push('\n');
+    if let Some(sequence) = &sequence.sequence {
+        let iter = sequence.chunks_exact(line_length);
+        let remainder = iter.remainder();
+        iter.for_each(|chunk| {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        });
+        out.push_str(std::str::from_utf8(remainder).unwrap());
+        out.push('\n');
+    } else {
+        out.push('\n');
+    }
+
+    out
 }
 
 // TODO: Line length as an argument
