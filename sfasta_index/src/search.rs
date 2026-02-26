@@ -42,7 +42,42 @@
 //! # let _ = example();
 //! ```
 use crate::{codec::FrontCodedStringU32PageDecoder, read_u64, Key, Value};
-use std::io;
+use std::{future::Future, io};
+
+/// Asynchronous, I/O-agnostic search helper built on
+/// [`SearchCursor`].
+///
+/// The caller provides an async page loader keyed by page id. This
+/// keeps the search algorithm independent of sync/async runtime
+/// details.
+pub async fn search_with_loader<K, V, F, Fut>(
+    target: K,
+    root_page: u64,
+    mut load_page: F,
+) -> io::Result<Option<V>>
+where
+    K: Ord + Clone,
+    V: Clone,
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = io::Result<SearchFrame<K, V>>>,
+{
+    let mut cursor = SearchCursor::<K, V>::new();
+    let mut state = cursor.start_search(target, root_page);
+
+    loop {
+        state = match state {
+            SearchState::NeedPage(page_id) => {
+                let frame = load_page(page_id).await?;
+                cursor.resume(frame)
+            }
+            SearchState::Found(value) => return Ok(Some(value)),
+            SearchState::NotFound => return Ok(None),
+            SearchState::Error(err) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err))
+            }
+        };
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SearchState<V>
@@ -496,5 +531,77 @@ mod tests
         let _state = cursor.start_search(b"ab".to_vec(), frame.page_id);
         let state = cursor.resume(frame);
         assert!(matches!(state, SearchState::Found(20)));
+    }
+
+    #[test]
+    fn search_with_loader_works_for_sync_encoded_frames()
+    {
+        let root = SearchFrame::internal(10, vec![8], vec![20, 30]);
+        let left = SearchFrame::leaf(20, vec![1u64, 3, 7], vec![101, 102, 103]);
+        let right =
+            SearchFrame::leaf(30, vec![10, 13, 17], vec![201, 202, 203]);
+
+        let loader = |page_id: u64| {
+            let root = root.clone();
+            let left = left.clone();
+            let right = right.clone();
+
+            async move {
+                if page_id == root.page_id {
+                    Ok(root)
+                } else if page_id == left.page_id {
+                    Ok(left)
+                } else if page_id == right.page_id {
+                    Ok(right)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected page",
+                    ))
+                }
+            }
+        };
+
+        let result = block_on(async {
+            search_with_loader(10u64, root.page_id, loader).await
+        });
+
+        assert!(matches!(result, Ok(Some(201))));
+    }
+
+    #[test]
+    fn search_with_loader_returns_none_on_miss()
+    {
+        let root = SearchFrame::internal(10, vec![8], vec![20, 30]);
+        let left = SearchFrame::leaf(20, vec![1u64, 3, 7], vec![101, 102, 103]);
+        let right =
+            SearchFrame::leaf(30, vec![10, 13, 17], vec![201, 202, 203]);
+
+        let loader = |page_id: u64| {
+            let root = root.clone();
+            let left = left.clone();
+            let right = right.clone();
+
+            async move {
+                if page_id == root.page_id {
+                    Ok(root)
+                } else if page_id == left.page_id {
+                    Ok(left)
+                } else if page_id == right.page_id {
+                    Ok(right)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected page",
+                    ))
+                }
+            }
+        };
+
+        let result = block_on(async {
+            search_with_loader(9u64, root.page_id, loader).await
+        });
+
+        assert!(matches!(result, Ok(None)));
     }
 }

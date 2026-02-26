@@ -9,6 +9,7 @@ use std::{
     sync::RwLock,
 };
 
+use libcompression::CompressionConfig;
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
 
@@ -26,12 +27,13 @@ enum IdIndexStorage
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct IdIndexPageIndex
 {
     page_id: u64,
     is_leaf: bool,
     front_coded_leaf: bool,
+    tree_compression: Option<CompressionConfig>,
     byte_offset: u64,
     byte_len: usize,
 }
@@ -341,77 +343,300 @@ impl IdIndex
     where
         R: Read + Seek,
     {
-        let target = key.as_bytes().to_vec();
+        self.find_many_in_buffer(input, &[key])
+            .first()
+            .copied()
+            .flatten()
+    }
+
+    pub fn find_many_in_buffer<R>(
+        &self,
+        input: &mut R,
+        keys: &[&str],
+    ) -> Vec<Option<u32>>
+    where
+        R: Read + Seek,
+    {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+
         let IdIndexStorage::OnDisk {
             root_page, pages, ..
         } = &self.storage
         else {
-            return self.find_bytes(&target);
+            return keys
+                .iter()
+                .map(|key| self.find_bytes(key.as_bytes()))
+                .collect();
         };
 
-        let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
-        let mut state = cursor.start_search(target.clone(), *root_page);
         let mut cached_frames: HashMap<
             u64,
             sfasta_index::SearchFrame<Vec<u8>, u32>,
         > = HashMap::new();
 
-        while let sfasta_index::SearchState::NeedPage(page_id) = state {
-            if let Some(frame) = cached_frames.get(&page_id) {
-                state = cursor.resume(frame.clone());
-                continue;
-            }
+        let mut results = Vec::with_capacity(keys.len());
 
-            let Some(page_meta) = pages
-                .binary_search_by_key(&page_id, |entry| entry.page_id)
-                .ok()
-                .and_then(|idx| pages.get(idx))
-            else {
-                return None;
-            };
+        for key in keys {
+            let target = key.as_bytes().to_vec();
+            let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
+            let mut state = cursor.start_search(target.clone(), *root_page);
 
-            let mut bytes = vec![0u8; page_meta.byte_len];
-            if input
-                .seek(SeekFrom::Start(page_meta.byte_offset))
-                .and_then(|_| input.read_exact(&mut bytes))
-                .is_err()
-            {
-                return None;
-            }
+            loop {
+                match state {
+                    sfasta_index::SearchState::NeedPage(page_id) => {
+                        if let Some(frame) = cached_frames.get(&page_id) {
+                            state = cursor.resume(frame.clone());
+                            continue;
+                        }
 
-            if page_meta.is_leaf && page_meta.front_coded_leaf {
-                match sfasta_index::find_front_coded_string_u32_value(
-                    &bytes, &target,
-                ) {
-                    Ok(Some(value)) => {
-                        state = sfasta_index::SearchState::Found(value);
+                        let Some(page_meta) = pages
+                            .binary_search_by_key(&page_id, |entry| {
+                                entry.page_id
+                            })
+                            .ok()
+                            .and_then(|idx| pages.get(idx))
+                        else {
+                            state = sfasta_index::SearchState::NotFound;
+                            continue;
+                        };
+
+                        let mut bytes = vec![0u8; page_meta.byte_len];
+                        if input
+                            .seek(SeekFrom::Start(page_meta.byte_offset))
+                            .and_then(|_| input.read_exact(&mut bytes))
+                            .is_err()
+                        {
+                            state = sfasta_index::SearchState::NotFound;
+                            continue;
+                        }
+
+                        let bytes = match &page_meta.tree_compression {
+                            Some(compression) => {
+                                match compression.decompress(&bytes) {
+                                    Ok(decompressed) => decompressed,
+                                    Err(_) => {
+                                        state =
+                                            sfasta_index::SearchState::NotFound;
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => bytes,
+                        };
+
+                        if page_meta.is_leaf && page_meta.front_coded_leaf {
+                            if bytes.first().copied() != Some(0x46) {
+                                state = sfasta_index::SearchState::NotFound;
+                                continue;
+                            }
+
+                            match sfasta_index::find_front_coded_string_u32_value(
+                                &bytes[1..],
+                                &target,
+                            ) {
+                                Ok(Some(value)) => {
+                                    state =
+                                        sfasta_index::SearchState::Found(value);
+                                }
+                                Ok(None) => {
+                                    state = sfasta_index::SearchState::NotFound;
+                                }
+                                Err(_) => {
+                                    state = sfasta_index::SearchState::NotFound;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let Ok(frame) = Self::decode_id_page(
+                            page_id,
+                            page_meta.is_leaf,
+                            page_meta.front_coded_leaf,
+                            &bytes,
+                        ) else {
+                            state = sfasta_index::SearchState::NotFound;
+                            continue;
+                        };
+                        cached_frames.insert(page_id, frame.clone());
+                        state = cursor.resume(frame);
                     }
-                    Ok(None) => {
+                    sfasta_index::SearchState::Found(_) => {
+                        break;
+                    }
+                    sfasta_index::SearchState::NotFound => {
+                        break;
+                    }
+                    sfasta_index::SearchState::Error(_) => {
                         state = sfasta_index::SearchState::NotFound;
-                    }
-                    Err(_) => {
-                        return None;
+                        break;
                     }
                 }
-                continue;
             }
 
-            let Ok(frame) = Self::decode_id_page(
-                page_id,
-                page_meta.is_leaf,
-                page_meta.front_coded_leaf,
-                &bytes,
-            ) else {
-                return None;
+            let found = match state {
+                sfasta_index::SearchState::Found(value) => Some(value),
+                _ => None,
             };
-            cached_frames.insert(page_id, frame.clone());
-            state = cursor.resume(frame);
+
+            results.push(found);
         }
 
-        match state {
-            sfasta_index::SearchState::Found(value) => Some(value),
-            _ => None,
+        results
+    }
+
+    pub async fn find_in_buffer_async<F, Fut>(
+        &self,
+        key: &str,
+        fetch_page: &mut F,
+    ) -> Option<u32>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        self.find_many_in_buffer_async(&[key], fetch_page)
+            .await
+            .first()
+            .copied()
+            .flatten()
+    }
+
+    pub async fn find_many_in_buffer_async<F, Fut>(
+        &self,
+        keys: &[&str],
+        fetch_page: &mut F,
+    ) -> Vec<Option<u32>>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        if keys.is_empty() {
+            return Vec::new();
         }
+
+        let IdIndexStorage::OnDisk {
+            root_page, pages, ..
+        } = &self.storage
+        else {
+            return keys
+                .iter()
+                .map(|key| self.find_bytes(key.as_bytes()))
+                .collect();
+        };
+
+        let mut cached_frames: HashMap<
+            u64,
+            sfasta_index::SearchFrame<Vec<u8>, u32>,
+        > = HashMap::new();
+
+        let mut results = Vec::with_capacity(keys.len());
+
+        for key in keys {
+            let target = key.as_bytes().to_vec();
+            let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
+            let mut state = cursor.start_search(target.clone(), *root_page);
+
+            loop {
+                match state {
+                    sfasta_index::SearchState::NeedPage(page_id) => {
+                        if let Some(frame) = cached_frames.get(&page_id) {
+                            state = cursor.resume(frame.clone());
+                            continue;
+                        }
+
+                        let Some(page_meta) = pages
+                            .binary_search_by_key(&page_id, |entry| {
+                                entry.page_id
+                            })
+                            .ok()
+                            .and_then(|idx| pages.get(idx))
+                        else {
+                            state = sfasta_index::SearchState::NotFound;
+                            continue;
+                        };
+
+                        let bytes = match fetch_page(page_id).await {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                state = sfasta_index::SearchState::NotFound;
+                                continue;
+                            }
+                        };
+
+                        let bytes = match &page_meta.tree_compression {
+                            Some(compression) => match compression
+                                .decompress(&bytes)
+                            {
+                                Ok(decompressed) => decompressed,
+                                Err(_) => {
+                                    state = sfasta_index::SearchState::NotFound;
+                                    continue;
+                                }
+                            },
+                            None => bytes,
+                        };
+
+                        if page_meta.is_leaf && page_meta.front_coded_leaf {
+                            if bytes.first().copied() != Some(0x46) {
+                                state = sfasta_index::SearchState::NotFound;
+                                continue;
+                            }
+
+                            match sfasta_index::find_front_coded_string_u32_value(
+                                &bytes[1..],
+                                &target,
+                            ) {
+                                Ok(Some(value)) => {
+                                    state =
+                                        sfasta_index::SearchState::Found(value);
+                                }
+                                Ok(None) => {
+                                    state =
+                                        sfasta_index::SearchState::NotFound;
+                                }
+                                Err(_) => {
+                                    state =
+                                        sfasta_index::SearchState::NotFound;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let Ok(frame) = Self::decode_id_page(
+                            page_id,
+                            page_meta.is_leaf,
+                            page_meta.front_coded_leaf,
+                            &bytes,
+                        ) else {
+                            state = sfasta_index::SearchState::NotFound;
+                            continue;
+                        };
+                        cached_frames.insert(page_id, frame.clone());
+                        state = cursor.resume(frame);
+                    }
+                    sfasta_index::SearchState::Found(_) => {
+                        break;
+                    }
+                    sfasta_index::SearchState::NotFound => {
+                        break;
+                    }
+                    sfasta_index::SearchState::Error(_) => {
+                        state = sfasta_index::SearchState::NotFound;
+                        break;
+                    }
+                }
+            }
+
+            let found = match state {
+                sfasta_index::SearchState::Found(value) => Some(value),
+                _ => None,
+            };
+
+            results.push(found);
+        }
+
+        results
     }
 
     fn decode_id_page(
@@ -536,15 +761,25 @@ impl IdIndex
                     let byte_len = usize::try_from(page.byte_len)
                         .map_err(|_| "id index page too large")?;
 
+                    let tree_compression = match page.tree_compression() {
+                        Ok(tree_compression) => tree_compression,
+                        Err(err) => {
+                            return Err(format!(
+                                "invalid id index page compression: {err}"
+                            ));
+                        }
+                    };
+
                     Ok(IdIndexPageIndex {
                         page_id: page.page_id,
                         is_leaf: page.is_leaf,
                         front_coded_leaf: page.front_coded_leaf,
+                        tree_compression,
                         byte_offset: page.byte_offset,
                         byte_len,
                     })
                 })
-                .collect::<Result<Vec<_>, &'static str>>()?;
+                .collect::<Result<Vec<_>, String>>()?;
 
             page_index.sort_unstable_by_key(|page| page.page_id);
 
@@ -557,7 +792,10 @@ impl IdIndex
             });
         }
 
-        Err("Unsupported id index format: expected B+ index magic header".into())
+        Err(
+            "Unsupported id index format: expected B+ index magic header"
+                .into(),
+        )
     }
 }
 
@@ -698,6 +936,76 @@ impl<'sfa> Sfasta<'sfa>
             scores: None,
             offset: 0,
         }))
+    }
+
+    pub fn get_sequence_by_ids(
+        &mut self,
+        ids: &[&str],
+    ) -> Result<Vec<Option<Sequence>>, &str>
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let positions = {
+            let mut in_buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            idx.find_many_in_buffer(&mut in_buf, ids)
+        };
+
+        let mut out = Vec::with_capacity(ids.len());
+        for maybe_loc in positions {
+            match maybe_loc {
+                Some(location) => {
+                    let seqloc = {
+                        let mut in_buf =
+                            &mut *self.buf.as_ref().unwrap().write().unwrap();
+                        self.seqlocs
+                            .as_mut()
+                            .unwrap()
+                            .get_seqloc(&mut in_buf, location)?
+                    }
+                    .ok_or("Missing seqloc")?;
+
+                    let id = if seqloc.ids > 0 {
+                        Some(
+                            self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
+                        )
+                    } else {
+                        None
+                    };
+                    let header = if seqloc.headers > 0 {
+                        Some(
+                            self.get_header(seqloc.get_headers())
+                                .unwrap()
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+                    let sequence = if seqloc.sequence > 0 {
+                        Some(
+                            self.get_sequence(
+                                seqloc.get_sequence(),
+                                seqloc.get_masking(),
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    out.push(Some(Sequence {
+                        sequence,
+                        id,
+                        header,
+                        scores: None,
+                        offset: 0,
+                    }));
+                }
+                None => out.push(None),
+            };
+        }
+
+        Ok(out)
     }
 
     pub fn get_sequence_by_index(
@@ -955,6 +1263,158 @@ impl<'sfa> Sfasta<'sfa>
         }
     }
 
+    pub async fn find_async<F, Fut>(
+        &mut self,
+        x: &str,
+        fetch_page: &mut F,
+    ) -> Result<Option<SeqLoc>, &'static str>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        // Async callback can source page bytes from anywhere (local buffer,
+        // mmap, object store, network fetch, etc.). This keeps the index
+        // traversal runtime-agnostic.
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let found = idx.find_in_buffer_async(x, fetch_page).await;
+
+        if found.is_none() {
+            return Ok(None);
+        }
+
+        // TODO: Allow returning multiple if there are multiple matches...
+        let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let seqlocs = self.seqlocs.as_mut().unwrap();
+        match found {
+            Some(location) => {
+                log::debug!("Getting seqloc");
+                seqlocs.get_seqloc(&mut buf, location)
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_many(
+        &mut self,
+        ids: &[&str],
+    ) -> Result<Vec<Option<SeqLoc>>, &str>
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let positions = idx.find_many_in_buffer(&mut buf, ids);
+        let seqlocs = self.seqlocs.as_mut().unwrap();
+
+        positions
+            .into_iter()
+            .map(|found| match found {
+                Some(location) => seqlocs.get_seqloc(&mut buf, location),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    pub async fn find_many_async<F, Fut>(
+        &mut self,
+        ids: &[&str],
+        fetch_page: &mut F,
+    ) -> Result<Vec<Option<SeqLoc>>, &'static str>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let positions = idx.find_many_in_buffer_async(ids, fetch_page).await;
+        let seqlocs = self.seqlocs.as_mut().unwrap();
+
+        positions
+            .into_iter()
+            .map(|found| {
+                let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+                match found {
+                    Some(location) => seqlocs.get_seqloc(&mut buf, location),
+                    None => Ok(None),
+                }
+            })
+            .collect()
+    }
+
+    pub async fn get_sequence_by_ids_async<F, Fut>(
+        &mut self,
+        ids: &[&str],
+        fetch_page: &mut F,
+    ) -> Result<Vec<Option<Sequence>>, &'static str>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let positions = idx.find_many_in_buffer_async(ids, fetch_page).await;
+
+        let mut out = Vec::with_capacity(ids.len());
+        for maybe_loc in positions {
+            match maybe_loc {
+                Some(location) => {
+                    let seqloc = {
+                        let mut in_buf =
+                            &mut *self.buf.as_ref().unwrap().write().unwrap();
+                        self.seqlocs
+                            .as_mut()
+                            .unwrap()
+                            .get_seqloc(&mut in_buf, location)?
+                    }
+                    .ok_or("Missing seqloc")?;
+
+                    let id = if seqloc.ids > 0 {
+                        Some(
+                            self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
+                        )
+                    } else {
+                        None
+                    };
+                    let header = if seqloc.headers > 0 {
+                        Some(
+                            self.get_header(seqloc.get_headers())
+                                .unwrap()
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+                    let sequence = if seqloc.sequence > 0 {
+                        Some(
+                            self.get_sequence(
+                                seqloc.get_sequence(),
+                                seqloc.get_masking(),
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    out.push(Some(Sequence {
+                        sequence,
+                        id,
+                        header,
+                        scores: None,
+                        offset: 0,
+                    }));
+                }
+                None => out.push(None),
+            };
+        }
+
+        Ok(out)
+    }
+
     pub fn get_header(&mut self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let headers = self.headers.as_mut().unwrap();
@@ -1021,10 +1481,6 @@ impl<'sfa> Sfasta<'sfa>
     pub fn get_seqlocs(&mut self) -> Result<(), &'static str>
     {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        self.seqlocs.as_mut().unwrap().prefetch(&mut buf);
-
-        // TODO: Fail if index is not initialized yet (prefetch does it here,
-        // but still)
         self.seqlocs.as_mut().unwrap().get_all_seqlocs(&mut buf)
     }
 
@@ -1468,6 +1924,7 @@ mod tests
 {
     use super::*;
     use crate::conversion::Converter;
+    use futures::executor::block_on;
     use std::{
         fs::File,
         io::{BufReader, Cursor},
@@ -1529,6 +1986,192 @@ mod tests
             "ACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATA"
                 == sequence
         );
+    }
+
+    #[test]
+    pub fn test_sfasta_find_async_matches_find()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let sync_result = sfasta
+            .find("needle")
+            .expect("Unable to find needle sync")
+            .expect("needle missing sync");
+
+        let pages = match &sfasta.index.as_ref().unwrap().storage {
+            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
+            _ => panic!("expected on-disk index storage"),
+        };
+
+        let mut fetch_page = {
+            let data = bytes.clone();
+            let page_meta = pages.clone();
+
+            move |page_id| {
+                let data: std::sync::Arc<Vec<u8>> =
+                    std::sync::Arc::new(data.clone());
+                let page_meta = page_meta.clone();
+
+                async move {
+                    let Some(page_meta) =
+                        page_meta.iter().find(|entry| entry.page_id == page_id)
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown page id",
+                        ));
+                    };
+
+                    let start = page_meta.byte_offset as usize;
+                    let end = start.saturating_add(page_meta.byte_len);
+                    if end > data.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "page bytes out of bounds",
+                        ));
+                    }
+
+                    Ok(data[start..end].to_vec())
+                }
+            }
+        };
+
+        let async_result =
+            block_on(sfasta.find_async("needle", &mut fetch_page))
+                .expect("Unable to find needle async")
+                .expect("needle missing async");
+
+        assert_eq!(sync_result.get_sequence(), async_result.get_sequence());
+        assert_eq!(sync_result.get_masking(), async_result.get_masking());
+        assert_eq!(sync_result.get_headers(), async_result.get_headers());
+        assert_eq!(sync_result.get_ids(), async_result.get_ids());
+    }
+
+    #[test]
+    pub fn test_sfasta_find_many_matches_find()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let ids = ["needle", "does-not-exist", "needle_last"];
+        let results = sfasta.find_many(&ids).expect("batch lookup failed");
+
+        let sync_needle = sfasta
+            .find("needle")
+            .expect("Unable to find-needle")
+            .expect("missing needle");
+        let sync_last = sfasta
+            .find("needle_last")
+            .expect("Unable to find-needle_last")
+            .expect("missing needle_last");
+
+        assert_eq!(results[0].as_ref(), Some(&sync_needle));
+        assert!(results[1].is_none());
+        assert_eq!(results[2].as_ref(), Some(&sync_last));
+    }
+
+    #[test]
+    pub fn test_sfasta_find_many_async_matches_find()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let pages = match &sfasta.index.as_ref().unwrap().storage {
+            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
+            _ => panic!("expected on-disk index storage"),
+        };
+
+        let mut fetch_page = {
+            let bytes = bytes.clone();
+            let page_meta = pages.clone();
+            move |page_id| {
+                let data: std::sync::Arc<Vec<u8>> =
+                    std::sync::Arc::new(bytes.clone());
+                let page_meta = page_meta.clone();
+                async move {
+                    let Some(page_meta) =
+                        page_meta.iter().find(|entry| entry.page_id == page_id)
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown page id",
+                        ));
+                    };
+
+                    let start = page_meta.byte_offset as usize;
+                    let end = start.saturating_add(page_meta.byte_len);
+                    if end > data.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "page bytes out of bounds",
+                        ));
+                    }
+
+                    Ok(data[start..end].to_vec())
+                }
+            }
+        };
+
+        let ids = ["needle", "does-not-exist", "needle_last"];
+        let async_results =
+            block_on(sfasta.find_many_async(&ids, &mut fetch_page))
+                .expect("batch async lookup failed");
+
+        let sync_results = sfasta.find_many(&ids).expect("sync lookup failed");
+
+        assert_eq!(async_results.len(), sync_results.len());
+        assert_eq!(async_results[0].as_ref(), sync_results[0].as_ref());
+        assert_eq!(async_results[1], sync_results[1]);
+        assert_eq!(async_results[2].as_ref(), sync_results[2].as_ref());
     }
 
     #[test]
@@ -1631,7 +2274,8 @@ mod tests
     pub fn test_id_index_from_buffer_bplus()
     {
         let mut out = Cursor::new(Vec::new());
-        let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
+        let mut builder =
+            sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
         builder
             .append_sorted(b"bar".to_vec(), 7)
             .expect("Unable to write B+ leaf");
@@ -1648,11 +2292,15 @@ mod tests
 
         assert_eq!(index.len(), 2);
         assert_eq!(
-            index.find_in_buffer(&mut input, "bar").expect("missing bar"),
+            index
+                .find_in_buffer(&mut input, "bar")
+                .expect("missing bar"),
             7
         );
         assert_eq!(
-            index.find_in_buffer(&mut input, "foo").expect("missing foo"),
+            index
+                .find_in_buffer(&mut input, "foo")
+                .expect("missing foo"),
             5
         );
         assert!(index.find_in_buffer(&mut input, "baz").is_none());
@@ -1665,5 +2313,91 @@ mod tests
         let err = IdIndex::from_buffer(&mut input, 0).unwrap_err();
 
         assert!(err.contains("Unsupported id index format"));
+    }
+
+    #[test]
+    pub fn test_id_index_async_lookup_matches_sync()
+    {
+        let mut out = Cursor::new(Vec::new());
+        let mut builder =
+            sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
+        builder
+            .append_sorted(b"bar".to_vec(), 7)
+            .expect("Unable to write B+ leaf");
+        builder
+            .append_sorted(b"baz".to_vec(), 8)
+            .expect("Unable to write B+ leaf");
+        builder
+            .append_sorted(b"foo".to_vec(), 5)
+            .expect("Unable to write B+ leaf");
+        let index_pos = builder
+            .write_to_buffer(&mut out)
+            .expect("Unable to write B+ id index");
+
+        let data = out.into_inner();
+        let mut sync_input = BufReader::new(Cursor::new(data.clone()));
+        let index = IdIndex::from_buffer(&mut sync_input, index_pos)
+            .expect("Unable to read B+ id index");
+
+        assert_eq!(
+            index
+                .find_in_buffer(&mut sync_input, "bar")
+                .expect("missing bar"),
+            7
+        );
+        assert_eq!(
+            index
+                .find_in_buffer(&mut sync_input, "foo")
+                .expect("missing foo"),
+            5
+        );
+        assert!(index.find_in_buffer(&mut sync_input, "qux").is_none());
+
+        let pages = match &index.storage {
+            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
+            _ => panic!("expected on-disk index"),
+        };
+
+        let data: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(data);
+        let async_pages = pages.clone();
+        let mut loader = {
+            let data = std::sync::Arc::clone(&data);
+            let async_pages = async_pages.clone();
+            move |page_id| {
+                let data = std::sync::Arc::clone(&data);
+                let async_pages = async_pages.clone();
+                async move {
+                    let Some(page_meta) = async_pages
+                        .iter()
+                        .find(|entry| entry.page_id == page_id)
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown page id",
+                        ));
+                    };
+
+                    let start = page_meta.byte_offset as usize;
+                    let end = start.saturating_add(page_meta.byte_len);
+                    if end > data.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "page bytes out of bounds",
+                        ));
+                    }
+
+                    Ok(data[start..end].to_vec())
+                }
+            }
+        };
+
+        let mut async_batch = block_on(
+            index
+                .find_many_in_buffer_async(&["bar", "foo", "qux"], &mut loader),
+        );
+
+        assert_eq!(async_batch.remove(0), Some(7));
+        assert_eq!(async_batch.remove(0), Some(5));
+        assert_eq!(async_batch.remove(0), None);
     }
 }

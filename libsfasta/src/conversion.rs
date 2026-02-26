@@ -88,7 +88,11 @@ impl IdIndexBuildInput
     const ID_INDEX_BRANCH_FACTOR: usize = 256;
     const ID_INDEX_ORDER: usize = 256;
 
-    fn write_id_index_tree<W, I>(out: &mut W, records: I) -> io::Result<u64>
+    fn write_id_index_tree<W, I>(
+        out: &mut W,
+        records: I,
+        compression: &CompressionConfig,
+    ) -> io::Result<u64>
     where
         I: IntoIterator<Item = (Vec<u8>, u32)>,
         W: Write + Seek,
@@ -96,7 +100,9 @@ impl IdIndexBuildInput
         let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
             Self::ID_INDEX_ORDER,
             Self::ID_INDEX_BRANCH_FACTOR,
-        );
+        )
+        .with_front_coded_string_u32_leaves_with_restart(2)
+        .with_tree_compression(compression.clone());
         let mut prev_key: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
@@ -116,14 +122,18 @@ impl IdIndexBuildInput
         builder.write_to_buffer(out)
     }
 
-    fn write_to_buffer<W>(self, mut out: &mut W) -> io::Result<u64>
+    fn write_to_buffer<W>(
+        self,
+        mut out: &mut W,
+        compression: &CompressionConfig,
+    ) -> io::Result<u64>
     where
         W: Write + Seek,
     {
         match self {
             IdIndexBuildInput::InMemory(mut entries) => {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
-                Self::write_id_index_tree(out, entries.into_iter())
+                Self::write_id_index_tree(out, entries.into_iter(), compression)
             }
             IdIndexBuildInput::SortedRuns {
                 run_paths,
@@ -155,7 +165,9 @@ impl IdIndexBuildInput
                 let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
                     Self::ID_INDEX_ORDER,
                     Self::ID_INDEX_BRANCH_FACTOR,
-                );
+                )
+                .with_front_coded_string_u32_leaves_with_restart(2)
+                .with_tree_compression(compression.clone());
                 let mut prev_key: Option<Vec<u8>> = None;
 
                 let write_result = loop {
@@ -694,7 +706,10 @@ impl Converter
 
                 // Persist a sorted id->ordinal table as an on-disk B+ tree.
                 let location = ids_to_locs
-                    .write_to_buffer(&mut *out_buffer_thread)
+                    .write_to_buffer(
+                        &mut *out_buffer_thread,
+                        &self.compression_profile.id_index,
+                    )
                     .expect("Unable to write id index to file");
 
                 index_loc = Some(location);
@@ -1135,8 +1150,9 @@ mod tests
 
         let ids = writer.finish().expect("Unable to finish writer");
         let mut output = Cursor::new(Vec::new());
+        let compression = CompressionProfile::default().id_index;
         let index_pos = ids
-            .write_to_buffer(&mut output)
+            .write_to_buffer(&mut output, &compression)
             .expect("Unable to write sorted id index");
         let mut cursor = output;
         let index = IdIndex::from_buffer(&mut cursor, index_pos)
@@ -1179,8 +1195,9 @@ mod tests
 
         let ids = writer.finish().expect("Unable to finalize id index");
         let mut output = Cursor::new(Vec::new());
+        let compression = CompressionProfile::default().id_index;
         let index_pos = ids
-            .write_to_buffer(&mut output)
+            .write_to_buffer(&mut output, &compression)
             .expect("Unable to write sorted id index");
 
         let mut cursor = output;

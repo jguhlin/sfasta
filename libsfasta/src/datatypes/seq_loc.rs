@@ -617,15 +617,10 @@ impl SeqLocsStore
         log::info!("Prefetched {} seqlocs", self.preloaded_data.len());
     }
 
-    pub fn len<R>(&mut self, in_buf: &mut R) -> usize
+    pub fn len<R>(&mut self, _in_buf: &mut R) -> usize
     where
         R: Read + Seek + BufRead,
     {
-        if !self.preloaded {
-            self.get_all_seqlocs(in_buf)
-                .expect("Unable to get all SeqLocs");
-        }
-
         self.index.len().saturating_sub(1)
     }
 
@@ -672,7 +667,7 @@ impl SeqLocsStore
         R: Read + Seek + BufRead,
     {
         log::info!("Prefetching SeqLocs");
-        self.preloaded = true;
+        self.preloaded_data.clear();
 
         let seqloc_count = self.index.len().saturating_sub(1);
         self.preloaded_data.reserve(seqloc_count);
@@ -684,6 +679,7 @@ impl SeqLocsStore
             self.preloaded_data.push(seqloc);
         }
 
+        self.preloaded = true;
         Ok(())
     }
 

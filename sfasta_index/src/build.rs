@@ -5,6 +5,7 @@ use crate::{
     },
     Key, Value,
 };
+use libcompression::{CompressionConfig, CompressionType};
 use std::{
     cmp::Ordering,
     io,
@@ -47,6 +48,15 @@ pub struct BPlusPageMeta
     pub front_coded_leaf: bool,
     pub byte_offset: u64,
     pub byte_len: u64,
+    pub compression_marker: u32,
+}
+
+impl BPlusPageMeta
+{
+    pub fn tree_compression(&self) -> io::Result<Option<CompressionConfig>>
+    {
+        compression_config_from_marker(self.compression_marker)
+    }
 }
 
 enum LeafSerializer<K, V>
@@ -124,6 +134,7 @@ where
     stored_pages: Vec<StoredPage>,
     leaf_serializer: LeafSerializer<K, V>,
     front_coded_leaves: bool,
+    page_compression: Option<CompressionConfig>,
     finished: bool,
     meta: Option<BPlusTreeMeta>,
     duplicate_policy: DuplicatePolicy,
@@ -149,6 +160,7 @@ where
             stored_pages: Vec::new(),
             leaf_serializer: LeafSerializer::Binary,
             front_coded_leaves: false,
+            page_compression: None,
             finished: false,
             meta: None,
             duplicate_policy: DuplicatePolicy::Allow,
@@ -227,6 +239,15 @@ where
         self.leaf_serializer =
             LeafSerializer::FrontCodedStringU32(Box::new(serializer));
         self.front_coded_leaves = true;
+        self
+    }
+
+    pub fn with_tree_compression(
+        mut self,
+        compression: CompressionConfig,
+    ) -> Self
+    {
+        self.page_compression = Some(compression);
         self
     }
 
@@ -391,7 +412,7 @@ where
 
         const MAGIC_LEN: usize = 4;
         const HEADER_LEN: usize = 9 * 8;
-        const DIRECTORY_ENTRY_LEN: usize = 4 + 4 + 8 + 8 + 8 + 8;
+        const DIRECTORY_ENTRY_LEN: usize = 4 + 4 + 8 + 8 + 8 + 8 + 4;
         let header_len =
             u64::try_from(MAGIC_LEN + HEADER_LEN).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "header len")
@@ -406,23 +427,43 @@ where
             )
         })?;
         let mut current_data_offset = start + header_len + directory_len;
-        let mut page_dirs = Vec::with_capacity(self.stored_pages.len());
+        let mut page_dirs: Vec<(u32, u64, bool, bool, u32, u64, u64)> =
+            Vec::with_capacity(self.stored_pages.len());
+        let mut page_payloads: Vec<Vec<u8>> =
+            Vec::with_capacity(self.stored_pages.len());
         for page in &self.stored_pages {
-            let byte_len = u64::try_from(page.bytes.len()).map_err(|_| {
+            let page_payload: Vec<u8> = match &self.page_compression {
+                Some(compression) => {
+                    compression.compress(&page.bytes).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unable to compress page payload",
+                        )
+                    })?
+                }
+                None => page.bytes.clone(),
+            };
+
+            let byte_len = u64::try_from(page_payload.len()).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "page byte length overflow",
                 )
             })?;
 
+            let compression_marker =
+                page_compression_marker(self.page_compression.as_ref());
+
             page_dirs.push((
                 page.level,
                 page.page_id,
                 page.is_leaf,
                 self.front_coded_leaves && page.is_leaf,
+                compression_marker,
                 current_data_offset,
                 byte_len,
             ));
+            page_payloads.push(page_payload);
             current_data_offset =
                 current_data_offset.checked_add(byte_len).ok_or_else(|| {
                     io::Error::new(
@@ -493,6 +534,7 @@ where
             page_id,
             is_leaf,
             front_coded_leaf,
+            compression_marker,
             byte_offset,
             byte_len,
         ) in page_dirs
@@ -508,12 +550,13 @@ where
                 }
             }
             out.write_all(&flags.to_le_bytes())?;
+            out.write_all(&compression_marker.to_le_bytes())?;
             out.write_all(&byte_offset.to_le_bytes())?;
             out.write_all(&byte_len.to_le_bytes())?;
         }
 
-        for page in &self.stored_pages {
-            out.write_all(&page.bytes)?;
+        for payload in page_payloads {
+            out.write_all(&payload)?;
         }
 
         Ok(start)
@@ -851,6 +894,91 @@ fn read_u64(input: &mut impl Read) -> io::Result<u64>
     Ok(u64::from_le_bytes(bytes))
 }
 
+fn compression_type_to_code(compression_type: CompressionType) -> u8
+{
+    match compression_type {
+        CompressionType::NONE => 0,
+        CompressionType::ZSTD => 1,
+        CompressionType::LZ4 => 2,
+        CompressionType::SNAPPY => 3,
+        CompressionType::GZIP => 4,
+        CompressionType::XZ => 5,
+        CompressionType::BROTLI => 6,
+        CompressionType::BZIP2 => 7,
+        CompressionType::RLE => 8,
+        CompressionType::DeltaU32 => 9,
+        CompressionType::OpenZL => 10,
+        _ => 255,
+    }
+}
+
+fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
+{
+    Ok(match code {
+        0 => CompressionType::NONE,
+        1 => CompressionType::ZSTD,
+        2 => CompressionType::LZ4,
+        3 => CompressionType::SNAPPY,
+        4 => CompressionType::GZIP,
+        5 => CompressionType::XZ,
+        6 => CompressionType::BROTLI,
+        7 => CompressionType::BZIP2,
+        8 => CompressionType::RLE,
+        9 => CompressionType::DeltaU32,
+        10 => CompressionType::OpenZL,
+        255 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported compression marker",
+            ))
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported compression marker: {other}"),
+            ))
+        }
+    })
+}
+
+fn page_compression_marker(compression: Option<&CompressionConfig>) -> u32
+{
+    match compression {
+        Some(compression) => {
+            let code = compression_type_to_code(compression.compression_type);
+            let level = compression.compression_level.to_le_bytes()[0];
+            (u32::from(code) << 24) | (u32::from(level) << 16)
+        }
+        None => 0,
+    }
+}
+
+fn compression_config_from_marker(
+    marker: u32,
+) -> io::Result<Option<CompressionConfig>>
+{
+    if marker == 0 {
+        return Ok(None);
+    }
+
+    let code = u8::try_from(marker >> 24).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid compression marker")
+    })?;
+    let level = i8::from_le_bytes([u8::try_from((marker >> 16) & 0xFF)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid compression marker level",
+            )
+        })?]);
+
+    Ok(Some(CompressionConfig {
+        compression_type: compression_type_from_code(code)?,
+        compression_level: level,
+        compression_dict: None,
+    }))
+}
+
 impl BPlusTreeMeta
 {
     pub fn pages(&self) -> usize
@@ -945,6 +1073,7 @@ impl BPlusTreeMeta
             let _reserved = read_u32(input)?;
             let page_id = read_u64(input)?;
             let flags = read_u64(input)?;
+            let compression_marker = read_u32(input)?;
             let byte_offset = read_u64(input)?;
             let byte_len = read_u64(input)?;
 
@@ -953,6 +1082,7 @@ impl BPlusTreeMeta
                 page_id,
                 is_leaf: (flags & 1) != 0,
                 front_coded_leaf: (flags & 2) != 0,
+                compression_marker,
                 byte_offset,
                 byte_len,
             });

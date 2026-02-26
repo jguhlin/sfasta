@@ -123,7 +123,7 @@ pub use codec::{
     encode_front_coded_string_u32, encode_front_coded_string_u32_with_restart,
     find_front_coded_string_u32_value, FrontCodedStringU32PageDecoder,
 };
-pub use search::{SearchCursor, SearchFrame, SearchState};
+pub use search::{search_with_loader, SearchCursor, SearchFrame, SearchState};
 
 pub(crate) fn read_u32(
     bytes: &[u8],

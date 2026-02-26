@@ -205,7 +205,8 @@ pub struct FrontCodedRestartTable
 
 /// Find a value by key directly against a front-coded UTF-8 key page.
 ///
-/// This supports both plain and restart-accelerated front-coded layouts.
+/// This supports both plain and restart-accelerated front-coded
+/// layouts.
 pub fn find_front_coded_string_u32_value(
     bytes: &[u8],
     target: &[u8],
