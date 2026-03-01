@@ -1408,18 +1408,27 @@ mod tests
     fn resolves_missing_compressed_path_to_sfasta_if_present()
     {
         let dir = mk_temp_dir();
-        let gz = dir.join("assembly.fa.gz");
-        let sfasta = dir.join("assembly.fa.sfasta");
-
-        fs::write(&sfasta, b"").expect("write sfasta");
-        let resolved =
-            resolve_sfasta_path(gz.to_str().expect("path"), "r");
-        assert_eq!(resolved, sfasta.to_str().expect("path"));
-
-        fs::write(&gz, b"").expect("write gz");
-        let resolved_existing =
-            resolve_sfasta_path(gz.to_str().expect("path"), "r");
-        assert_eq!(resolved_existing, gz.to_str().expect("path"));
+        for name in [
+            "assembly.fa.gz",
+            "assembly.fna.gz",
+            "assembly.fasta.gz",
+            "assembly.fa.bgz",
+            "assembly.fna.bgz",
+            "assembly.fgz",
+        ] {
+            let path = dir.join(name);
+            let sfasta = path.with_extension("sfasta");
+            fs::write(&sfasta, b"").expect("write sfasta");
+            let resolved =
+                resolve_sfasta_path(path.to_str().expect("path"), "r");
+            assert_eq!(resolved, sfasta.to_str().expect("path"));
+            fs::write(&path, b"").expect("write compressed");
+            let resolved_existing =
+                resolve_sfasta_path(path.to_str().expect("path"), "r");
+            assert_eq!(resolved_existing, path.to_str().expect("path"));
+            fs::remove_file(&path).ok();
+            fs::remove_file(&sfasta).ok();
+        }
 
         fs::remove_dir_all(&dir).ok();
     }
