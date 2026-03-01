@@ -6,9 +6,9 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
 - [x] Create implementation plan for codec-level compression updates.
 - [x] Implement Delta and RLE codecs in `compression` crate.
 - [x] Plumb codec support through `CompressionType`, `CompressionConfig`, and codec mappings in reader/writer sites.
-- [ ] Add codec-specific defaults by mode (fast vs smallest).
+- [x] Add codec-specific defaults by mode (fast vs smallest).
 - [ ] Add optional shared compression-profile section in sfasta header.
-- [ ] Add B+ page compression as smallest-mode option.
+- [x] Add B+ page compression as smallest-mode option.
 - [ ] Add small-file conversion profile heuristics.
 - [ ] Add comprehensive compression benchmark/regression tests.
 
@@ -27,19 +27,18 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
   - Implement `compress` / `decompress` for `RLE` and `DeltaU32`.
   - Update `CompressionType::compression_level_range` defaults (`0..0` for non-level codecs).
   - Update worker compression path to support the same codecs.
-- [ ] `libsfasta/src/datatypes/stores/bytes_block_store.rs`
+- [x] `libsfasta/src/datatypes/stores/bytes_block_store.rs`
   - Ensure byte-code mapping remains deterministic for new codecs.
-- [ ] `sfasta_index/src/paged_array.rs`
+- [x] `sfasta_index/src/paged_array.rs`
   - Update on-disk compression codec codes for new options.
 - [x] Add/update tests to round-trip RLE and DeltaU32 on synthetic payloads.
 
 ## 3) Compression Profile Strategy
-- [ ] Keep fast-mode defaults unchanged.
-- [ ] Add "smallest/archive" defaults that explicitly select:
+- [x] Keep fast-mode defaults unchanged.
+- [x] Add "smallest/archive" defaults that explicitly select:
   - stronger page/index compression,
-  - `DeltaU32` for monotonic numeric streams (where it is beneficial),
-  - optional `RLE` where test data justifies it.
-- [ ] Expose per-store overrides in profile files:
+  - explicit codec choices per profile for data/index/seqloc/id-index.
+- [x] Expose per-store overrides in profile files:
   - sequence block stream codec
   - headers codec
   - seqloc codec

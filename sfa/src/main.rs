@@ -111,6 +111,12 @@ enum Commands
         /// Smallest compression profile
         #[clap(long)]
         smallest: bool,
+        /// Archive-oriented XZ compression profile
+        #[clap(long)]
+        archive_xz: bool,
+        /// Archive-oriented compression profile
+        #[clap(long)]
+        archive: bool,
 
         /// Use a custom profile (in YAML format)
         #[clap(short, long)]
@@ -226,6 +232,8 @@ fn main()
             fastest,
             small,
             smallest,
+            archive,
+            archive_xz,
             profile,
             blocksize,
             zstd,
@@ -250,6 +258,8 @@ fn main()
             fastest,
             small,
             smallest,
+            archive,
+            archive_xz,
             profile,
             blocksize,
             zstd,
@@ -720,6 +730,8 @@ fn convert(
     fastest: bool,
     small: bool,
     smallest: bool,
+    archive: bool,
+    archive_xz: bool,
     profile: Option<String>,
     blocksize: Option<u32>,
     zstd: bool,
@@ -775,6 +787,16 @@ fn convert(
     if smallest {
         log::info!("Using smallest compression profile");
         let profile = CompressionProfile::smallest();
+        converter.with_compression_profile(profile);
+    }
+    if archive_xz {
+        log::info!("Using archive-xz compression profile");
+        let profile = CompressionProfile::archive_xz();
+        converter.with_compression_profile(profile);
+    }
+    if archive {
+        log::info!("Using archive compression profile");
+        let profile = CompressionProfile::archive();
         converter.with_compression_profile(profile);
     }
 
@@ -870,7 +892,14 @@ fn convert(
         converter.with_compression(compression_type, level);
 
         // If any profiles were set, issue a warning that they were overridden
-        if fast || fastest || small || smallest || profile.is_some() {
+        if fast
+            || fastest
+            || small
+            || smallest
+            || archive
+            || archive_xz
+            || profile.is_some()
+        {
             log::warn!(
                 "Compression profile overridden by manual compression settings"
             );

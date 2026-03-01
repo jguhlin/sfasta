@@ -5,7 +5,9 @@ use crate::{
     },
     Key, Value,
 };
-use libcompression::{CompressionConfig, CompressionType};
+use libcompression::{
+    CompressionConfig, CompressionTransform, CompressionType,
+};
 use std::{
     cmp::Ordering,
     io,
@@ -894,58 +896,16 @@ fn read_u64(input: &mut impl Read) -> io::Result<u64>
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn compression_type_to_code(compression_type: CompressionType) -> u8
-{
-    match compression_type {
-        CompressionType::NONE => 0,
-        CompressionType::ZSTD => 1,
-        CompressionType::LZ4 => 2,
-        CompressionType::SNAPPY => 3,
-        CompressionType::GZIP => 4,
-        CompressionType::XZ => 5,
-        CompressionType::BROTLI => 6,
-        CompressionType::BZIP2 => 7,
-        CompressionType::RLE => 8,
-        CompressionType::DeltaU32 => 9,
-        CompressionType::OpenZL => 10,
-        _ => 255,
-    }
-}
-
 fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
 {
-    Ok(match code {
-        0 => CompressionType::NONE,
-        1 => CompressionType::ZSTD,
-        2 => CompressionType::LZ4,
-        3 => CompressionType::SNAPPY,
-        4 => CompressionType::GZIP,
-        5 => CompressionType::XZ,
-        6 => CompressionType::BROTLI,
-        7 => CompressionType::BZIP2,
-        8 => CompressionType::RLE,
-        9 => CompressionType::DeltaU32,
-        10 => CompressionType::OpenZL,
-        255 => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported compression marker",
-            ))
-        }
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported compression marker: {other}"),
-            ))
-        }
-    })
+    CompressionType::from_code(code)
 }
 
 fn page_compression_marker(compression: Option<&CompressionConfig>) -> u32
 {
     match compression {
         Some(compression) => {
-            let code = compression_type_to_code(compression.compression_type);
+            let code = compression.compression_type.code();
             let level = compression.compression_level.to_le_bytes()[0];
             (u32::from(code) << 24) | (u32::from(level) << 16)
         }
@@ -975,6 +935,7 @@ fn compression_config_from_marker(
     Ok(Some(CompressionConfig {
         compression_type: compression_type_from_code(code)?,
         compression_level: level,
+        pre_compression_transform: CompressionTransform::None,
         compression_dict: None,
     }))
 }

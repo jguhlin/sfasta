@@ -26,6 +26,7 @@ impl Default for StringBlockStoreBuilder
                 .with_compression(CompressionConfig {
                     compression_type: CompressionType::ZSTD,
                     compression_level: 6,
+                    pre_compression_transform: CompressionTransform::None,
                     compression_dict: None,
                 }),
         }

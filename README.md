@@ -28,13 +28,17 @@ sfa convert MyFile.fasta
 sfa convert MyFile.fasta.gz
 ```
 
-Compression profiles are supported. The built-in ones can be accessed with --fast, --fastest, --small, --smallest.
+Compression profiles are supported. The built-in ones can be accessed with
+`--fast`, `--small`, `--smallest`, `--archive`, and `--archive-xz`.
 ```bash
 sfa convert --fast reads.fastq
-sfa convert --fastest reads.fastq
+sfa convert --archive reads.fastq   # zstd + large blocks
+sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
-
-Fast / Fastest are optimized for fast reading and random access, while Small / Smallest are optimized for size of file on disk. *These are in development, let me know what works best for you*
+`--fast` is optimized for faster conversion/read throughput with smaller default blocks.
+`--small` and `--smallest` remain older size-focused presets.
+`--archive` is a size-first preset using high-level ZSTD with large blocks.
+`--archive-xz` is the same block geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```
@@ -103,6 +107,49 @@ Should work anywhere that supports [Rust](https://www.rust-lang.org/). Tested on
  ID    Header
 ```
 The same rule applies for FASTQ.
+
+## Compression Default Policy
+
+`sfa` keeps **ZSTD as the default codec** for all data stores.
+
+On typical FASTA/FASTQ corpora this lands in the same ballpark as bgzip-compressed inputs.
+If you need the smallest possible sfasta output, use a stronger ZSTD preset:
+
+```bash
+sfa convert --zstd --level 19 <input.fasta>
+```
+
+(or `--zstd --level 22` for aggressive compression; this is slower and uses more CPU.)
+
+### Archive Preset Comparison Script
+
+You can compare the two archive presets with:
+
+```bash
+SFA_BIN=./target/release/sfa \
+./bench_scripts/bench_archive_presets.sh \
+  /path/to/input.fasta \
+  14 \
+  32768 \
+  3 \
+  /tmp/archive_preset_bench
+```
+
+This benchmarks:
+
+- `--archive` (`ZSTD`-based archive preset)
+- `--archive-xz` (`XZ`-based archive preset)
+
+Optional environment variables:
+
+- `NOINDEX=1` adds `--noindex` to both conversion runs.
+- `SFA_BIN` selects the `sfa` executable to benchmark.
+
+Outputs are written to:
+
+- `${OUTDIR}/archive_presets_*.csv`
+- `${OUTDIR}/archive_presets_*.md`
+- `${OUTDIR}/archive_presets_sizes.csv`
 
 ## Data Types Supported
 

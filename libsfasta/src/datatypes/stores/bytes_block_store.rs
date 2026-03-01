@@ -75,41 +75,20 @@ fn read_i8<R: Read>(in_buf: &mut R) -> std::io::Result<i8>
 }
 
 #[inline]
-fn compression_type_to_code(compression_type: CompressionType) -> u8
+fn transform_code(transform: CompressionTransform) -> u8
 {
-    match compression_type {
-        CompressionType::NONE => 0,
-        CompressionType::ZSTD => 1,
-        CompressionType::LZ4 => 2,
-        CompressionType::SNAPPY => 3,
-        CompressionType::GZIP => 4,
-        CompressionType::XZ => 5,
-        CompressionType::BROTLI => 6,
-        CompressionType::BZIP2 => 7,
-        CompressionType::RLE => 8,
-        CompressionType::DeltaU32 => 9,
-        CompressionType::OpenZL => 10,
-        _ => 255,
-    }
+    transform.code()
 }
 
 #[inline]
-fn compression_type_from_code(code: u8) -> Option<CompressionType>
+fn transform_from_code(code: u8) -> std::io::Result<CompressionTransform>
 {
-    match code {
-        0 => Some(CompressionType::NONE),
-        1 => Some(CompressionType::ZSTD),
-        2 => Some(CompressionType::LZ4),
-        3 => Some(CompressionType::SNAPPY),
-        4 => Some(CompressionType::GZIP),
-        5 => Some(CompressionType::XZ),
-        6 => Some(CompressionType::BROTLI),
-        7 => Some(CompressionType::BZIP2),
-        8 => Some(CompressionType::RLE),
-        9 => Some(CompressionType::DeltaU32),
-        10 => Some(CompressionType::OpenZL),
-        _ => None,
-    }
+    CompressionTransform::from_code(code).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unknown compression transform",
+        )
+    })
 }
 
 #[inline]
@@ -118,11 +97,12 @@ fn write_compression_config<W: Write>(
     config: &CompressionConfig,
 )
 {
+    write_u8(&mut out_buf, config.compression_type.code());
+    write_i8(&mut out_buf, config.compression_level);
     write_u8(
         &mut out_buf,
-        compression_type_to_code(config.compression_type),
+        transform_code(config.pre_compression_transform),
     );
-    write_i8(&mut out_buf, config.compression_level);
 
     match &config.compression_dict {
         Some(v) => {
@@ -140,14 +120,13 @@ fn read_compression_config<R: Read>(
     in_buf: &mut R,
 ) -> std::io::Result<CompressionConfig>
 {
-    let compression_type = compression_type_from_code(read_u8(in_buf)?).ok_or(
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Unknown compression type",
-        ),
-    )?;
+    let compression_type = CompressionType::from_code(read_u8(in_buf)?)
+        .map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+        })?;
 
     let compression_level = read_i8(in_buf)?;
+    let pre_compression_transform = transform_from_code(read_u8(in_buf)?)?;
 
     let compression_dict_len = read_u32_le(in_buf)? as usize;
     let mut compression_dict = vec![0u8; compression_dict_len];
@@ -158,6 +137,7 @@ fn read_compression_config<R: Read>(
     Ok(CompressionConfig {
         compression_type,
         compression_level,
+        pre_compression_transform,
         compression_dict: if compression_dict_len > 0 {
             Some(compression_dict)
         } else {
@@ -795,6 +775,7 @@ mod tests
             compression_config: Arc::new(CompressionConfig {
                 compression_type: CompressionType::NONE,
                 compression_level: 0,
+                pre_compression_transform: CompressionTransform::None,
                 compression_dict: None,
             }),
             compression_worker: Some(Arc::clone(&compression_workers)),

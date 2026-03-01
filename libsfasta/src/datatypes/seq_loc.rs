@@ -312,6 +312,8 @@ const SEQLOC_PAGE_ITEMS: usize = 1024;
 const LENGTH_PREFIX_BYTES: usize = 8;
 const SEQLOC_HEADER_BYTES: usize = 14;
 const LOC_BYTES: usize = 12;
+const SEQLOC_COMPRESSION_MAGIC: u32 = 0x534f_4c43; // "SLOC"
+const SEQLOC_COMPRESSION_METADATA_BYTES: usize = 6;
 
 #[inline]
 fn encode_u16_le(out: &mut Vec<u8>, value: u16)
@@ -339,6 +341,21 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
     let mut value = [0u8; 4];
     value.copy_from_slice(&bytes[offset..offset + 4]);
     u32::from_le_bytes(value)
+}
+
+#[inline]
+fn compression_type_to_code(compression_type: CompressionType) -> u8
+{
+    compression_type.code()
+}
+
+#[inline]
+fn compression_type_from_code(compression_type: u8) -> Option<CompressionType>
+{
+    match CompressionType::from_code(compression_type) {
+        Ok(compression_type) => Some(compression_type),
+        Err(_) => None,
+    }
 }
 
 fn encode_seqloc(
@@ -443,6 +460,7 @@ impl Default for SeqLocsStoreBuilder
             compression: CompressionConfig {
                 compression_type: CompressionType::ZSTD,
                 compression_level: 1,
+                pre_compression_transform: CompressionTransform::None,
                 compression_dict: None,
             },
             count: 0,
@@ -500,6 +518,17 @@ impl SeqLocsStoreBuilder
         out_buf
             .write_all(&payload_len.to_le_bytes())
             .map_err(|_| "Unable to write payload length")?;
+        out_buf
+            .write_all(&SEQLOC_COMPRESSION_MAGIC.to_le_bytes())
+            .map_err(|_| "Unable to write seqloc compression marker")?;
+        out_buf
+            .write_all(&[compression_type_to_code(
+                self.compression.compression_type,
+            )])
+            .map_err(|_| "Unable to write seqloc compression type")?;
+        out_buf
+            .write_all(&[self.compression.compression_level.to_le_bytes()[0]])
+            .map_err(|_| "Unable to write seqloc compression level")?;
         out_buf
             .write_all(&self.seqloc_data)
             .map_err(|_| "Unable to write seqloc payload")?;
@@ -598,6 +627,7 @@ pub struct SeqLocsStore
 {
     preloaded: bool,
     location: u64,
+    payload_start: u64,
     index: PagedArray<OffsetOnly>,
     pub preloaded_data: Vec<SeqLoc>,
     compression: CompressionConfig,
@@ -636,23 +666,61 @@ impl SeqLocsStore
         let mut length = [0u8; LENGTH_PREFIX_BYTES];
         in_buf.read_exact(&mut length).map_err(|e| e.to_string())?;
         let payload_len = u64::from_le_bytes(length);
-        let index_pos = pos
-            .saturating_add(LENGTH_PREFIX_BYTES as u64)
-            .saturating_add(payload_len);
+        let payload_start = pos.saturating_add(LENGTH_PREFIX_BYTES as u64);
+
+        let mut config = CompressionConfig {
+            compression_type: CompressionType::ZSTD,
+            compression_level: 1,
+            pre_compression_transform: CompressionTransform::None,
+            compression_dict: None,
+        };
+        let mut actual_payload_start = payload_start;
+
+        if payload_len >= SEQLOC_COMPRESSION_METADATA_BYTES as u64 {
+            in_buf
+                .seek(SeekFrom::Start(payload_start))
+                .map_err(|e| e.to_string())?;
+
+            let mut metadata = [0u8; SEQLOC_COMPRESSION_METADATA_BYTES];
+            in_buf
+                .read_exact(&mut metadata)
+                .map_err(|e| e.to_string())?;
+
+            let magic = u32::from_le_bytes([
+                metadata[0],
+                metadata[1],
+                metadata[2],
+                metadata[3],
+            ]);
+
+            if magic == SEQLOC_COMPRESSION_MAGIC {
+                let codec = compression_type_from_code(metadata[4]);
+                if let Some(compression_type) = codec {
+                    config = CompressionConfig {
+                        compression_type,
+                        compression_level: i8::from_le_bytes([metadata[5]]),
+                        pre_compression_transform: CompressionTransform::None,
+                        compression_dict: None,
+                    };
+                    actual_payload_start = actual_payload_start.saturating_add(
+                        SEQLOC_COMPRESSION_METADATA_BYTES as u64,
+                    );
+                }
+            }
+        }
+
+        let index_pos = actual_payload_start.saturating_add(payload_len);
 
         let index = PagedArray::<OffsetOnly>::from_buffer(in_buf, index_pos)
             .map_err(|e| e.to_string())?;
 
         let store = SeqLocsStore {
             location: pos,
+            payload_start: actual_payload_start,
             preloaded: false,
             index,
             preloaded_data: Vec::new(),
-            compression: CompressionConfig {
-                compression_type: CompressionType::ZSTD,
-                compression_level: 1,
-                compression_dict: None,
-            },
+            compression: config,
         };
 
         Ok(store)
@@ -711,7 +779,7 @@ impl SeqLocsStore
         let len = end.saturating_sub(start) as usize;
         let mut data = vec![0u8; len];
 
-        let data_offset = self.location + LENGTH_PREFIX_BYTES as u64 + start;
+        let data_offset = self.payload_start + start;
         in_buf
             .seek(SeekFrom::Start(data_offset))
             .map_err(|_| "Unable to seek seqloc payload")?;
@@ -867,6 +935,7 @@ mod tests
         let compression = CompressionConfig {
             compression_type: CompressionType::NONE,
             compression_level: 0,
+            pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         };
         let encoded = encode_seqloc(seqloc.clone(), &compression).unwrap();
@@ -896,6 +965,7 @@ mod tests
         let compression = CompressionConfig {
             compression_type: CompressionType::NONE,
             compression_level: 0,
+            pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         };
 
@@ -944,6 +1014,7 @@ mod tests
         let compression = CompressionConfig {
             compression_type: CompressionType::NONE,
             compression_level: 0,
+            pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         };
 
@@ -1031,6 +1102,46 @@ mod tests
                 ]
             })
         );
+    }
+
+    #[test]
+    pub fn encode_decode_seqlocstore_with_compression_header()
+    {
+        let mut seqloc = SeqLoc::new();
+        seqloc.add_locs(
+            &[
+                Loc::new(10, 0, 256),
+                Loc::new(10, 256, 256),
+                Loc::new(11, 0, 128),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+
+        let mut store =
+            SeqLocsStoreBuilder::new().with_compression(CompressionConfig {
+                compression_type: CompressionType::RLE,
+                compression_level: 0,
+                pre_compression_transform: CompressionTransform::None,
+                compression_dict: None,
+            });
+        store.add_to_index(seqloc.clone());
+
+        let buf = Vec::new();
+        let mut buf = std::io::Cursor::new(buf);
+        let mut buf = std::io::BufWriter::new(&mut buf);
+
+        store.write_to_buffer(&mut buf).expect("Unable to write");
+
+        let mut buf = buf.into_inner().unwrap();
+        let mut store = SeqLocsStore::from_existing(0, &mut buf).unwrap();
+
+        let seqloc_loaded = store.get_seqloc(&mut buf, 0).unwrap().unwrap();
+        assert_eq!(seqloc, seqloc_loaded);
     }
 
     #[test]

@@ -3,7 +3,8 @@ extern crate core_affinity;
 use serde::{Deserialize, Serialize};
 
 use std::{
-    io::{Read, Write},
+    ffi::CStr,
+    io::{self, Read, Write},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -30,6 +31,9 @@ thread_local! {
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
 
+#[cfg(feature = "openzl")]
+use rust_openzl_sys as openzl_sys;
+
 #[derive(
     PartialEq,
     Eq,
@@ -55,6 +59,368 @@ pub enum CompressionType
     OpenZL,   // OpenZL serial typed-compression graph
     RLE,      // Basic byte run-length encoding
     DeltaU32, // Delta + varint encoding for u32 streams
+}
+
+#[derive(
+    PartialEq,
+    Eq,
+    Debug,
+    Clone,
+    Copy,
+    bincode::Encode,
+    bincode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CompressionTransform
+{
+    /// No pre-compression transform.
+    None,
+    /// Pack A/C/G/T into 2 bits.
+    Pack2Bit,
+    /// Pack A/C/G/T/N/U into 3 bits.
+    Pack3Bit,
+}
+
+impl Default for CompressionTransform
+{
+    fn default() -> Self
+    {
+        Self::None
+    }
+}
+
+impl CompressionTransform
+{
+    pub fn code(self) -> u8
+    {
+        match self {
+            CompressionTransform::None => 0,
+            CompressionTransform::Pack2Bit => 1,
+            CompressionTransform::Pack3Bit => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> std::io::Result<Self>
+    {
+        Ok(match code {
+            0 => Self::None,
+            1 => Self::Pack2Bit,
+            2 => Self::Pack3Bit,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unknown compression transform (legacy pack-RLE transforms removed)",
+                ))
+            }
+        })
+    }
+
+    fn apply(&self, input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+    {
+        match self {
+            Self::None => Ok(input.to_vec()),
+            Self::Pack2Bit => pack_nucleotides_2bit(input),
+            Self::Pack3Bit => pack_nucleotides_3bit(input),
+        }
+    }
+
+    fn reverse(&self, input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+    {
+        match self {
+            Self::None => Ok(input.to_vec()),
+            Self::Pack2Bit => unpack_nucleotides_2bit(input),
+            Self::Pack3Bit => unpack_nucleotides_3bit(input),
+        }
+    }
+}
+
+impl CompressionType
+{
+    /// Deterministic on-disk codec identifier.
+    pub const fn code(self) -> u8
+    {
+        match self {
+            CompressionType::NONE => 0,
+            CompressionType::ZSTD => 1,
+            CompressionType::LZ4 => 2,
+            CompressionType::SNAPPY => 3,
+            CompressionType::GZIP => 4,
+            CompressionType::XZ => 5,
+            CompressionType::BROTLI => 6,
+            CompressionType::BZIP2 => 7,
+            CompressionType::RLE => 8,
+            CompressionType::DeltaU32 => 9,
+            CompressionType::OpenZL => 10,
+        }
+    }
+
+    /// Decode a deterministic codec identifier.
+    pub fn from_code(code: u8) -> io::Result<Self>
+    {
+        Ok(match code {
+            0 => CompressionType::NONE,
+            1 => CompressionType::ZSTD,
+            2 => CompressionType::LZ4,
+            3 => CompressionType::SNAPPY,
+            4 => CompressionType::GZIP,
+            5 => CompressionType::XZ,
+            6 => CompressionType::BROTLI,
+            7 => CompressionType::BZIP2,
+            8 => CompressionType::RLE,
+            9 => CompressionType::DeltaU32,
+            10 => CompressionType::OpenZL,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported compression marker",
+                ));
+            }
+        })
+    }
+}
+
+fn pack_nucleotide_2bit(value: u8) -> std::io::Result<u8>
+{
+    match value.to_ascii_uppercase() {
+        b'A' => Ok(0),
+        b'C' => Ok(1),
+        b'G' => Ok(2),
+        b'T' => Ok(3),
+        b'U' => Ok(3),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "2-bit pack requires A/C/G/T/U input",
+        )),
+    }
+}
+
+fn unpack_nucleotide_2bit(value: u8) -> u8
+{
+    match value {
+        0 => b'A',
+        1 => b'C',
+        2 => b'G',
+        _ => b'T',
+    }
+}
+
+fn pack_nucleotide_3bit(value: u8) -> std::io::Result<u8>
+{
+    match value.to_ascii_uppercase() {
+        b'A' => Ok(0),
+        b'C' => Ok(1),
+        b'G' => Ok(2),
+        b'T' => Ok(3),
+        b'U' => Ok(3),
+        b'N' => Ok(4),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "3-bit pack requires A/C/G/T/N/U input",
+        )),
+    }
+}
+
+fn unpack_nucleotide_3bit(value: u8) -> u8
+{
+    match value {
+        0 => b'A',
+        1 => b'C',
+        2 => b'G',
+        3 => b'T',
+        _ => b'N',
+    }
+}
+
+fn pack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+{
+    let mut output =
+        Vec::with_capacity(4 + (input.len() / 2).saturating_add(1));
+    output.extend_from_slice(
+        &(u32::try_from(input.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input too long for 2-bit packing",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    if input.is_empty() {
+        return Ok(output);
+    }
+
+    let mut bit_buffer: u16 = 0;
+    let mut bit_count: u8 = 0;
+
+    for &value in input.iter() {
+        let code = pack_nucleotide_2bit(value)?;
+        bit_buffer = (bit_buffer << 2) | u16::from(code);
+        bit_count += 2;
+
+        if bit_count >= 8 {
+            let shift = bit_count - 8;
+            output.push(((bit_buffer >> shift) & 0xFF) as u8);
+            bit_count = 0;
+            bit_buffer = 0;
+        }
+    }
+
+    if bit_count > 0 {
+        output.push((bit_buffer << (8 - bit_count)) as u8);
+    }
+
+    Ok(output)
+}
+
+fn unpack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+{
+    if input.len() < std::mem::size_of::<u32>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "2-bit packed stream missing length prefix",
+        ));
+    }
+
+    let mut cursor = 0usize;
+    let len = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "2-bit packed length does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let mut output = Vec::with_capacity(len);
+    if len == 0 {
+        return Ok(output);
+    }
+
+    let mut bit_buffer: u16 = 0;
+    let mut bit_count: u8 = 0;
+
+    for _ in 0..len {
+        while bit_count < 2 {
+            if cursor >= input.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "2-bit packed stream truncated",
+                ));
+            }
+
+            bit_buffer = (bit_buffer << 8) | u16::from(input[cursor]);
+            cursor += 1;
+            bit_count = bit_count.saturating_add(8);
+        }
+
+        bit_count -= 2;
+        let code = ((bit_buffer >> bit_count) & 0x03) as u8;
+        output.push(unpack_nucleotide_2bit(code));
+    }
+
+    Ok(output)
+}
+
+fn pack_nucleotides_3bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+{
+    let mut output = Vec::with_capacity(4 + (input.len() * 3).div_ceil(8));
+    output.extend_from_slice(
+        &(u32::try_from(input.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input too long for 3-bit packing",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    if input.is_empty() {
+        return Ok(output);
+    }
+
+    let mut bit_buffer: u32 = 0;
+    let mut bit_count: u8 = 0;
+
+    for &value in input.iter() {
+        let code = pack_nucleotide_3bit(value)?;
+        bit_buffer = (bit_buffer << 3) | u32::from(code);
+        bit_count += 3;
+
+        while bit_count >= 8 {
+            let shift = bit_count - 8;
+            output.push(((bit_buffer >> shift) & 0xFF) as u8);
+            bit_count -= 8;
+            bit_buffer &= (1u32 << bit_count) - 1;
+        }
+    }
+
+    if bit_count > 0 {
+        output.push((bit_buffer << (8 - bit_count)) as u8);
+    }
+
+    Ok(output)
+}
+
+fn unpack_nucleotides_3bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+{
+    if input.len() < std::mem::size_of::<u32>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "3-bit packed stream missing length prefix",
+        ));
+    }
+
+    let mut cursor = 0usize;
+    let len = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "3-bit packed length does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let mut output = Vec::with_capacity(len);
+    if len == 0 {
+        return Ok(output);
+    }
+
+    let mut bit_buffer: u32 = 0;
+    let mut bit_count: u8 = 0;
+
+    for _ in 0..len {
+        while bit_count < 3 {
+            if cursor >= input.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "3-bit packed stream truncated",
+                ));
+            }
+
+            bit_buffer = (bit_buffer << 8) | u32::from(input[cursor]);
+            cursor += 1;
+            bit_count = bit_count.saturating_add(8);
+        }
+
+        bit_count -= 3;
+        let code = ((bit_buffer >> bit_count) & 0x07) as u8;
+        output.push(unpack_nucleotide_3bit(code));
+    }
+
+    Ok(output)
 }
 
 #[inline]
@@ -109,6 +475,105 @@ fn zigzag_encode_i64(value: i64) -> u64
 fn zigzag_decode_u64(value: u64) -> i64
 {
     ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+#[cfg(feature = "openzl")]
+fn openzl_report_error(
+    report: openzl_sys::ZL_Report,
+    cctx: *const openzl_sys::ZL_CCtx,
+) -> std::io::Error
+{
+    let code = openzl_sys::report_code(report);
+    let name = unsafe {
+        CStr::from_ptr(openzl_sys::openzl_error_code_to_string(code))
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let mut context = String::new();
+    if !cctx.is_null() {
+        let ctx =
+            unsafe { openzl_sys::openzl_cctx_error_context(cctx, report) };
+        if !ctx.is_null() {
+            let raw_context = unsafe { CStr::from_ptr(ctx) };
+            context = raw_context.to_string_lossy().into_owned();
+        }
+    }
+
+    if context.is_empty() {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("OpenZL compression error {code}: {name}"),
+        )
+    } else {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("OpenZL compression error {code}: {name}: {context}"),
+        )
+    }
+}
+
+#[cfg(feature = "openzl")]
+fn compress_with_openzl_level(
+    bytes: &[u8],
+    compression_level: i32,
+) -> Result<Vec<u8>, std::io::Error>
+{
+    let cctx = unsafe { openzl_sys::ZL_CCtx_create() };
+    if cctx.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "OpenZL compression context allocation failed",
+        ));
+    }
+
+    unsafe {
+        let set_format = openzl_sys::ZL_CCtx_setParameter(
+            cctx,
+            openzl_sys::ZL_CParam::ZL_CParam_formatVersion,
+            21,
+        );
+        if openzl_sys::report_is_error(set_format) {
+            let err = openzl_report_error(set_format, cctx);
+            openzl_sys::ZL_CCtx_free(cctx);
+            return Err(err);
+        }
+
+        if compression_level != 0 {
+            let set_level = openzl_sys::ZL_CCtx_setParameter(
+                cctx,
+                openzl_sys::ZL_CParam::ZL_CParam_compressionLevel,
+                compression_level,
+            );
+            if openzl_sys::report_is_error(set_level) {
+                let err = openzl_report_error(set_level, cctx);
+                openzl_sys::ZL_CCtx_free(cctx);
+                return Err(err);
+            }
+        }
+
+        let mut output =
+            vec![0u8; openzl_sys::openzl_compress_bound(bytes.len())];
+
+        let compressed = openzl_sys::ZL_CCtx_compress(
+            cctx,
+            output.as_mut_ptr() as *mut _,
+            output.len(),
+            bytes.as_ptr() as *const _,
+            bytes.len(),
+        );
+
+        if openzl_sys::report_is_error(compressed) {
+            let err = openzl_report_error(compressed, cctx);
+            openzl_sys::ZL_CCtx_free(cctx);
+            return Err(err);
+        }
+
+        let n = openzl_sys::report_value(compressed);
+        output.truncate(n);
+        openzl_sys::ZL_CCtx_free(cctx);
+        Ok(output)
+    }
 }
 
 fn compress_rle(input: &[u8]) -> Vec<u8>
@@ -307,6 +772,8 @@ pub struct CompressionConfig
 {
     pub compression_type: CompressionType,
     pub compression_level: i8,
+    #[serde(default)]
+    pub pre_compression_transform: CompressionTransform,
 
     #[serde(skip)]
     pub compression_dict: Option<Vec<u8>>,
@@ -327,6 +794,7 @@ impl CompressionConfig
         Self {
             compression_type: CompressionType::ZSTD,
             compression_level: 3,
+            pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         }
     }
@@ -367,6 +835,15 @@ impl CompressionConfig
         self
     }
 
+    pub fn with_pre_compression_transform(
+        mut self,
+        pre_compression_transform: CompressionTransform,
+    ) -> Self
+    {
+        self.pre_compression_transform = pre_compression_transform;
+        self
+    }
+
     pub fn check_compression_level(&self) -> Result<(), i8>
     {
         let (min, max) = self.compression_type.compression_level_range();
@@ -383,6 +860,8 @@ impl CompressionConfig
     /// need todo fix that
     pub fn compress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
+        let transformed = self.pre_compression_transform.apply(bytes)?;
+
         match self.compression_type {
             CompressionType::ZSTD => {
                 if self.compression_dict.is_some() {
@@ -391,24 +870,24 @@ impl CompressionConfig
                             self.compression_level as i32,
                             &self.compression_dict,
                         );
-                        zstd_compressor.compress(bytes)
+                        zstd_compressor.compress(&transformed)
                     })
                 } else {
                     // Use thread local
                     ZSTD_COMPRESSOR.with_borrow_mut(|zstd_compressor| {
                         *zstd_compressor =
                             zstd_encoder(self.compression_level as i32, &None);
-                        zstd_compressor.compress(bytes)
+                        zstd_compressor.compress(&transformed)
                     })
                 }
             }
-            CompressionType::LZ4 => Ok(compress_prepend_size(&bytes)),
+            CompressionType::LZ4 => Ok(compress_prepend_size(&transformed)),
             CompressionType::NONE => {
                 log::debug!("Compress called for none, which involes copying bytes. Prefer not to use it!");
-                Ok(bytes.to_vec())
+                Ok(transformed.to_vec())
             }
             CompressionType::BROTLI => {
-                let mut output = Vec::with_capacity(bytes.len());
+                let mut output = Vec::with_capacity(transformed.len());
                 let mut compressor = brotli::CompressorWriter::new(
                     &mut output,
                     8192,
@@ -416,39 +895,41 @@ impl CompressionConfig
                     22,
                 );
                 compressor
-                    .write_all(bytes)
+                    .write_all(&transformed)
                     .expect("Unable to compress with Brotli");
                 compressor.flush().expect("Unable to flush Brotli");
                 drop(compressor);
                 Ok(output)
             }
             CompressionType::XZ => {
-                let mut output = Vec::with_capacity(bytes.len());
-                let mut compressor =
-                    XzEncoder::new(bytes, self.compression_level as u32);
+                let mut output = Vec::with_capacity(transformed.len());
+                let mut compressor = XzEncoder::new(
+                    std::io::Cursor::new(&transformed),
+                    self.compression_level as u32,
+                );
                 compressor
                     .read_to_end(&mut output)
                     .expect("Unable to compress with XZ");
                 Ok(output)
             }
             CompressionType::SNAPPY => {
-                let mut output = Vec::with_capacity(bytes.len());
+                let mut output = Vec::with_capacity(transformed.len());
                 let mut compressor =
                     snap::write::FrameEncoder::new(&mut output);
                 compressor
-                    .write_all(bytes)
+                    .write_all(&transformed)
                     .expect("Unable to compress with Snappy");
                 compressor.into_inner().unwrap();
                 Ok(output)
             }
             CompressionType::GZIP => {
-                let mut output = Vec::with_capacity(bytes.len());
+                let mut output = Vec::with_capacity(transformed.len());
                 let mut compressor = flate2::write::GzEncoder::new(
                     &mut output,
                     flate2::Compression::new(self.compression_level as u32),
                 );
                 compressor
-                    .write_all(bytes)
+                    .write_all(&transformed)
                     .expect("Unable to compress with GZIP");
                 compressor.finish().unwrap();
                 Ok(output)
@@ -459,35 +940,32 @@ impl CompressionConfig
                     0,
                 );
 
-                let mut output = Vec::with_capacity(bytes.len() * 8);
+                let mut output = Vec::with_capacity(transformed.len() * 8);
 
                 compressor
-                    .compress(bytes, &mut output, bzip2::Action::Finish)
+                    .compress(&transformed, &mut output, bzip2::Action::Finish)
                     .unwrap();
                 output.shrink_to_fit();
 
                 Ok(output)
             }
             #[cfg(feature = "openzl")]
-            CompressionType::OpenZL => rust_openzl::compress_serial(bytes)
-                .map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        err.to_string(),
-                    )
-                }),
+            CompressionType::OpenZL => compress_with_openzl_level(
+                &transformed,
+                self.compression_level as i32,
+            ),
             #[cfg(not(feature = "openzl"))]
             CompressionType::OpenZL => {
                 panic!("openzl compression requires the `openzl` feature");
             }
-            CompressionType::RLE => Ok(compress_rle(bytes)),
-            CompressionType::DeltaU32 => compress_delta_u32(bytes),
+            CompressionType::RLE => Ok(compress_rle(&transformed)),
+            CompressionType::DeltaU32 => compress_delta_u32(&transformed),
         }
     }
 
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
-        match self.compression_type {
+        let decompressed = match self.compression_type {
             CompressionType::ZSTD => {
                 ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
                     zstd_decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
@@ -553,7 +1031,9 @@ impl CompressionConfig
             }
             CompressionType::RLE => decompress_rle(bytes),
             CompressionType::DeltaU32 => decompress_delta_u32(bytes),
-        }
+        }?;
+
+        self.pre_compression_transform.reverse(&decompressed)
     }
 }
 
@@ -579,7 +1059,7 @@ impl CompressionType
     pub const fn compression_level_range(&self) -> (i8, i8)
     {
         match self {
-            CompressionType::ZSTD => (1, 22),
+            CompressionType::ZSTD => (-5, 22),
             CompressionType::LZ4 => (0, 0),
             CompressionType::SNAPPY => (0, 0),
             CompressionType::GZIP => (0, 9),
@@ -587,7 +1067,11 @@ impl CompressionType
             CompressionType::XZ => (0, 9),
             CompressionType::BROTLI => (0, 11),
             CompressionType::BZIP2 => (0, 9),
-            CompressionType::OpenZL => (0, 0),
+            // OpenZL accepts a global compression level, but leaves 0 as
+            // "use library default" which is useful for generic usage.
+            // Using a narrow range here keeps validation useful while still
+            // allowing explicit tuning.
+            CompressionType::OpenZL => (-1, 22),
             CompressionType::RLE => (0, 0),
             CompressionType::DeltaU32 => (0, 0),
         }
@@ -861,152 +1345,10 @@ fn compression_worker(
                 }
             }
             Some(CompressorWork::Compress(work)) => {
-                // Tests fail otherwise for buffer too small
-                let compressed = match work.compression_config.compression_type
-                {
-                    CompressionType::ZSTD => {
-                        ZSTD_COMPRESSOR.with_borrow_mut(|zstd_compressor| {
-                            zstd_compressor
-                                .set_compression_level(
-                                    work.compression_config.compression_level
-                                        as i32,
-                                )
-                                .unwrap();
-
-                            if work
-                                .compression_config
-                                .compression_dict
-                                .is_some()
-                            {
-                                zstd_compressor
-                                    .set_dictionary(
-                                        work.compression_config
-                                            .compression_level
-                                            as i32,
-                                        work.compression_config
-                                            .compression_dict
-                                            .as_ref()
-                                            .unwrap()
-                                            .as_ref(),
-                                    )
-                                    .unwrap();
-                            } else {
-                                // Annoying.. todo
-                                // todo store in hashmap so that one encoder is
-                                // built for each compression config already?
-                                *zstd_compressor = zstd_encoder(
-                                    work.compression_config.compression_level
-                                        as i32,
-                                    &None,
-                                );
-                            }
-                            zstd_compressor
-                                .compress(work.input.as_slice())
-                                .unwrap()
-                        })
-                    }
-                    CompressionType::LZ4 => {
-                        let mut output = Vec::with_capacity(work.input.len());
-                        let mut lz4_compressor =
-                            lz4_flex::frame::FrameEncoder::new(&mut output);
-                        lz4_compressor
-                            .write_all(work.input.as_slice())
-                            .unwrap();
-                        lz4_compressor.finish().unwrap();
-                        output
-                    }
-                    CompressionType::SNAPPY => {
-                        let mut output = Vec::with_capacity(work.input.len());
-                        let mut compressor =
-                            snap::write::FrameEncoder::new(&mut output);
-                        compressor
-                            .write_all(work.input.as_slice())
-                            .expect("Unable to compress with Snappy");
-                        compressor.into_inner().unwrap();
-                        output
-                    }
-                    CompressionType::GZIP => {
-                        let mut output = Vec::with_capacity(work.input.len());
-                        let mut compressor = flate2::write::GzEncoder::new(
-                            &mut output,
-                            flate2::Compression::new(
-                                work.compression_config.compression_level
-                                    as u32,
-                            ),
-                        );
-                        compressor
-                            .write_all(work.input.as_slice())
-                            .expect("Unable to compress with GZIP");
-                        compressor.finish().unwrap();
-                        output
-                    }
-                    CompressionType::NONE => work.input,
-                    CompressionType::XZ => {
-                        let mut output = Vec::with_capacity(work.input.len());
-                        let mut compressor = XzEncoder::new(
-                            work.input.as_slice(),
-                            work.compression_config.compression_level as u32,
-                        );
-                        compressor
-                            .read_to_end(&mut output)
-                            .expect("Unable to compress with XZ");
-                        output
-                    }
-                    CompressionType::BROTLI => {
-                        let mut output = Vec::with_capacity(work.input.len());
-                        let mut compressor = brotli::CompressorWriter::new(
-                            &mut output,
-                            8192,
-                            work.compression_config.compression_level as u32,
-                            22,
-                        );
-                        compressor
-                            .write_all(work.input.as_slice())
-                            .expect("Unable to compress with Brotli");
-                        compressor.flush().expect("Unable to flush Brotli");
-                        drop(compressor);
-                        output
-                    }
-                    CompressionType::BZIP2 => {
-                        let mut compressor = bzip2::Compress::new(
-                            bzip2::Compression::new(
-                                work.compression_config.compression_level
-                                    as u32,
-                            ),
-                            0,
-                        );
-
-                        let mut output =
-                            Vec::with_capacity(work.input.len() * 8);
-
-                        compressor
-                            .compress(
-                                work.input.as_slice(),
-                                &mut output,
-                                bzip2::Action::Finish,
-                            )
-                            .unwrap();
-                        output.shrink_to_fit();
-
-                        output
-                    }
-                    #[cfg(feature = "openzl")]
-                    CompressionType::OpenZL => {
-                        rust_openzl::compress_serial(work.input.as_slice())
-                            .expect("Unable to compress with OpenZL")
-                    }
-                    #[cfg(not(feature = "openzl"))]
-                    CompressionType::OpenZL => {
-                        panic!(
-                            "openzl compression requires the `openzl` feature"
-                        )
-                    }
-                    CompressionType::RLE => compress_rle(&work.input),
-                    CompressionType::DeltaU32 => {
-                        compress_delta_u32(&work.input)
-                            .expect("Unable to compress with DeltaU32")
-                    }
-                };
+                let compressed = work
+                    .compression_config
+                    .compress(&work.input)
+                    .expect("Unable to compress with selected codec");
 
                 let output_block = OutputBlock {
                     data: compressed,
@@ -1111,5 +1453,50 @@ mod tests
             .decompress(&config.compress(&input).unwrap())
             .expect("OpenZL config roundtrip failed");
         assert_eq!(roundtrip, input);
+    }
+
+    #[cfg(feature = "openzl")]
+    #[test]
+    pub fn roundtrip_openzl_with_level()
+    {
+        let input = b"Repeated repetitive sequence for OpenZL tuning tests. "
+            .repeat(4096)
+            .to_vec();
+
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::OpenZL)
+            .with_compression_level(10);
+
+        let roundtrip = config
+            .decompress(&config.compress(&input).unwrap())
+            .expect("OpenZL config roundtrip with level failed");
+        assert_eq!(roundtrip, input);
+    }
+
+    #[test]
+    pub fn compression_type_code_roundtrip()
+    {
+        let codecs = [
+            CompressionType::NONE,
+            CompressionType::ZSTD,
+            CompressionType::LZ4,
+            CompressionType::SNAPPY,
+            CompressionType::GZIP,
+            CompressionType::XZ,
+            CompressionType::BROTLI,
+            CompressionType::BZIP2,
+            CompressionType::OpenZL,
+            CompressionType::RLE,
+            CompressionType::DeltaU32,
+        ];
+
+        for codec in codecs {
+            let code = codec.code();
+            let roundtrip =
+                CompressionType::from_code(code).expect("invalid codec code");
+            assert_eq!(codec, roundtrip);
+        }
+
+        assert!(CompressionType::from_code(255).is_err());
     }
 }

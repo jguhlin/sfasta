@@ -1,5 +1,7 @@
 use crate::fixed_width::FixedWidthValue;
-use libcompression::{CompressionConfig, CompressionType};
+use libcompression::{
+    CompressionConfig, CompressionTransform, CompressionType,
+};
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     mem::size_of,
@@ -311,9 +313,7 @@ impl<T: FixedWidthValue> PagedArray<T>
         match &self.page_compression {
             Some(config) => {
                 out.write_all(&[1u8])?;
-                out.write_all(&[compression_type_code(
-                    config.compression_type,
-                )])?;
+                out.write_all(&[config.compression_type.code()])?;
                 out.write_all(&config.compression_level.to_le_bytes())?;
             }
             None => {
@@ -368,6 +368,7 @@ impl<T: FixedWidthValue> PagedArray<T>
             1 => Some(CompressionConfig {
                 compression_type: compression_type_from_code(read_u8(input)?)?,
                 compression_level: read_i8(input)?,
+                pre_compression_transform: CompressionTransform::None,
                 compression_dict: None,
             }),
             marker => {
@@ -527,43 +528,9 @@ impl<T: FixedWidthValue> PagedArray<T>
     }
 }
 
-fn compression_type_code(compression_type: CompressionType) -> u8
-{
-    match compression_type {
-        CompressionType::ZSTD => 1,
-        CompressionType::LZ4 => 2,
-        CompressionType::SNAPPY => 3,
-        CompressionType::GZIP => 4,
-        CompressionType::XZ => 5,
-        CompressionType::BROTLI => 6,
-        CompressionType::BZIP2 => 7,
-        CompressionType::RLE => 8,
-        CompressionType::DeltaU32 => 9,
-        CompressionType::OpenZL => 10,
-        CompressionType::NONE => 11,
-        _ => 0,
-    }
-}
-
 fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
 {
-    match code {
-        1 => Ok(CompressionType::ZSTD),
-        2 => Ok(CompressionType::LZ4),
-        3 => Ok(CompressionType::SNAPPY),
-        4 => Ok(CompressionType::GZIP),
-        5 => Ok(CompressionType::XZ),
-        6 => Ok(CompressionType::BROTLI),
-        7 => Ok(CompressionType::BZIP2),
-        8 => Ok(CompressionType::RLE),
-        9 => Ok(CompressionType::DeltaU32),
-        10 => Ok(CompressionType::OpenZL),
-        11 => Ok(CompressionType::NONE),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported paged array compression type",
-        )),
-    }
+    CompressionType::from_code(code)
 }
 
 fn read_u8(input: &mut impl Read) -> io::Result<u8>

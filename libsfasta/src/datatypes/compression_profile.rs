@@ -44,6 +44,22 @@ impl CompressionProfile
         .unwrap()
     }
 
+    pub fn archive() -> Self
+    {
+        serde_yml::from_str(include_str!(
+            "../../../compression_profiles/archive.yaml"
+        ))
+        .unwrap()
+    }
+
+    pub fn archive_xz() -> Self
+    {
+        serde_yml::from_str(include_str!(
+            "../../../compression_profiles/archive_xz.yaml"
+        ))
+        .unwrap()
+    }
+
     pub fn set_global(ct: CompressionType, level: i8) -> Self
     {
         let config = CompressionConfig::new()
@@ -179,6 +195,14 @@ mod tests
         assert_ne!(
             CompressionProfile::default(),
             CompressionProfile::smallest()
+        );
+        assert_ne!(
+            CompressionProfile::default(),
+            CompressionProfile::archive()
+        );
+        assert_ne!(
+            CompressionProfile::default(),
+            CompressionProfile::archive_xz()
         );
     }
 }
