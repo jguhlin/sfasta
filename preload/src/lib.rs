@@ -618,7 +618,7 @@ fn is_read_mode(mode: &str) -> bool
     mode.contains('r') && !mode.contains('w')
 }
 
-const COMPRESSED_FASTA_SUFFIXES: &[&str] = &[".fgz", ".bgz", ".gz"];
+const COMPRESSED_FASTA_SUFFIXES: &[&str] = &[".bgz", ".fgz", ".gz"];
 
 fn fallback_sfasta_path(path: &str) -> Option<String>
 {
@@ -1410,9 +1410,10 @@ mod tests
         let dir = mk_temp_dir();
         for name in [
             "assembly.fa.gz",
+            "assembly.fa.bgz",
             "assembly.fna.gz",
             "assembly.fasta.gz",
-            "assembly.fa.bgz",
+            "assembly.fasta.bgz",
             "assembly.fna.bgz",
             "assembly.fgz",
         ] {
