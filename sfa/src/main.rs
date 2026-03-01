@@ -18,9 +18,11 @@ extern crate rand_chacha;
 
 use std::{
     collections::HashMap,
+    env,
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    process::Command,
     thread,
 };
 
@@ -285,6 +287,17 @@ enum Commands
         #[clap(short, long)]
         length_mode: bool,
     },
+    Run
+    {
+        /// Optional explicit preload library path (defaults to
+        /// target/release|debug/libsfasta_preload.so when available).
+        #[clap(short, long)]
+        preload: Option<String>,
+        /// The command to run under LD_PRELOAD.
+        #[clap(value_name = "COMMAND")]
+        #[clap(trailing_var_arg = true, num_args = 1..)]
+        command: Vec<String>,
+    },
 }
 
 fn main()
@@ -368,6 +381,9 @@ fn main()
             seed: _,
             length_mode: _,
         } => todo!(),
+        Commands::Run { preload, command } => {
+            run_with_preload(preload, command)
+        }
     }
 
     // if let Some(matches) = matches.subcommand_matches("convert") {
@@ -495,6 +511,105 @@ fn main()
     // if let Some(matches) = matches.subcommand_matches("index") {
     // index_file(&matches);
     // }
+}
+
+#[cfg(unix)]
+fn preload_library_path(custom: Option<String>) -> Result<PathBuf, String>
+{
+    if let Some(path) = custom {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "Specified preload library not found: {}",
+            candidate.display()
+        ));
+    }
+
+    if let Ok(path) = env::var("SFASTA_PRELOAD") {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    let exe = env::current_exe()
+        .map_err(|x| format!("Unable to determine executable path: {x}"))?;
+    let exe_dir = exe
+        .parent()
+        .ok_or("Unable to determine executable directory")?;
+
+    let lib_name = "libsfasta_preload.so";
+    let mut candidates = vec![exe_dir.join(lib_name)];
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(
+            parent
+                .join("preload")
+                .join("target")
+                .join("release")
+                .join(lib_name),
+        );
+        candidates.push(
+            parent
+                .join("preload")
+                .join("target")
+                .join("debug")
+                .join(lib_name),
+        );
+        candidates.push(parent.join("target").join("release").join(lib_name));
+        candidates.push(parent.join("target").join("debug").join(lib_name));
+    }
+
+    candidates
+        .iter()
+        .find(|path| path.exists())
+        .cloned()
+        .ok_or_else(|| {
+            "Could not locate libsfasta_preload.so. Build it with `cargo build -p preload --release` or pass `--preload <path>`."
+                .to_string()
+        })
+}
+
+#[cfg(unix)]
+fn run_with_preload(custom_preload: Option<String>, command: Vec<String>) -> !
+{
+    let lib = preload_library_path(custom_preload).unwrap_or_else(|reason| {
+        eprintln!("{reason}");
+        std::process::exit(1);
+    });
+
+    let mut iter = command.into_iter();
+    let executable = iter.next().unwrap_or_else(|| {
+        eprintln!("sfa run requires a command");
+        std::process::exit(1);
+    });
+
+    let args: Vec<String> = iter.collect();
+
+    let mut child = Command::new(&executable);
+    child.args(&args);
+
+    let mut ld_preload = env::var("LD_PRELOAD").unwrap_or_default();
+    if !ld_preload.is_empty() {
+        ld_preload.push(':');
+    }
+    ld_preload.push_str(&lib.to_string_lossy());
+    child.env("LD_PRELOAD", ld_preload);
+
+    let status = child.status().unwrap_or_else(|e| {
+        eprintln!("Failed to execute command '{executable}': {e}");
+        std::process::exit(1);
+    });
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(not(unix))]
+fn run_with_preload(_custom_preload: Option<String>, _command: Vec<String>)
+    -> !
+{
+    eprintln!("sfa run requires LD_PRELOAD-compatible runtime and is currently supported on Unix only.");
+    std::process::exit(1);
 }
 
 // TODO: Subsequence support

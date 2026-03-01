@@ -78,6 +78,34 @@ For help:
 sfa --help
 ```
 
+### Legacy interoperability
+
+This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that only know how to read
+`*.fasta.gz`/`*.fa.gz`-style files can read `*.sfasta` files.
+
+Build the shim:
+```bash
+cargo build -p preload --release
+```
+
+Use it manually:
+```bash
+LD_PRELOAD=target/release/libsfasta_preload.so \
+  samtools faidx genome.fasta.gz chr1
+```
+
+Or use the new `sfa run` entrypoint to avoid exporting `LD_PRELOAD` yourself:
+```bash
+sfa run -- samtools faidx genome.fasta.gz chr1
+sfa run --preload /path/to/libsfasta_preload.so -- samtools view -H some.bam
+```
+
+`sfa run` sets `LD_PRELOAD` for the child process only and keeps it isolated to that command. If `--preload` is not
+provided, `sfa run` attempts to locate `libsfasta_preload.so` automatically (for example `./target/release/libsfasta_preload.so`).
+
+Note: `cargo install sfasta` installs only the `sfa` binary. The preload library is a separate build artifact and
+must be built separately unless you build the workspace from source.
+
 ## Requirements
 Should work anywhere that supports [Rust](https://www.rust-lang.org/). Tested on Ubuntu, Red Hat, and Windows 10. I suspect it will work on Mac OS. WASM support is forthcoming.
 

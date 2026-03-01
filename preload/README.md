@@ -2,7 +2,7 @@
 
 Optional runtime compatibility shim for tools that only know how to read gzipped FASTA/FASTQ.
 
-The crate builds `libpreload.so` and intercepts common zlib entrypoints (`gzopen`,
+The crate builds `libsfasta_preload.so` and intercepts common zlib entrypoints (`gzopen`,
 `gzopen64`, `gzread`, `gzwrite`, `gzseek`, `gztell`, `gzgets`, `gzgetc`,
 `gzputc`, `gzungetc`, `gzeof`, `gzerror`, `gzclearerr`, `gzbuffer`,
 `gzsetparams`, `gzclose`, `gzclose_r`, `gzclose_w`, `gzdopen`, `gzoffset`,
@@ -30,7 +30,7 @@ cargo build -p preload --release
 
 Shared object is emitted as:
 
-- `target/release/libpreload.so`
+- `target/release/libsfasta_preload.so`
 
 ## Quick smoke test
 
@@ -40,7 +40,7 @@ printf ">a\nACGT\n" > /tmp/test.fa
 cargo run -p sfasta -- convert /tmp/test.fa > /tmp/test.sfasta
 
 # Run a zlib reader against it via LD_PRELOAD
-LD_PRELOAD=$PWD/target/release/libpreload.so \
+LD_PRELOAD=$PWD/target/release/libsfasta_preload.so \
   <command that uses gzopen/gzread> /tmp/test.sfasta
 ```
 

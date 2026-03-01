@@ -1378,8 +1378,7 @@ pub extern "C" fn munmap(addr: *mut c_void, length: libc::size_t) -> c_int
 mod tests
 {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn detect_sfasta_magic()
@@ -1395,11 +1394,8 @@ mod tests
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time before epoch")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "preload-test-{}-{}",
-            pid,
-            now
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("preload-test-{}-{}", pid, now));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -1455,8 +1451,7 @@ mod tests
         let gz = dir.join("assembly.fna.bgz");
         let sfasta = dir.join("assembly.fna.sfasta");
         fs::write(&sfasta, b"").expect("write sfasta");
-        let resolved =
-            resolve_sfasta_path(gz.to_str().expect("path"), "rb");
+        let resolved = resolve_sfasta_path(gz.to_str().expect("path"), "rb");
         assert_eq!(resolved, sfasta.to_str().expect("path"));
         fs::remove_dir_all(&dir).ok();
     }
