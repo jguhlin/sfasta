@@ -5,7 +5,7 @@ members = [
 	"sfa",
 	"compression", 
 	"sfasta_index",
-	# "preload",
+	"preload",
 ]
 
 [patch.crates-io]

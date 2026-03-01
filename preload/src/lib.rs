@@ -1,4 +1,12 @@
 use mimalloc::MiMalloc;
+use std::{
+    ffi::CStr,
+    io::{self, Read},
+    sync::OnceLock,
+};
+
+use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+use libsfasta::prelude::*;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -6,197 +14,415 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
-use std::io::{Read, Seek};
+#[cfg(unix)]
+use nix::fcntl::{self, PosixFadviseAdvice};
 
-use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+type RawGzFile = *mut c_void;
+type GzOpenFn = unsafe extern "C" fn(*const c_char, *const c_char) -> RawGzFile;
+type GzReadFn = unsafe extern "C" fn(RawGzFile, *mut c_void, c_uint) -> c_int;
+type GzWriteFn =
+    unsafe extern "C" fn(RawGzFile, *const c_void, c_uint) -> c_int;
+type GzCloseFn = unsafe extern "C" fn(RawGzFile) -> c_int;
+type GzSeekFn = unsafe extern "C" fn(RawGzFile, c_long, c_int) -> c_long;
+type UncompressFn = unsafe extern "C" fn(
+    *mut c_uchar,
+    *mut c_ulong,
+    *const c_uchar,
+    c_ulong,
+) -> c_int;
+type ZlibVersionFn = unsafe extern "C" fn() -> *const c_char;
 
-enum FileCompressionType
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GzMode
 {
     Sfasta,
-    Gz,
-    Bz2,
-    Xz,
-    Zstd,
-    Brotli,
-    Lz4,
-    Snappy,
-    Plaintext,
+    Passthrough,
 }
 
-fn get_file_compression_type(
-    mut file: &std::fs::File,
-) -> Result<FileCompressionType, std::io::Error>
+struct SfastaVirtualReader
 {
-    // Read the first few bytes of the file
-    let mut buffer = [0; 8];
-    let bytes_read = file.read(&mut buffer).expect("Read failed");
-    file.rewind().expect("Rewind failed");
+    sfasta: Sfasta<'static>,
+    next_index: usize,
+    total: usize,
+    cursor: usize,
+    buffer: Vec<u8>,
+    exhausted: bool,
+}
 
-    if bytes_read == 0 {
-        // File is empty, return an error
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "File is empty",
-        ));
+impl SfastaVirtualReader
+{
+    fn open(path: &str) -> io::Result<Self>
+    {
+        let mut sfasta = SfastaParser::open(path)
+            .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
+        let total = sfasta.len();
+
+        Ok(Self {
+            sfasta,
+            next_index: 0,
+            total,
+            cursor: 0,
+            buffer: Vec::new(),
+            exhausted: false,
+        })
     }
 
-    // Check for magic numbers
-    if buffer.starts_with(b"SFASTA") {
-        return Ok(FileCompressionType::Sfasta);
-    } else if buffer.starts_with(&[0x1f, 0x8b]) {
-        return Ok(FileCompressionType::Gz);
-    } else if buffer.starts_with(&[0x42, 0x5a]) {
-        return Ok(FileCompressionType::Bz2);
-    } else if buffer.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
-        return Ok(FileCompressionType::Xz);
-    } else if buffer.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        return Ok(FileCompressionType::Zstd);
-    } else if buffer.starts_with(&[0x5d, 0x00, 0x00, 0x80]) {
-        return Ok(FileCompressionType::Brotli);
-    } else if buffer.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        return Ok(FileCompressionType::Lz4);
-    } else if buffer.starts_with(&[0xff, 0x06, 0x00, 0x00, 0x00]) {
-        return Ok(FileCompressionType::Snappy);
-    } else {
-        return Ok(FileCompressionType::Plaintext);
+    fn push_next_record(&mut self) -> io::Result<bool>
+    {
+        if self.exhausted {
+            return Ok(false);
+        }
+
+        while self.next_index < self.total {
+            let idx = self.next_index;
+            self.next_index = self.next_index.saturating_add(1);
+
+            let sequence = match self.sfasta.get_sequence_by_index(idx) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(x) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Error reading sequence #{idx}: {x}"),
+                    ))
+                }
+            };
+
+            let id = sequence
+                .id
+                .unwrap_or_else(|| format!("seq{idx}").into_bytes());
+            self.buffer.extend_from_slice(b">");
+            self.buffer.extend_from_slice(&id);
+
+            if let Some(header) = sequence.header {
+                if !header.is_empty() {
+                    self.buffer.extend_from_slice(b" ");
+                    self.buffer.extend_from_slice(&header);
+                }
+            }
+
+            self.buffer.push(b'\n');
+
+            if let Some(seq) = sequence.sequence {
+                self.buffer.extend_from_slice(&seq);
+                if !seq.ends_with(b"\n") {
+                    self.buffer.push(b'\n');
+                }
+            } else {
+                self.buffer.push(b'\n');
+            }
+
+            return Ok(true);
+        }
+
+        self.exhausted = true;
+        Ok(false)
     }
-}
 
-enum FileType
-{
-    FASTA,
-    FASTQ,
-    SFASTA,
-}
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize>
+    {
+        let mut filled = 0usize;
+        while filled < dst.len() {
+            if self.cursor >= self.buffer.len() {
+                self.buffer.clear();
+                self.cursor = 0;
+                let has_more = self.push_next_record()?;
+                if !has_more {
+                    break;
+                }
+            }
 
-// Read the first few bytes (after decompression, if applicable) to
-// determine the file type
-fn get_file_type(in_buf: &[u8]) -> Result<FileType, std::io::Error>
-{
-    // Check for FASTA
-    if in_buf.starts_with(b">") {
-        return Ok(FileType::FASTA);
-    } else if in_buf.starts_with(b"@") {
-        return Ok(FileType::FASTQ);
-    } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Unknown file type",
-        ));
+            let chunk = &self.buffer[self.cursor..];
+            let n = std::cmp::min(dst.len() - filled, chunk.len());
+            if n == 0 {
+                break;
+            }
+            dst[filled..filled + n].copy_from_slice(&chunk[..n]);
+            filled += n;
+            self.cursor += n;
+        }
+
+        Ok(filled)
     }
 }
 
 pub struct GzFile
 {
-    file_type: FileType,
-    buffer: Vec<u8>,
-    position: usize,
-    is_open: bool,
-    file_handle: std::fs::File,
+    mode: GzMode,
+    passthrough_handle: Option<RawGzFile>,
+    sfasta_reader: Option<SfastaVirtualReader>,
 }
 
 impl GzFile
 {
     pub fn open(path: *const c_char, mode: *const c_char) -> *mut Self
     {
-        // If mode is write, panic as we don't support writing(yet)
-        let mode_str =
-            unsafe { std::ffi::CStr::from_ptr(mode).to_str().unwrap() };
+        let path_str = unsafe { CStr::from_ptr(path).to_string_lossy() };
+        let mode_str = unsafe { CStr::from_ptr(mode).to_string_lossy() };
 
-        if mode_str.contains("w") {
-            unimplemented!("Writing is not supported yet");
-        }
+        // We only intercept read-like calls; writes keep the existing
+        // behavior.
+        let is_read = mode_str.contains('r') && !mode_str.contains('w');
+        let is_sfasta = should_treat_as_sfasta(&path_str);
 
-        // If file ends with ".sfasta" or ".sfa", set file type to SFASTA
-        let path_str =
-            unsafe { std::ffi::CStr::from_ptr(path).to_str().unwrap() };
+        let file = if is_read && is_sfasta {
+            match SfastaVirtualReader::open(&path_str) {
+                Ok(reader) => {
+                    #[cfg(unix)]
+                    {
+                        if let Ok(file) = std::fs::File::open(&*path_str) {
+                            let _ = fadvise_random(&file);
+                        }
+                    }
 
-        // todo if the file is called .gz and does not exist, but .sfasta does
-        // exist, then open the .sfasta file rather than complaining about
-        // file not found
-
-        let file = std::fs::File::open(path_str).expect("File not found");
-
-        let compression_type = match path_str {
-            _ if path_str.ends_with(".sfasta")
-                || path_str.ends_with(".sfa") =>
-            {
-                FileCompressionType::Sfasta
+                    GzFile {
+                        mode: GzMode::Sfasta,
+                        passthrough_handle: None,
+                        sfasta_reader: Some(reader),
+                    }
+                }
+                Err(_) => GzFile::fallback_passthrough(path, mode),
             }
-            _ => {
-                // Determine the compression type
-                get_file_compression_type(&file)
-                    .expect("Unknown compression type")
-            }
+        } else {
+            GzFile::fallback_passthrough(path, mode)
         };
 
-        // File type dependent (sfasta is RA, everything else is sequential)
-        #[cfg(unix)]
-        match compression_type {
-            FileCompressionType::Sfasta => {
-                nix::fcntl::posix_fadvise(
-                    file.as_raw_fd(),
-                    0,
-                    0,
-                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-                )
-                .expect("Fadvise Failed");
-            }
-            _ => {
-                nix::fcntl::posix_fadvise(
-                    file.as_raw_fd(),
-                    0,
-                    0,
-                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
-                )
-                .expect("Fadvise Failed");
-            }
+        Box::into_raw(Box::new(file))
+    }
+
+    fn fallback_passthrough(path: *const c_char, mode: *const c_char) -> Self
+    {
+        let fallback = unsafe { real_gzopen()(path, mode) };
+        GzFile {
+            mode: GzMode::Passthrough,
+            passthrough_handle: Some(fallback),
+            sfasta_reader: None,
         }
-
-        let mut buffer = Vec::new();
-        let mut position = 0;
-        let is_open = true;
-
-        let mut gzfile = GzFile {
-            file_type: FileType::FASTA,
-            buffer,
-            position,
-            is_open,
-            file_handle: file,
-        };
-
-        let gzfile_ptr = Box::into_raw(Box::new(gzfile));
-        gzfile_ptr
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> c_int
     {
-        // Implement your custom read functionality
-        0 // Placeholder
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe {
+                    real_gzread()(
+                        handle,
+                        buf.as_mut_ptr() as _,
+                        buf.len() as c_uint,
+                    )
+                }
+            }
+            GzMode::Sfasta => match self.sfasta_reader.as_mut() {
+                Some(reader) => match reader.read(buf) {
+                    Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
+                    Err(_) => -1,
+                },
+                None => -1,
+            },
+        }
     }
 
     pub fn write(&mut self, buf: &[u8]) -> c_int
     {
-        // Implement your custom write functionality
-        0 // Placeholder
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe {
+                    real_gzwrite()(
+                        handle,
+                        buf.as_ptr() as *const c_void,
+                        buf.len() as c_uint,
+                    )
+                }
+            }
+            GzMode::Sfasta => {
+                // Writing to sfasta-backed virtual streams is intentionally not
+                // supported.
+                -1
+            }
+        }
     }
 
     pub fn close(self) -> c_int
     {
-        // Clean up resources
-        0 // Placeholder
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                if handle.is_null() {
+                    0
+                } else {
+                    unsafe { real_gzclose()(handle) }
+                }
+            }
+            GzMode::Sfasta => 0,
+        }
     }
 }
 
-impl Drop for GzFile
+fn should_treat_as_sfasta(path: &str) -> bool
 {
-    fn drop(&mut self)
-    {
-        // Clean up code here, if needed
+    if path.ends_with(".sfasta") || path.ends_with(".sfa") {
+        return true;
     }
+
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut header = [0u8; 6];
+        if file.read_exact(&mut header).is_ok() {
+            return header == *b"sfasta";
+        }
+    }
+    false
 }
 
-// C API wrappers to be used with LD_PRELOAD or similar mechanisms
+#[cfg(unix)]
+fn fadvise_random(file: &std::fs::File) -> io::Result<()>
+{
+    fcntl::posix_fadvise(
+        file.as_raw_fd(),
+        0,
+        0,
+        PosixFadviseAdvice::POSIX_FADV_RANDOM,
+    )
+    .map(|_| ())
+    .map_err(io::Error::other)
+}
+
+#[cfg(not(unix))]
+fn fadvise_random(_: &std::fs::File) -> io::Result<()>
+{
+    Ok(())
+}
+
+fn resolve_gzopen() -> GzOpenFn
+{
+    static SYMBOL: OnceLock<GzOpenFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzopen\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzopen");
+        }
+        std::mem::transmute::<*mut c_void, GzOpenFn>(sym)
+    })
+}
+
+fn resolve_gzread() -> GzReadFn
+{
+    static SYMBOL: OnceLock<GzReadFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzread\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzread");
+        }
+        std::mem::transmute::<*mut c_void, GzReadFn>(sym)
+    })
+}
+
+fn resolve_gzwrite() -> GzWriteFn
+{
+    static SYMBOL: OnceLock<GzWriteFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzwrite\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzwrite");
+        }
+        std::mem::transmute::<*mut c_void, GzWriteFn>(sym)
+    })
+}
+
+fn resolve_gzclose() -> GzCloseFn
+{
+    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzclose\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzclose");
+        }
+        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+    })
+}
+
+fn resolve_gzseek() -> GzSeekFn
+{
+    static SYMBOL: OnceLock<GzSeekFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzseek\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzseek");
+        }
+        std::mem::transmute::<*mut c_void, GzSeekFn>(sym)
+    })
+}
+
+fn resolve_uncompress() -> UncompressFn
+{
+    static SYMBOL: OnceLock<UncompressFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"uncompress\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol uncompress");
+        }
+        std::mem::transmute::<*mut c_void, UncompressFn>(sym)
+    })
+}
+
+fn resolve_zlib_version() -> ZlibVersionFn
+{
+    static SYMBOL: OnceLock<ZlibVersionFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"zlibVersion\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol zlibVersion");
+        }
+        std::mem::transmute::<*mut c_void, ZlibVersionFn>(sym)
+    })
+}
+
+fn real_gzopen() -> GzOpenFn
+{
+    resolve_gzopen()
+}
+
+fn real_gzread() -> GzReadFn
+{
+    resolve_gzread()
+}
+
+fn real_gzwrite() -> GzWriteFn
+{
+    resolve_gzwrite()
+}
+
+fn real_gzclose() -> GzCloseFn
+{
+    resolve_gzclose()
+}
+
+fn real_gzseek() -> GzSeekFn
+{
+    resolve_gzseek()
+}
+
+fn real_uncompress() -> UncompressFn
+{
+    resolve_uncompress()
+}
+
+fn real_zlib_version() -> ZlibVersionFn
+{
+    resolve_zlib_version()
+}
+
 #[no_mangle]
 pub extern "C" fn gzopen(
     path: *const c_char,
@@ -209,8 +435,8 @@ pub extern "C" fn gzopen(
 #[no_mangle]
 pub extern "C" fn gzread(
     file: *mut GzFile,
-    buf: *mut libc::c_void,
-    len: libc::c_uint,
+    buf: *mut c_void,
+    len: c_uint,
 ) -> c_int
 {
     let gz_file = unsafe { &mut *file };
@@ -222,8 +448,8 @@ pub extern "C" fn gzread(
 #[no_mangle]
 pub extern "C" fn gzwrite(
     file: *mut GzFile,
-    buf: *const libc::c_void,
-    len: libc::c_uint,
+    buf: *const c_void,
+    len: c_uint,
 ) -> c_int
 {
     let gz_file = unsafe { &mut *file };
@@ -235,7 +461,7 @@ pub extern "C" fn gzwrite(
 #[no_mangle]
 pub extern "C" fn gzclose(file: *mut GzFile) -> c_int
 {
-    let gz_file = unsafe { Box::from_raw(file) }; // Take ownership and drop
+    let gz_file = unsafe { Box::from_raw(file) };
     gz_file.close()
 }
 
@@ -246,31 +472,52 @@ pub extern "C" fn gzseek(
     whence: c_int,
 ) -> c_long
 {
-    // Your interposing code here
-}
-
-#[no_mangle]
-pub extern "C" fn zlibVersion() -> *const c_char
-{
-    // Your interposing code here
-    // Return a custom version string
-    let version = "1.3.1-custom-flate2-1.0.29-zlibng-sfasta";
-    version.as_ptr() as *const c_char
+    let gz_file = unsafe { &mut *file };
+    match gz_file.mode {
+        GzMode::Passthrough => {
+            let handle =
+                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
+            unsafe { real_gzseek()(handle, offset, whence) }
+        }
+        GzMode::Sfasta => -1,
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn uncompress(
     dest: *mut c_uchar,
-    destLen: *mut c_ulong,
+    dest_len: *mut c_ulong,
     source: *const c_uchar,
-    sourceLen: c_ulong,
+    source_len: c_ulong,
 ) -> c_int
 {
-    // Your interposing code here
+    unsafe { real_uncompress()(dest, dest_len, source, source_len) }
+}
+
+#[no_mangle]
+pub extern "C" fn zlibVersion() -> *const c_char
+{
+    unsafe { real_zlib_version()() }
+}
+
+#[no_mangle]
+pub extern "C" fn gzopen64(
+    path: *const c_char,
+    mode: *const c_char,
+) -> *mut GzFile
+{
+    GzFile::open(path, mode)
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn detect_sfasta_magic()
+    {
+        assert!(should_treat_as_sfasta("sample.sfasta"));
+        assert!(should_treat_as_sfasta("sample.sfa"));
+    }
 }
