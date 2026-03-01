@@ -922,6 +922,8 @@ fn convert(
         converter.without_index();
     }
 
+    converter.maybe_apply_small_file_heuristics(fs_metadata.len());
+
     let mut in_buf = BufReader::new(buf);
 
     let out_fh = Box::new(std::io::BufWriter::new(output));

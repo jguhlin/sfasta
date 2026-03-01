@@ -40,9 +40,15 @@ pub struct Converter
     dict_samples: u64,
     dict_size: u64,
     compression_profile: CompressionProfile,
+    compression_profile_kind: CompressionProfileKind,
     id_index_chunk_records: usize,
+    id_index_chunk_records_was_set: bool,
     metadata: Option<Metadata>,
 }
+
+const DEFAULT_ID_INDEX_CHUNK_RECORDS: usize = 1_000_000;
+const SMALL_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const SMALL_FILE_ID_INDEX_CHUNK_RECORDS: usize = 10_000_000;
 
 /// Default settings for Converter
 ///
@@ -64,8 +70,10 @@ impl Default for Converter
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
-            id_index_chunk_records: 1_000_000,
-            compression_profile: CompressionProfile::default(),
+            compression_profile: CompressionProfile::preset_default(),
+            compression_profile_kind: CompressionProfileKind::Default,
+            id_index_chunk_records: DEFAULT_ID_INDEX_CHUNK_RECORDS,
+            id_index_chunk_records_was_set: false,
             metadata: None,
         }
     }
@@ -85,24 +93,47 @@ pub(crate) enum IdIndexBuildInput
 
 impl IdIndexBuildInput
 {
-    const ID_INDEX_BRANCH_FACTOR: usize = 256;
-    const ID_INDEX_ORDER: usize = 256;
+    fn sanitize_profile(
+        profile: &IdIndexCompressionProfile,
+    ) -> IdIndexCompressionProfile
+    {
+        let order = if profile.order < 2 { 2 } else { profile.order };
+        let branch_factor = if profile.branch_factor < 2 {
+            2
+        } else {
+            profile.branch_factor
+        };
+        let front_coded_restart = if profile.front_coded_restart < 1 {
+            1
+        } else {
+            profile.front_coded_restart
+        };
+        IdIndexCompressionProfile {
+            compression: profile.compression.clone(),
+            order,
+            branch_factor,
+            front_coded_restart,
+        }
+    }
 
     fn write_id_index_tree<W, I>(
         out: &mut W,
         records: I,
-        compression: &CompressionConfig,
+        profile: &IdIndexCompressionProfile,
     ) -> io::Result<u64>
     where
         I: IntoIterator<Item = (Vec<u8>, u32)>,
         W: Write + Seek,
     {
+        let profile = Self::sanitize_profile(profile);
         let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
-            Self::ID_INDEX_ORDER,
-            Self::ID_INDEX_BRANCH_FACTOR,
+            profile.order,
+            profile.branch_factor,
         )
-        .with_front_coded_string_u32_leaves_with_restart(2)
-        .with_tree_compression(compression.clone());
+        .with_front_coded_string_u32_leaves_with_restart(
+            profile.front_coded_restart,
+        )
+        .with_tree_compression(profile.compression.clone());
         let mut prev_key: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
@@ -125,7 +156,7 @@ impl IdIndexBuildInput
     fn write_to_buffer<W>(
         self,
         mut out: &mut W,
-        compression: &CompressionConfig,
+        profile: &IdIndexCompressionProfile,
     ) -> io::Result<u64>
     where
         W: Write + Seek,
@@ -133,7 +164,7 @@ impl IdIndexBuildInput
         match self {
             IdIndexBuildInput::InMemory(mut entries) => {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
-                Self::write_id_index_tree(out, entries.into_iter(), compression)
+                Self::write_id_index_tree(out, entries.into_iter(), profile)
             }
             IdIndexBuildInput::SortedRuns {
                 run_paths,
@@ -162,12 +193,15 @@ impl IdIndexBuildInput
                     }
                 }
 
+                let profile = Self::sanitize_profile(profile);
                 let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(
-                    Self::ID_INDEX_ORDER,
-                    Self::ID_INDEX_BRANCH_FACTOR,
+                    profile.order,
+                    profile.branch_factor,
                 )
-                .with_front_coded_string_u32_leaves_with_restart(2)
-                .with_tree_compression(compression.clone());
+                .with_front_coded_string_u32_leaves_with_restart(
+                    profile.front_coded_restart,
+                )
+                .with_tree_compression(profile.compression.clone());
                 let mut prev_key: Option<Vec<u8>> = None;
 
                 let write_result = loop {
@@ -522,6 +556,7 @@ impl Converter
         log::info!("Setting compression to {:?} at level {}", ct, level);
         log::info!("Custom compression profiles often perform better...");
         self.compression_profile = CompressionProfile::set_global(ct, level);
+        self.compression_profile_kind = CompressionProfileKind::Custom;
         self
     }
 
@@ -532,6 +567,7 @@ impl Converter
     ) -> &mut Self
     {
         self.compression_profile = profile;
+        self.compression_profile_kind = self.compression_profile.kind();
         self
     }
 
@@ -546,8 +582,20 @@ impl Converter
             max_records > 0,
             "id_index_chunk_records must be greater than 0"
         );
+        self.id_index_chunk_records_was_set = true;
         self.id_index_chunk_records = max_records;
         self
+    }
+
+    pub fn maybe_apply_small_file_heuristics(&mut self, input_bytes: u64)
+    {
+        if self.id_index_chunk_records_was_set {
+            return;
+        }
+
+        if input_bytes <= SMALL_FILE_THRESHOLD_BYTES {
+            self.id_index_chunk_records = SMALL_FILE_ID_INDEX_CHUNK_RECORDS;
+        }
     }
 
     /// Set the metadata for the SFASTA file
@@ -576,6 +624,8 @@ impl Converter
         // Write the version
         write_u64_le(&mut out_fh, sfasta.version)
             .expect("Unable to write sfasta version");
+        write_profile_id(&mut out_fh, self.compression_profile_kind)
+            .expect("Unable to write SFASTA profile id");
 
         let dir: DirectoryOnDisk = sfasta.directory.clone().into();
         write_directory_on_disk(&mut out_fh, &dir)
@@ -1150,7 +1200,7 @@ mod tests
 
         let ids = writer.finish().expect("Unable to finish writer");
         let mut output = Cursor::new(Vec::new());
-        let compression = CompressionProfile::default().id_index;
+        let compression = CompressionProfile::preset_default().id_index;
         let index_pos = ids
             .write_to_buffer(&mut output, &compression)
             .expect("Unable to write sorted id index");
@@ -1195,7 +1245,7 @@ mod tests
 
         let ids = writer.finish().expect("Unable to finalize id index");
         let mut output = Cursor::new(Vec::new());
-        let compression = CompressionProfile::default().id_index;
+        let compression = CompressionProfile::preset_default().id_index;
         let index_pos = ids
             .write_to_buffer(&mut output, &compression)
             .expect("Unable to write sorted id index");
@@ -1277,6 +1327,11 @@ mod tests
         };
         assert_eq!(version, 1);
 
+        let _profile = {
+            read_profile_id(&mut out_buf)
+                .expect("Unable to read SFASTA profile id")
+        };
+
         let _directory = read_directory_on_disk(&mut out_buf).unwrap();
 
         let parameters: Parameters = read_parameters(&mut out_buf).unwrap();
@@ -1286,5 +1341,28 @@ mod tests
         let _metadata: Metadata = read_metadata(&mut out_buf).unwrap();
 
         // TODO: Add more tests
+    }
+
+    #[test]
+    fn test_small_file_heuristic_adjusts_id_index_chunk_records()
+    {
+        let mut converter = Converter::default();
+        assert_eq!(
+            converter.id_index_chunk_records,
+            DEFAULT_ID_INDEX_CHUNK_RECORDS
+        );
+
+        converter
+            .maybe_apply_small_file_heuristics(SMALL_FILE_THRESHOLD_BYTES - 1);
+        assert_eq!(
+            converter.id_index_chunk_records,
+            SMALL_FILE_ID_INDEX_CHUNK_RECORDS
+        );
+
+        let mut converter = Converter::default();
+        converter.with_id_index_chunk_records(222);
+        converter
+            .maybe_apply_small_file_heuristics(SMALL_FILE_THRESHOLD_BYTES - 1);
+        assert_eq!(converter.id_index_chunk_records, 222);
     }
 }

@@ -1,0 +1,2 @@
+command,mean,stddev,median,user,system,min,max
+./target/release/sfa convert /mnt/data/development/AnnoQC/share/refprot/aves/aves_refprot.fasta.gz --threads 14 --blocksize 4096,43.27004328118,0,43.27004328118,208.11028426,31.421926619999997,43.27004328118,43.27004328118

@@ -7,9 +7,9 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
 - [x] Implement Delta and RLE codecs in `compression` crate.
 - [x] Plumb codec support through `CompressionType`, `CompressionConfig`, and codec mappings in reader/writer sites.
 - [x] Add codec-specific defaults by mode (fast vs smallest).
-- [ ] Add optional shared compression-profile section in sfasta header.
+- [x] Add shared compression-profile section in sfasta header.
 - [x] Add B+ page compression as smallest-mode option.
-- [ ] Add small-file conversion profile heuristics.
+- [x] Add small-file conversion profile heuristics.
 - [ ] Add comprehensive compression benchmark/regression tests.
 
 ## 1) Codec Taxonomy (in `compression` crate)
@@ -50,8 +50,8 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
 - [ ] Keep inline extension for per-section overrides only when needed.
 
 ## 5) B+ and Index Geometry Optimizations
-- [ ] Apply profile-tuned `order` / `branch_factor`.
-- [ ] Gate B+ page compression by mode.
+- [x] Apply profile-tuned `order` / `branch_factor` (via per-profile `id_index` config).
+- [x] Gate B+ page compression by mode (via per-profile `id_index.compression`).
 - [ ] Keep fast mode mostly uncompressed for lower lookup overhead.
 
 ## 6) Small-File Profile
@@ -59,4 +59,4 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
   - one-pass index geometry,
   - reduced overhead metadata,
   - avoid unnecessary multi-stage tuning.
-- [ ] Keep same API but add explicit "smallest mode" behavior when file size or record count is low.
+- [x] Keep same API but add small-file heuristic for `id_index_chunk_records` in `Converter`.

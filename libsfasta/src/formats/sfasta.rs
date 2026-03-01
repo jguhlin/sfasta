@@ -103,6 +103,25 @@ where
     Ok(u64::from_le_bytes(value))
 }
 
+pub(crate) fn write_profile_id<W>(
+    out: &mut W,
+    profile: CompressionProfileKind,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    write_u8_le(out, profile.to_u8())
+}
+
+pub(crate) fn read_profile_id<R>(
+    input: &mut R,
+) -> io::Result<CompressionProfileKind>
+where
+    R: Read,
+{
+    Ok(CompressionProfileKind::from_u8(read_u8_le(input)?))
+}
+
 fn write_optional_string<W>(
     out: &mut W,
     value: &Option<String>,
@@ -297,10 +316,6 @@ impl Default for IdIndex
 
 impl IdIndex
 {
-    const ID_INDEX_BRANCH_FACTOR: usize = 256;
-    const ID_INDEX_FRONT_CODED_RESTART: usize = 16;
-    const ID_INDEX_ORDER: usize = 256;
-
     pub fn from_records(entries: Vec<(Vec<u8>, u32)>) -> Self
     {
         Self {
@@ -661,6 +676,7 @@ impl IdIndex
         out: &mut W,
         count: u64,
         records: I,
+        profile: &IdIndexCompressionProfile,
     ) -> Result<u64, &'static str>
     where
         I: Iterator<Item = (Vec<u8>, u32)>,
@@ -676,12 +692,13 @@ impl IdIndex
         records.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(
-            Self::ID_INDEX_ORDER,
-            Self::ID_INDEX_BRANCH_FACTOR,
+            profile.order,
+            profile.branch_factor,
         )
         .with_front_coded_string_u32_leaves_with_restart(
-            Self::ID_INDEX_FRONT_CODED_RESTART,
-        );
+            profile.front_coded_restart,
+        )
+        .with_tree_compression(profile.compression.clone());
         let mut prev: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
@@ -706,12 +723,13 @@ impl IdIndex
         out: &mut W,
         count: u64,
         records: I,
+        profile: &IdIndexCompressionProfile,
     ) -> Result<u64, &'static str>
     where
         I: Iterator<Item = (Vec<u8>, u32)>,
         W: Write + Seek,
     {
-        Self::write_sorted_pairs_bplus(out, count, records)
+        Self::write_sorted_pairs_bplus(out, count, records, profile)
     }
 
     pub fn write_to_buffer<W>(&self, out: &mut W) -> Result<u64, &'static str>
@@ -726,6 +744,7 @@ impl IdIndex
                 out,
                 entries.len() as u64,
                 entries.into_iter(),
+                &IdIndexCompressionProfile::default(),
             ),
             IdIndexStorage::OnDisk { .. } => {
                 Err("Cannot serialize in-memory on-disk index state")
@@ -805,6 +824,7 @@ pub struct Sfasta<'sfa>
     pub version: u64, /* I'm going to regret this, but
                        * 18,446,744,073,709,551,615 versions should be
                        * enough for anybody. */
+    pub compression_profile: CompressionProfileKind,
     pub directory: Directory,
     pub parameters: Option<Parameters>,
     pub metadata: Option<Metadata>,
@@ -823,6 +843,7 @@ impl<'sfa> Default for Sfasta<'sfa>
     {
         Sfasta {
             version: 1,
+            compression_profile: CompressionProfileKind::Default,
             directory: Directory::default(),
             parameters: None,
             metadata: None,
@@ -1591,6 +1612,14 @@ impl<'sfa> SfastaParser<'sfa>
                 return Err(format!("Error reading SFASTA version: {y}"));
             }
         };
+        let compression_profile = match read_profile_id(&mut in_buf) {
+            Ok(x) => x,
+            Err(y) => {
+                return Err(format!(
+                    "Error reading SFASTA compression profile: {y}"
+                ));
+            }
+        };
         if version != SFASTA_FORMAT_VERSION {
             return Result::Err(format!(
                 "Invalid SFASTA Format. File is version {} but this library only supports version 1",
@@ -1611,6 +1640,7 @@ impl<'sfa> SfastaParser<'sfa>
 
         let mut sfasta = Sfasta {
             version,
+            compression_profile,
             parameters: Some(parameters),
             metadata: Some(metadata),
             ..Default::default()
