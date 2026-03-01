@@ -46,6 +46,40 @@ fn style_pb(pb: ProgressBar) -> ProgressBar
     pb
 }
 
+fn warn_incompatible_sfasta_profile(input: &str)
+{
+    let sfasta = match SfastaParser::open(input) {
+        Ok(sfasta) => sfasta,
+        Err(reason) => {
+            log::warn!(
+                "Unable to inspect compression profile for {input}: {reason}"
+            );
+            return;
+        }
+    };
+
+    if sfasta.compression_profile.is_supported() {
+        return;
+    }
+
+    let compatibility = sfasta.compression_profile.compatibility_matrix();
+    log::warn!(
+        "Input file {input} uses a custom/unknown compression profile: {} ({})",
+        sfasta.compression_profile.short_name(),
+        compatibility.description
+    );
+    if !compatibility.id_index_lookup_supported {
+        log::warn!(
+            "  ID index lookup compatibility is not guaranteed for this profile."
+        );
+    }
+    if !compatibility.async_lookup_supported {
+        log::warn!(
+            "  Async index lookup compatibility is not guaranteed for this profile."
+        );
+    }
+}
+
 // TODO: Print out GIT_VERSION in the version text with CLAP (as well
 // as the Cargo.toml version).
 
@@ -424,6 +458,8 @@ fn faidx(input: &str, ids: &Vec<String>, async_mode: bool, threads: usize)
         return;
     }
 
+    warn_incompatible_sfasta_profile(input);
+
     let sfasta_filename = input.to_string();
     let line_length = 60;
     let requested_threads = if threads == 0 { 1 } else { threads };
@@ -604,6 +640,8 @@ fn format_faidx_record(
 // TODO: Line length as an argument
 fn view(input: &str)
 {
+    warn_incompatible_sfasta_profile(input);
+
     let sfasta_filename = input;
 
     let in_buf = File::open(sfasta_filename).expect("Unable to open file");
@@ -687,6 +725,8 @@ fn view(input: &str)
 
 fn list(input: &str)
 {
+    warn_incompatible_sfasta_profile(input);
+
     let sfasta_filename = input;
 
     let in_buf = File::open(sfasta_filename).expect("Unable to open file");

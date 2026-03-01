@@ -36,6 +36,61 @@ impl CompressionProfileKind
             _ => Self::Custom,
         }
     }
+
+    pub const fn compatibility_matrix(self) -> CompressionProfileCompatibility
+    {
+        match self {
+            Self::Default
+            | Self::Fast
+            | Self::Fastest
+            | Self::Small
+            | Self::Smallest
+            | Self::Archive
+            | Self::ArchiveXz => CompressionProfileCompatibility {
+                decode_supported: true,
+                id_index_lookup_supported: true,
+                async_lookup_supported: true,
+                custom_profile: false,
+                description: "Built-in profile",
+            },
+            Self::Custom => CompressionProfileCompatibility {
+                decode_supported: false,
+                id_index_lookup_supported: false,
+                async_lookup_supported: false,
+                custom_profile: true,
+                description: "Custom/unknown profile",
+            },
+        }
+    }
+
+    pub const fn is_supported(self) -> bool
+    {
+        self.compatibility_matrix().decode_supported
+    }
+
+    pub const fn short_name(self) -> &'static str
+    {
+        match self {
+            Self::Default => "default",
+            Self::Fast => "fast",
+            Self::Fastest => "fastest",
+            Self::Small => "small",
+            Self::Smallest => "smallest",
+            Self::Archive => "archive",
+            Self::ArchiveXz => "archive-xz",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionProfileCompatibility
+{
+    pub decode_supported: bool,
+    pub id_index_lookup_supported: bool,
+    pub async_lookup_supported: bool,
+    pub custom_profile: bool,
+    pub description: &'static str,
 }
 
 fn default_id_index_order() -> usize
@@ -309,5 +364,19 @@ mod tests
         assert_ne!(default_profile, CompressionProfile::smallest());
         assert_ne!(default_profile, CompressionProfile::archive());
         assert_ne!(default_profile, CompressionProfile::archive_xz());
+        assert!(CompressionProfileKind::Default.is_supported());
+        assert!(!CompressionProfileKind::Custom.is_supported());
+        assert_eq!(
+            CompressionProfileKind::Default
+                .compatibility_matrix()
+                .description,
+            "Built-in profile"
+        );
+        assert_eq!(
+            CompressionProfileKind::Custom
+                .compatibility_matrix()
+                .description,
+            "Custom/unknown profile"
+        );
     }
 }
