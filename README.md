@@ -80,28 +80,42 @@ sfa --help
 
 ### Legacy interoperability
 
-This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that only know how to read
-`*.fasta.gz`/`*.fa.gz`-style files can read `*.sfasta` files.
+This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that use `zlib`-style `gz*` APIs can read
+`*.sfasta` files via legacy compressed FASTA/FASTQ names (for example `*.fasta.gz`, `*.fa.gz`, `*.fna.gz`, `*.bgz`, `*.fgz`).
 
 Build the shim:
 ```bash
 cargo build -p preload --release
 ```
 
-Use it manually:
+Use it manually (zlib API check):
 ```bash
-LD_PRELOAD=target/release/libsfasta_translator.so \
-  samtools faidx genome.fasta.gz chr1
+cat > /tmp/read_sfasta.c <<'EOF'
+#include <stdio.h>
+#include <zlib.h>
+int main(int argc, char **argv) {
+      gzFile f = gzopen(argv[1], "rb");
+      if (!f) return 1;
+      char b[4096];
+      int n;
+      while ((n = gzread(f, b, sizeof(b))) > 0) fwrite(b, 1, n, stdout);
+      gzclose(f);
+      return 0;
+  }
+  EOF
+  cc -O2 -o /tmp/read_sfasta /tmp/read_sfasta.c -lz
+  LD_PRELOAD=target/release/libsfasta_translator.so /tmp/read_sfasta genome.fasta.gz
 ```
 
 Or use the new `sfa run` entrypoint to avoid exporting `LD_PRELOAD` yourself:
 ```bash
-sfa run -- samtools faidx genome.fasta.gz chr1
-sfa run --preload /path/to/libsfasta_translator.so -- samtools view -H some.bam
+sfa run --preload /path/to/libsfasta_translator.so -- /tmp/read_sfasta genome.fasta.gz
 ```
 
 `sfa run` sets `LD_PRELOAD` for the child process only and keeps it isolated to that command. If `--preload` is not
 provided, `sfa run` attempts to locate `libsfasta_translator.so` automatically (for example `./target/release/libsfasta_translator.so`).
+If your legacy tool opens files through `gzopen*`/`gzread*` family calls, this path substitution is applied;
+if a tool uses another decompression path (e.g. `bgzf_*`), behavior depends on that tool’s runtime stack.
 
 Note: `cargo install sfasta` installs only the `sfa` binary. The preload library is a separate build artifact and
 must be built separately unless you build the workspace from source.
