@@ -3,10 +3,24 @@
 Optional runtime compatibility shim for tools that only know how to read gzipped FASTA/FASTQ.
 
 The crate builds `libpreload.so` and intercepts common zlib entrypoints (`gzopen`,
-`gzopen64`, `gzread`, `gzwrite`, `gzseek`, `gzclose`, `uncompress`, `zlibVersion`).
-For `.sfasta` / `.sfa` paths opened through `gzopen*`, it converts stream output on
-the fly into FASTA text so legacy consumers can process SFASTA files without code
+`gzopen64`, `gzread`, `gzwrite`, `gzseek`, `gztell`, `gzgets`, `gzgetc`,
+`gzputc`, `gzungetc`, `gzeof`, `gzerror`, `gzclearerr`, `gzbuffer`,
+`gzsetparams`, `gzclose`, `gzclose_r`, `gzclose_w`, `gzdopen`, `gzoffset`,
+`uncompress`, `zlibVersion`, `mmap`, `munmap`).
+
+For `.sfasta` / `.sfa` paths opened through `gzopen*`, it converts stream output
+on the fly into FASTA text so legacy consumers can process SFASTA files without code
 changes.
+
+It also supports filename substitution for common compressed FASTA suffixes:
+`.fa.gz`, `.fna.gz`, `.fasta.gz`, `.bgz`, `.fgz`, etc.  
+If a file is opened read-only and the exact filename is missing, preload will try
+`<base>.sfasta` (where `<base>` is the requested filename with only the final
+compression suffix removed). If the `.sfasta` file exists, it is opened directly.
+If the original file exists, it is always preferred.
+
+Read-path behavior for SFASTA is supported; write support continues to passthrough
+to the system `zlib`.
 
 ## Build
 
@@ -30,9 +44,8 @@ LD_PRELOAD=$PWD/target/release/libpreload.so \
   <command that uses gzopen/gzread> /tmp/test.sfasta
 ```
 
-The current implementation is a first pass:
-
 - read-path passthrough for all non-SFASTA inputs
 - read of `.sfasta`/`.sfa` (and magic `sfasta` header) inputs through `libsfasta`
+- mmap and munmap are passthrough to the system `libc`
+- read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
-

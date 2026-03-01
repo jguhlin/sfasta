@@ -1,6 +1,6 @@
 use mimalloc::MiMalloc;
 use std::{
-    ffi::CStr,
+    ffi::{CStr, CString},
     io::{self, Read},
     sync::OnceLock,
 };
@@ -24,6 +24,21 @@ type GzWriteFn =
     unsafe extern "C" fn(RawGzFile, *const c_void, c_uint) -> c_int;
 type GzCloseFn = unsafe extern "C" fn(RawGzFile) -> c_int;
 type GzSeekFn = unsafe extern "C" fn(RawGzFile, c_long, c_int) -> c_long;
+type GzTellFn = unsafe extern "C" fn(RawGzFile) -> c_long;
+type GzRewindFn = unsafe extern "C" fn(RawGzFile) -> c_int;
+type GzOffsetFn = unsafe extern "C" fn(RawGzFile) -> c_long;
+type GzDopenFn = unsafe extern "C" fn(c_int, *const c_char) -> RawGzFile;
+type GzBufferFn = unsafe extern "C" fn(RawGzFile, c_uint) -> c_int;
+type GzSetParamsFn = unsafe extern "C" fn(RawGzFile, c_int, c_int) -> c_int;
+type GzGetsFn =
+    unsafe extern "C" fn(RawGzFile, *mut c_char, c_int) -> *mut c_char;
+type GzPutCFn = unsafe extern "C" fn(RawGzFile, c_int) -> c_int;
+type GzGetCFn = unsafe extern "C" fn(RawGzFile) -> c_int;
+type GzUngetCFn = unsafe extern "C" fn(c_int, RawGzFile) -> c_int;
+type GzEOF = unsafe extern "C" fn(RawGzFile) -> c_int;
+type GzPutsFn = unsafe extern "C" fn(RawGzFile, *const c_char) -> c_int;
+type GzErrorFn = unsafe extern "C" fn(RawGzFile, *mut c_int) -> *const c_char;
+type GzClearErrFn = unsafe extern "C" fn(RawGzFile);
 type UncompressFn = unsafe extern "C" fn(
     *mut c_uchar,
     *mut c_ulong,
@@ -31,6 +46,15 @@ type UncompressFn = unsafe extern "C" fn(
     c_ulong,
 ) -> c_int;
 type ZlibVersionFn = unsafe extern "C" fn() -> *const c_char;
+type MMapFn = unsafe extern "C" fn(
+    *mut c_void,
+    libc::size_t,
+    c_int,
+    c_int,
+    c_int,
+    c_long,
+) -> *mut c_void;
+type MUnmapFn = unsafe extern "C" fn(*mut c_void, libc::size_t) -> c_int;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GzMode
@@ -151,6 +175,7 @@ pub struct GzFile
     mode: GzMode,
     passthrough_handle: Option<RawGzFile>,
     sfasta_reader: Option<SfastaVirtualReader>,
+    pushback: Option<u8>,
 }
 
 impl GzFile
@@ -159,18 +184,19 @@ impl GzFile
     {
         let path_str = unsafe { CStr::from_ptr(path).to_string_lossy() };
         let mode_str = unsafe { CStr::from_ptr(mode).to_string_lossy() };
+        let resolved_path = resolve_sfasta_path(&path_str, &mode_str);
+        let fallback_path = CString::new(resolved_path.clone())
+            .expect("preload: invalid path bytes");
 
-        // We only intercept read-like calls; writes keep the existing
-        // behavior.
-        let is_read = mode_str.contains('r') && !mode_str.contains('w');
-        let is_sfasta = should_treat_as_sfasta(&path_str);
+        let is_read = is_read_mode(&mode_str);
+        let is_sfasta = should_treat_as_sfasta(&resolved_path);
 
         let file = if is_read && is_sfasta {
-            match SfastaVirtualReader::open(&path_str) {
+            match SfastaVirtualReader::open(&resolved_path) {
                 Ok(reader) => {
                     #[cfg(unix)]
                     {
-                        if let Ok(file) = std::fs::File::open(&*path_str) {
+                        if let Ok(file) = std::fs::File::open(&*resolved_path) {
                             let _ = fadvise_random(&file);
                         }
                     }
@@ -179,12 +205,15 @@ impl GzFile
                         mode: GzMode::Sfasta,
                         passthrough_handle: None,
                         sfasta_reader: Some(reader),
+                        pushback: None,
                     }
                 }
-                Err(_) => GzFile::fallback_passthrough(path, mode),
+                Err(_) => {
+                    GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
+                }
             }
         } else {
-            GzFile::fallback_passthrough(path, mode)
+            GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
         };
 
         Box::into_raw(Box::new(file))
@@ -197,30 +226,62 @@ impl GzFile
             mode: GzMode::Passthrough,
             passthrough_handle: Some(fallback),
             sfasta_reader: None,
+            pushback: None,
         }
+    }
+
+    fn read_impl_pass_through(&mut self, buf: &mut [u8]) -> io::Result<usize>
+    {
+        let handle = self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+        let n = if buf.is_empty() {
+            0
+        } else {
+            unsafe {
+                real_gzread()(
+                    handle,
+                    buf.as_mut_ptr() as *mut _,
+                    c_uint::try_from(buf.len()).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "buffer too large",
+                        )
+                    })?,
+                )
+            }
+        };
+
+        if n < 0 {
+            return Err(io::Error::other("gzread failed"));
+        }
+        usize::try_from(n).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "read size overflow")
+        })
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> c_int
     {
         match self.mode {
-            GzMode::Passthrough => {
-                let handle =
-                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe {
-                    real_gzread()(
-                        handle,
-                        buf.as_mut_ptr() as _,
-                        buf.len() as c_uint,
-                    )
+            GzMode::Passthrough => match self.read_impl_pass_through(buf) {
+                Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
+                Err(_) => -1,
+            },
+            GzMode::Sfasta => {
+                if let Some(byte) = self.pushback.take() {
+                    if buf.is_empty() {
+                        return 0;
+                    }
+                    buf[0] = byte;
+                    return 1;
+                }
+
+                match self.sfasta_reader.as_mut() {
+                    Some(reader) => match reader.read(buf) {
+                        Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
+                        Err(_) => -1,
+                    },
+                    None => -1,
                 }
             }
-            GzMode::Sfasta => match self.sfasta_reader.as_mut() {
-                Some(reader) => match reader.read(buf) {
-                    Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
-                    Err(_) => -1,
-                },
-                None => -1,
-            },
         }
     }
 
@@ -234,7 +295,7 @@ impl GzFile
                     real_gzwrite()(
                         handle,
                         buf.as_ptr() as *const c_void,
-                        buf.len() as c_uint,
+                        c_uint::try_from(buf.len()).unwrap_or(c_uint::MAX),
                     )
                 }
             }
@@ -261,6 +322,280 @@ impl GzFile
             GzMode::Sfasta => 0,
         }
     }
+
+    pub fn seek(&mut self, offset: c_long, whence: c_int) -> c_long
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzseek()(handle, offset, whence) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn tell(&mut self) -> c_long
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gztell()(handle) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn rewind(&mut self) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzrewind()(handle) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn gets(&mut self, buf: *mut c_char, len: c_int) -> *mut c_char
+    {
+        if buf.is_null() || len <= 1 {
+            return core::ptr::null_mut();
+        }
+
+        let max_len = match usize::try_from(len) {
+            Ok(v) => v,
+            Err(_) => return core::ptr::null_mut(),
+        };
+
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzgets()(handle, buf, len) }
+            }
+            GzMode::Sfasta => {
+                if max_len == 0 {
+                    return core::ptr::null_mut();
+                }
+
+                let mut count = 0usize;
+                while count + 1 < max_len {
+                    let c = match self.read_one() {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(_) => return core::ptr::null_mut(),
+                    };
+
+                    unsafe {
+                        buf.add(count).write(c as c_char);
+                    }
+                    count += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+
+                if count == 0 {
+                    return core::ptr::null_mut();
+                }
+
+                unsafe {
+                    buf.add(count).write(b'\0' as c_char);
+                }
+                buf
+            }
+        }
+    }
+
+    pub fn putc(&mut self, c: c_int) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzputc()(handle, c) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn puts(&mut self, s: *const c_char) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzputs()(handle, s) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn getc(&mut self) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzgetc()(handle) }
+            }
+            GzMode::Sfasta => match self.read_one() {
+                Ok(Some(v)) => c_int::from(v),
+                Ok(None) => -1,
+                Err(_) => -1,
+            },
+        }
+    }
+
+    pub fn ungetc(&mut self, c: c_int) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzungetc()(c, handle) }
+            }
+            GzMode::Sfasta => {
+                let byte = u8::try_from(c).unwrap_or_default();
+                self.pushback = Some(byte);
+                c
+            }
+        }
+    }
+
+    pub fn eof(&mut self) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                if let Some(handle) = self.passthrough_handle {
+                    unsafe { real_gzeof()(handle) }
+                } else {
+                    1
+                }
+            }
+            GzMode::Sfasta => {
+                if self.pushback.is_some() {
+                    0
+                } else {
+                    match self.read_one() {
+                        Ok(Some(v)) => {
+                            self.pushback = Some(v);
+                            0
+                        }
+                        Ok(None) => 1,
+                        Err(_) => 1,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn error(&mut self, errnum: *mut c_int) -> *const c_char
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                if let Some(handle) = self.passthrough_handle {
+                    unsafe { real_gzerror()(handle, errnum) }
+                } else {
+                    core::ptr::null()
+                }
+            }
+            GzMode::Sfasta => {
+                if !errnum.is_null() {
+                    unsafe {
+                        *errnum = 0;
+                    }
+                }
+                b"\0".as_ptr().cast()
+            }
+        }
+    }
+
+    pub fn clear_err(&mut self)
+    {
+        if let Some(handle) = self.passthrough_handle {
+            unsafe { real_gzclearerr()(handle) };
+        }
+    }
+
+    pub fn setparams(&mut self, level: c_int, strategy: c_int) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzsetparams()(handle, level, strategy) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn buffer(&mut self, size: c_int) -> c_int
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                let size = match c_uint::try_from(size) {
+                    Ok(v) => v,
+                    Err(_) => c_uint::MAX,
+                };
+                let handle =
+                    self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+                unsafe { real_gzbuffer()(handle, size) }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn offset(&self) -> c_long
+    {
+        match self.mode {
+            GzMode::Passthrough => {
+                if let Some(handle) = self.passthrough_handle {
+                    unsafe { real_gzoffset()(handle) }
+                } else {
+                    -1
+                }
+            }
+            GzMode::Sfasta => -1,
+        }
+    }
+
+    pub fn read_one(&mut self) -> io::Result<Option<u8>>
+    {
+        if let Some(byte) = self.pushback.take() {
+            return Ok(Some(byte));
+        }
+
+        match self.mode {
+            GzMode::Passthrough => {
+                let mut one = [0u8; 1];
+                let n = self.read_impl_pass_through(&mut one)?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(one[0]))
+                }
+            }
+            GzMode::Sfasta => {
+                let mut one = [0u8; 1];
+                if let Some(reader) = self.sfasta_reader.as_mut() {
+                    match reader.read(&mut one) {
+                        Ok(0) => Ok(None),
+                        Ok(_) => Ok(Some(one[0])),
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "read failed",
+                        )),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
 }
 
 fn should_treat_as_sfasta(path: &str) -> bool
@@ -276,6 +611,51 @@ fn should_treat_as_sfasta(path: &str) -> bool
         }
     }
     false
+}
+
+fn is_read_mode(mode: &str) -> bool
+{
+    mode.contains('r') && !mode.contains('w')
+}
+
+const COMPRESSED_FASTA_SUFFIXES: &[&str] = &[".fgz", ".bgz", ".gz"];
+
+fn fallback_sfasta_path(path: &str) -> Option<String>
+{
+    let lower = path.to_ascii_lowercase();
+    let mut mapped = None;
+    for suffix in COMPRESSED_FASTA_SUFFIXES {
+        if lower.ends_with(suffix) {
+            let idx = path.len() - suffix.len();
+            mapped = Some(&path[..idx]);
+            break;
+        }
+    }
+
+    let mapped = mapped?;
+    if mapped.is_empty() {
+        return None;
+    }
+
+    let candidate = format!("{}.sfasta", mapped);
+    if std::path::Path::new(&candidate).exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn resolve_sfasta_path(original: &str, mode: &str) -> String
+{
+    if !is_read_mode(mode) {
+        return original.to_string();
+    }
+
+    if std::path::Path::new(original).exists() {
+        return original.to_string();
+    }
+
+    fallback_sfasta_path(original).unwrap_or_else(|| original.to_string())
 }
 
 #[cfg(unix)]
@@ -362,6 +742,238 @@ fn resolve_gzseek() -> GzSeekFn
     })
 }
 
+fn resolve_gztell() -> GzTellFn
+{
+    static SYMBOL: OnceLock<GzTellFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gztell\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gztell");
+        }
+        std::mem::transmute::<*mut c_void, GzTellFn>(sym)
+    })
+}
+
+fn resolve_gzrewind() -> GzRewindFn
+{
+    static SYMBOL: OnceLock<GzRewindFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzrewind\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzrewind");
+        }
+        std::mem::transmute::<*mut c_void, GzRewindFn>(sym)
+    })
+}
+
+fn resolve_gzoffset() -> GzOffsetFn
+{
+    static SYMBOL: OnceLock<GzOffsetFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzoffset\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzoffset");
+        }
+        std::mem::transmute::<*mut c_void, GzOffsetFn>(sym)
+    })
+}
+
+fn resolve_gzdopen() -> GzDopenFn
+{
+    static SYMBOL: OnceLock<GzDopenFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzdopen\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzdopen");
+        }
+        std::mem::transmute::<*mut c_void, GzDopenFn>(sym)
+    })
+}
+
+fn resolve_gzclose_r() -> GzCloseFn
+{
+    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzclose_r\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzclose_r");
+        }
+        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+    })
+}
+
+fn resolve_gzclose_w() -> GzCloseFn
+{
+    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzclose_w\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzclose_w");
+        }
+        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+    })
+}
+
+fn resolve_gzgets() -> GzGetsFn
+{
+    static SYMBOL: OnceLock<GzGetsFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzgets\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzgets");
+        }
+        std::mem::transmute::<*mut c_void, GzGetsFn>(sym)
+    })
+}
+
+fn resolve_gzputc() -> GzPutCFn
+{
+    static SYMBOL: OnceLock<GzPutCFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzputc\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzputc");
+        }
+        std::mem::transmute::<*mut c_void, GzPutCFn>(sym)
+    })
+}
+
+fn resolve_gzgetc() -> GzGetCFn
+{
+    static SYMBOL: OnceLock<GzGetCFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzgetc\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzgetc");
+        }
+        std::mem::transmute::<*mut c_void, GzGetCFn>(sym)
+    })
+}
+
+fn resolve_gzungetc() -> GzUngetCFn
+{
+    static SYMBOL: OnceLock<GzUngetCFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzungetc\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzungetc");
+        }
+        std::mem::transmute::<*mut c_void, GzUngetCFn>(sym)
+    })
+}
+
+fn resolve_gzeof() -> GzEOF
+{
+    static SYMBOL: OnceLock<GzEOF> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"gzeof\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzeof");
+        }
+        std::mem::transmute::<*mut c_void, GzEOF>(sym)
+    })
+}
+
+fn resolve_gzputs() -> GzPutsFn
+{
+    static SYMBOL: OnceLock<GzPutsFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzputs\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzputs");
+        }
+        std::mem::transmute::<*mut c_void, GzPutsFn>(sym)
+    })
+}
+
+fn resolve_gzerror() -> GzErrorFn
+{
+    static SYMBOL: OnceLock<GzErrorFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzerror\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzerror");
+        }
+        std::mem::transmute::<*mut c_void, GzErrorFn>(sym)
+    })
+}
+
+fn resolve_gzclearerr() -> GzClearErrFn
+{
+    static SYMBOL: OnceLock<GzClearErrFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzclearerr\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzclearerr");
+        }
+        std::mem::transmute::<*mut c_void, GzClearErrFn>(sym)
+    })
+}
+
+fn resolve_gzbuffer() -> GzBufferFn
+{
+    static SYMBOL: OnceLock<GzBufferFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzbuffer\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzbuffer");
+        }
+        std::mem::transmute::<*mut c_void, GzBufferFn>(sym)
+    })
+}
+
+fn resolve_gzsetparams() -> GzSetParamsFn
+{
+    static SYMBOL: OnceLock<GzSetParamsFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"gzsetparams\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol gzsetparams");
+        }
+        std::mem::transmute::<*mut c_void, GzSetParamsFn>(sym)
+    })
+}
+
+fn resolve_mmap() -> MMapFn
+{
+    static SYMBOL: OnceLock<MMapFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"mmap\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol mmap");
+        }
+        std::mem::transmute::<*mut c_void, MMapFn>(sym)
+    })
+}
+
+fn resolve_munmap() -> MUnmapFn
+{
+    static SYMBOL: OnceLock<MUnmapFn> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"munmap\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol munmap");
+        }
+        std::mem::transmute::<*mut c_void, MUnmapFn>(sym)
+    })
+}
+
 fn resolve_uncompress() -> UncompressFn
 {
     static SYMBOL: OnceLock<UncompressFn> = OnceLock::new();
@@ -411,6 +1023,96 @@ fn real_gzclose() -> GzCloseFn
 fn real_gzseek() -> GzSeekFn
 {
     resolve_gzseek()
+}
+
+fn real_gztell() -> GzTellFn
+{
+    resolve_gztell()
+}
+
+fn real_gzrewind() -> GzRewindFn
+{
+    resolve_gzrewind()
+}
+
+fn real_gzoffset() -> GzOffsetFn
+{
+    resolve_gzoffset()
+}
+
+fn real_gzdopen() -> GzDopenFn
+{
+    resolve_gzdopen()
+}
+
+fn real_gzclose_r() -> GzCloseFn
+{
+    resolve_gzclose_r()
+}
+
+fn real_gzclose_w() -> GzCloseFn
+{
+    resolve_gzclose_w()
+}
+
+fn real_gzgets() -> GzGetsFn
+{
+    resolve_gzgets()
+}
+
+fn real_gzputc() -> GzPutCFn
+{
+    resolve_gzputc()
+}
+
+fn real_gzgetc() -> GzGetCFn
+{
+    resolve_gzgetc()
+}
+
+fn real_gzungetc() -> GzUngetCFn
+{
+    resolve_gzungetc()
+}
+
+fn real_gzeof() -> GzEOF
+{
+    resolve_gzeof()
+}
+
+fn real_gzputs() -> GzPutsFn
+{
+    resolve_gzputs()
+}
+
+fn real_gzerror() -> GzErrorFn
+{
+    resolve_gzerror()
+}
+
+fn real_gzclearerr() -> GzClearErrFn
+{
+    resolve_gzclearerr()
+}
+
+fn real_gzbuffer() -> GzBufferFn
+{
+    resolve_gzbuffer()
+}
+
+fn real_gzsetparams() -> GzSetParamsFn
+{
+    resolve_gzsetparams()
+}
+
+fn real_mmap() -> MMapFn
+{
+    resolve_mmap()
+}
+
+fn real_munmap() -> MUnmapFn
+{
+    resolve_munmap()
 }
 
 fn real_uncompress() -> UncompressFn
@@ -473,14 +1175,109 @@ pub extern "C" fn gzseek(
 ) -> c_long
 {
     let gz_file = unsafe { &mut *file };
-    match gz_file.mode {
-        GzMode::Passthrough => {
-            let handle =
-                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
-            unsafe { real_gzseek()(handle, offset, whence) }
-        }
-        GzMode::Sfasta => -1,
-    }
+    gz_file.seek(offset, whence)
+}
+
+#[no_mangle]
+pub extern "C" fn gztell(file: *mut GzFile) -> c_long
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.tell()
+}
+
+#[no_mangle]
+pub extern "C" fn gzrewind(file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.rewind()
+}
+
+#[no_mangle]
+pub extern "C" fn gzgets(
+    file: *mut GzFile,
+    buf: *mut c_char,
+    len: c_int,
+) -> *mut c_char
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.gets(buf, len)
+}
+
+#[no_mangle]
+pub extern "C" fn gzputc(file: *mut GzFile, c: c_int) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.putc(c)
+}
+
+#[no_mangle]
+pub extern "C" fn gzputs(file: *mut GzFile, s: *const c_char) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.puts(s)
+}
+
+#[no_mangle]
+pub extern "C" fn gzgetc(file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.getc()
+}
+
+#[no_mangle]
+pub extern "C" fn gzungetc(c: c_int, file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.ungetc(c)
+}
+
+#[no_mangle]
+pub extern "C" fn gzeof(file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.eof()
+}
+
+#[no_mangle]
+pub extern "C" fn gzerror(
+    file: *mut GzFile,
+    errnum: *mut c_int,
+) -> *const c_char
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.error(errnum)
+}
+
+#[no_mangle]
+pub extern "C" fn gzclearerr(file: *mut GzFile)
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.clear_err();
+}
+
+#[no_mangle]
+pub extern "C" fn gzoffset(file: *mut GzFile) -> c_long
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.offset()
+}
+
+#[no_mangle]
+pub extern "C" fn gzbuffer(file: *mut GzFile, size: c_uint) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.buffer(size.try_into().unwrap_or(c_int::MAX))
+}
+
+#[no_mangle]
+pub extern "C" fn gzsetparams(
+    file: *mut GzFile,
+    level: c_int,
+    strategy: c_int,
+) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    gz_file.setparams(level, strategy)
 }
 
 #[no_mangle]
@@ -509,15 +1306,148 @@ pub extern "C" fn gzopen64(
     GzFile::open(path, mode)
 }
 
+#[no_mangle]
+pub extern "C" fn gzdopen(fd: c_int, mode: *const c_char) -> *mut GzFile
+{
+    let handle = unsafe { real_gzdopen()(fd, mode) };
+    if handle.is_null() {
+        return core::ptr::null_mut();
+    }
+
+    let file = GzFile {
+        mode: GzMode::Passthrough,
+        passthrough_handle: Some(handle),
+        sfasta_reader: None,
+        pushback: None,
+    };
+    Box::into_raw(Box::new(file))
+}
+
+#[no_mangle]
+pub extern "C" fn gzclose_r(file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    match gz_file.mode {
+        GzMode::Passthrough => {
+            if let Some(handle) = gz_file.passthrough_handle {
+                unsafe { real_gzclose_r()(handle) }
+            } else {
+                0
+            }
+        }
+        GzMode::Sfasta => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gzclose_w(file: *mut GzFile) -> c_int
+{
+    let gz_file = unsafe { &mut *file };
+    match gz_file.mode {
+        GzMode::Passthrough => {
+            if let Some(handle) = gz_file.passthrough_handle {
+                unsafe { real_gzclose_w()(handle) }
+            } else {
+                0
+            }
+        }
+        GzMode::Sfasta => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mmap(
+    addr: *mut c_void,
+    length: libc::size_t,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: c_long,
+) -> *mut c_void
+{
+    unsafe { real_mmap()(addr, length, prot, flags, fd, offset) }
+}
+
+#[no_mangle]
+pub extern "C" fn munmap(addr: *mut c_void, length: libc::size_t) -> c_int
+{
+    unsafe { real_munmap()(addr, length) }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn detect_sfasta_magic()
     {
         assert!(should_treat_as_sfasta("sample.sfasta"));
         assert!(should_treat_as_sfasta("sample.sfa"));
+    }
+
+    fn mk_temp_dir() -> PathBuf
+    {
+        let pid = std::process::id();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "preload-test-{}-{}",
+            pid,
+            now
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolves_missing_compressed_path_to_sfasta_if_present()
+    {
+        let dir = mk_temp_dir();
+        let gz = dir.join("assembly.fa.gz");
+        let sfasta = dir.join("assembly.fa.sfasta");
+
+        fs::write(&sfasta, b"").expect("write sfasta");
+        let resolved =
+            resolve_sfasta_path(gz.to_str().expect("path"), "r");
+        assert_eq!(resolved, sfasta.to_str().expect("path"));
+
+        fs::write(&gz, b"").expect("write gz");
+        let resolved_existing =
+            resolve_sfasta_path(gz.to_str().expect("path"), "r");
+        assert_eq!(resolved_existing, gz.to_str().expect("path"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn does_not_resolve_non_read_mode()
+    {
+        let dir = mk_temp_dir();
+        let gz = dir.join("assembly.fa.gz");
+        let sfasta = dir.join("assembly.fa.sfasta");
+        fs::write(&sfasta, b"").expect("write sfasta");
+
+        let resolved = resolve_sfasta_path(gz.to_str().expect("path"), "w");
+        assert_eq!(resolved, gz.to_str().expect("path"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolves_bgz_variants_to_sfasta_if_missing()
+    {
+        let dir = mk_temp_dir();
+        let gz = dir.join("assembly.fna.bgz");
+        let sfasta = dir.join("assembly.fna.sfasta");
+        fs::write(&sfasta, b"").expect("write sfasta");
+        let resolved =
+            resolve_sfasta_path(gz.to_str().expect("path"), "rb");
+        assert_eq!(resolved, sfasta.to_str().expect("path"));
+        fs::remove_dir_all(&dir).ok();
     }
 }
