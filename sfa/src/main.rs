@@ -290,7 +290,7 @@ enum Commands
     Run
     {
         /// Optional explicit preload library path (defaults to
-        /// target/release|debug/libsfasta_preload.so when available).
+        /// target/release|debug/libsfasta_translator.so when available).
         #[clap(short, long)]
         preload: Option<String>,
         /// The command to run under LD_PRELOAD.
@@ -540,7 +540,7 @@ fn preload_library_path(custom: Option<String>) -> Result<PathBuf, String>
         .parent()
         .ok_or("Unable to determine executable directory")?;
 
-    let lib_name = "libsfasta_preload.so";
+    let lib_name = "libsfasta_translator.so";
     let mut candidates = vec![exe_dir.join(lib_name)];
     if let Some(parent) = exe_dir.parent() {
         candidates.push(
@@ -566,7 +566,7 @@ fn preload_library_path(custom: Option<String>) -> Result<PathBuf, String>
         .find(|path| path.exists())
         .cloned()
         .ok_or_else(|| {
-            "Could not locate libsfasta_preload.so. Build it with `cargo build -p preload --release` or pass `--preload <path>`."
+            "Could not locate libsfasta_translator.so. Build it with `cargo build -p preload --release` or pass `--preload <path>`."
                 .to_string()
         })
 }

@@ -13,5 +13,5 @@ libsfasta = { path = "../libsfasta" }
 nix = { version = "0.28.0", features = ["fs"] }
 
 [lib]
-name = "sfasta_preload"
+name = "sfasta_translator"
 crate-type = ["cdylib"]
