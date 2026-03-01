@@ -46,23 +46,57 @@ fn style_pb(pb: ProgressBar) -> ProgressBar
     pb
 }
 
-fn warn_incompatible_sfasta_profile(input: &str)
+fn inspect_incompatible_sfasta_profile(
+    input: &str,
+    strict: bool,
+) -> Result<(), String>
 {
     let sfasta = match SfastaParser::open(input) {
         Ok(sfasta) => sfasta,
         Err(reason) => {
-            log::warn!(
+            let msg = format!(
                 "Unable to inspect compression profile for {input}: {reason}"
             );
-            return;
+            if strict {
+                return Err(msg);
+            }
+            log::warn!("{msg}");
+            return Ok(());
         }
     };
 
     if sfasta.compression_profile.is_supported() {
-        return;
+        return Ok(());
     }
 
     let compatibility = sfasta.compression_profile.compatibility_matrix();
+    let msg = format!(
+        "Input file {input} uses a custom/unknown compression profile: {} ({})",
+        sfasta.compression_profile.short_name(),
+        compatibility.description
+    );
+    let mut details = String::new();
+    if !compatibility.id_index_lookup_supported {
+        details.push_str(
+            "  ID index lookup compatibility is not guaranteed for this profile.\n",
+        );
+    }
+    if !compatibility.async_lookup_supported {
+        details.push_str(
+            "  Async index lookup compatibility is not guaranteed for this profile.\n",
+        );
+    }
+
+    let full = if details.is_empty() {
+        msg.clone()
+    } else {
+        format!("{msg}\n{details}")
+    };
+
+    if strict {
+        return Err(full);
+    }
+
     log::warn!(
         "Input file {input} uses a custom/unknown compression profile: {} ({})",
         sfasta.compression_profile.short_name(),
@@ -78,6 +112,8 @@ fn warn_incompatible_sfasta_profile(input: &str)
             "  Async index lookup compatibility is not guaranteed for this profile."
         );
     }
+
+    Ok(())
 }
 
 // TODO: Print out GIT_VERSION in the version text with CLAP (as well
@@ -101,11 +137,17 @@ enum Commands
     /// Adds files to myapp
     View
     {
-        input: String
+        input: String,
+        /// Reject files using unknown compression profiles
+        #[clap(long)]
+        strict: bool,
     },
     List
     {
-        input: String
+        input: String,
+        /// Reject files using unknown compression profiles
+        #[clap(long)]
+        strict: bool,
     },
     Faidx
     {
@@ -115,6 +157,9 @@ enum Commands
         async_mode: bool,
         #[clap(short, long, default_value_t = 1)]
         threads: usize,
+        /// Reject files using unknown compression profiles
+        #[clap(long)]
+        strict: bool,
     },
     Convert
     {
@@ -250,14 +295,15 @@ fn main()
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::View { input } => view(&input),
-        Commands::List { input } => list(&input),
+        Commands::View { input, strict } => view(&input, strict),
+        Commands::List { input, strict } => list(&input, strict),
         Commands::Faidx {
             input,
             ids,
             async_mode,
             threads,
-        } => faidx(&input, &ids, async_mode, threads),
+            strict,
+        } => faidx(&input, &ids, async_mode, threads, strict),
         Commands::Convert {
             input,
             threads,
@@ -452,13 +498,21 @@ fn main()
 }
 
 // TODO: Subsequence support
-fn faidx(input: &str, ids: &Vec<String>, async_mode: bool, threads: usize)
+fn faidx(
+    input: &str,
+    ids: &Vec<String>,
+    async_mode: bool,
+    threads: usize,
+    strict: bool,
+)
 {
     if ids.is_empty() {
         return;
     }
 
-    warn_incompatible_sfasta_profile(input);
+    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
+        panic!("{reason}");
+    }
 
     let sfasta_filename = input.to_string();
     let line_length = 60;
@@ -638,9 +692,11 @@ fn format_faidx_record(
 }
 
 // TODO: Line length as an argument
-fn view(input: &str)
+fn view(input: &str, strict: bool)
 {
-    warn_incompatible_sfasta_profile(input);
+    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
+        panic!("{reason}");
+    }
 
     let sfasta_filename = input;
 
@@ -723,9 +779,11 @@ fn view(input: &str)
     // }
 }
 
-fn list(input: &str)
+fn list(input: &str, strict: bool)
 {
-    warn_incompatible_sfasta_profile(input);
+    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
+        panic!("{reason}");
+    }
 
     let sfasta_filename = input;
 
