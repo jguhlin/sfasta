@@ -1,8 +1,6 @@
-use crate::{
+use crate::index::{
+    compression::{CompressionConfig, CompressionTransform, CompressionType},
     fixed_width::FixedWidthValue,
-    libcompression::{
-        CompressionConfig, CompressionTransform, CompressionType,
-    },
 };
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
@@ -566,8 +564,7 @@ fn read_u64(input: &mut impl Read) -> io::Result<u64>
 #[cfg(test)]
 mod tests
 {
-    use super::*;
-    use crate::fixed_width::OffsetOnly;
+    use super::{super::fixed_width::OffsetOnly, *};
     use std::io::Cursor;
 
     #[test]

@@ -1,12 +1,10 @@
-use crate::{
+use super::{
+    Key, Value,
     codec::{
         encode_front_coded_string_u32,
         encode_front_coded_string_u32_with_restart,
     },
-    libcompression::{
-        CompressionConfig, CompressionTransform, CompressionType,
-    },
-    Key, Value,
+    compression::{CompressionConfig, CompressionTransform, CompressionType},
 };
 use std::{
     cmp::Ordering,
@@ -313,7 +311,7 @@ where
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "leaf level has invalid type",
-                ))
+                ));
             }
         };
 
@@ -784,11 +782,7 @@ where
             .rev()
             .find_map(
                 |(idx, level)| {
-                    if level.is_empty() {
-                        None
-                    } else {
-                        Some(idx)
-                    }
+                    if level.is_empty() { None } else { Some(idx) }
                 },
             )
     }
@@ -1069,7 +1063,7 @@ impl BPlusTreeMeta
 mod tests
 {
     use super::*;
-    use crate::SearchFrame;
+    use crate::index::{SearchFrame, find_front_coded_string_u32_value};
     use std::io::{Cursor, Read, Seek, SeekFrom};
 
     #[test]
@@ -1129,9 +1123,11 @@ mod tests
         let (_, pages) =
             BPlusTreeMeta::decode_from_reader(&mut out, start).unwrap();
 
-        assert!(pages
-            .iter()
-            .any(|page| page.is_leaf && page.front_coded_leaf));
+        assert!(
+            pages
+                .iter()
+                .any(|page| page.is_leaf && page.front_coded_leaf)
+        );
         let leaf = pages.iter().find(|page| page.is_leaf).unwrap();
         assert!(leaf.front_coded_leaf);
 
@@ -1175,8 +1171,7 @@ mod tests
         assert_eq!(bytes[0], 0x46);
 
         let value =
-            crate::find_front_coded_string_u32_value(&bytes[1..], b"chr3")
-                .unwrap();
+            find_front_coded_string_u32_value(&bytes[1..], b"chr3").unwrap();
         assert_eq!(value, Some(30u32));
     }
 }

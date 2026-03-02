@@ -6,7 +6,7 @@
 //!
 //! # Sync usage
 //! ```
-//! # use sfasta_index::search::*;
+//! # use libsfasta::prelude::*;
 //! # use std::io;
 //! let root = SearchFrame::leaf(10, vec![1u64, 3, 7], vec![101u64, 102, 103]);
 //! let mut cursor = SearchCursor::<u64, u64>::new();
@@ -21,7 +21,7 @@
 //!
 //! # Async usage pattern
 //! ```
-//! use sfasta_index::search::*;
+//! use libsfasta::prelude::*;
 //! use std::future::Future;
 //!
 //! # async fn example() {
@@ -41,7 +41,7 @@
 //! # }
 //! # let _ = example();
 //! ```
-use crate::{codec::FrontCodedStringU32PageDecoder, read_u64, Key, Value};
+use super::{Key, Value, codec::FrontCodedStringU32PageDecoder, read_u64};
 use std::{future::Future, io};
 
 /// Asynchronous, I/O-agnostic search helper built on
@@ -73,7 +73,7 @@ where
             SearchState::Found(value) => return Ok(Some(value)),
             SearchState::NotFound => return Ok(None),
             SearchState::Error(err) => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, err))
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
             }
         };
     }
@@ -254,7 +254,7 @@ where
 impl SearchFrame<Vec<u8>, u32>
 {
     pub fn from_front_coded_leaf(page_id: u64, bytes: &[u8])
-        -> io::Result<Self>
+    -> io::Result<Self>
     {
         if bytes.first().copied() != Some(0x46) {
             return Err(io::Error::new(
@@ -305,7 +305,7 @@ impl<K, V> SearchCursor<K, V>
     }
 
     pub fn start_search(&mut self, target: K, root_page: u64)
-        -> SearchState<V>
+    -> SearchState<V>
     {
         self.target = Some(target);
         self.next_page = Some(root_page);
@@ -412,8 +412,7 @@ impl<K, V> SearchCursor<K, V>
 #[cfg(test)]
 mod tests
 {
-    use super::*;
-    use crate::codec::encode_front_coded_string_u32;
+    use super::super::{codec::encode_front_coded_string_u32, *};
     use futures::executor::block_on;
 
     #[test]

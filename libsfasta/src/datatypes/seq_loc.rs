@@ -11,7 +11,7 @@
 //!
 //! SeqLocs are pointed to from the sequence ID index (u32 ordinal ->
 //! SeqLoc offset). The index now stores offsets via fixed-width
-//! `sfasta_index::paged_array`.
+//! `libsfasta::index::paged_array`.
 
 // Stored as a row, as we will often need to decode everything
 
@@ -28,10 +28,12 @@ use std::{
     ops::Range,
 };
 
-use crate::libcompression::*;
-use sfasta_index::{
-    fixed_width::{BlockLocator, OffsetOnly},
-    paged_array::{PagedArray, PagedArrayBuilder},
+use crate::{
+    index::{
+        fixed_width::{BlockLocator, OffsetOnly},
+        paged_array::{PagedArray, PagedArrayBuilder},
+    },
+    libcompression::*,
 };
 
 // So each SeqLoc is:

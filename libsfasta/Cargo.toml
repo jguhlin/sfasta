@@ -21,7 +21,6 @@ name = "libsfasta"
 path = "src/lib.rs"
 
 [dependencies]
-sfasta_index = { path = "../sfasta_index", version = "0.0.1" }
 rand = "0.9"
 rand_core = "0.9"
 rand_chacha = "0.9"
@@ -33,10 +32,21 @@ bincode = { version = "2.0.0-rc.3" } #, features = ["serde"] }
 bytelines = { version = "2.5", default-features = false }
 simdutf8 = {version = "0.1.4", features = ["aarch64_neon"] }
 itertools = "0.14"
+sorted-vec = "0.8.3"
+stream-vbyte = "0.4.1"
 needletail = { version = "0.6.1", default-features = false, features = ["bzip2", "flate2", "zstd"] }
 
-bumpalo = "3.16"
+bumpalo = { version = "3.15.4", features = ["boxed", "collections"] }
 flume = "0.11.0"
+liblzma = "0.3.6"
+lz4_flex = "0.11.3"
+brotli = "8.0.0"
+snap = "1.1.1"
+bzip2 = { version = "0.5.0", features = ["static"] }
+binout = "0.3"
+rayon = "1.10.0"
+num = { version = "0.4.1", features = ["alloc", "libm"] }
+pulp = "0.21"
 
 # getrandom = { version = "0.2.10", features = ["js"] }
 # bumpalo = "3.13.0"
@@ -54,19 +64,22 @@ serde = { version = "1.0.199", features = ["derive", "serde_derive"] }
 
 [features]
 default = ["openzl"]
-openzl = ["sfasta_index/openzl"]
+openzl = ["dep:rust-openzl", "dep:rust-openzl-sys"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 flate2 = { version = "1.0.28", features = ["rust_backend"], default-features = true }
 zstd = { version = "0.13.1", features = ["wasm"] }
+rust-openzl = { version = "0.1.0", optional = true }
+rust-openzl-sys = { version = "0.1.0", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Comment flate2 out for testing wasm build
 flate2 = {version = "1.0.28", features = ["zlib-ng"], default-features = false}
-pulp = "0.21"
 zstd = { version = "0.13" }
 # syncmers = "0.1.5"
+rust-openzl = { version = "0.1.0", optional = true }
+rust-openzl-sys = { version = "0.1.0", optional = true }
 
 [dev-dependencies]
 criterion = "0.5.1"

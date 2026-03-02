@@ -6,8 +6,8 @@ use std::{
     ffi::CStr,
     io::{self, Read, Write},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     thread::JoinHandle,
@@ -113,7 +113,7 @@ impl CompressionTransform
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "unknown compression transform (legacy pack-RLE transforms removed)",
-                ))
+                ));
             }
         })
     }
@@ -883,7 +883,9 @@ impl CompressionConfig
             }
             CompressionType::LZ4 => Ok(compress_prepend_size(&transformed)),
             CompressionType::NONE => {
-                log::debug!("Compress called for none, which involes copying bytes. Prefer not to use it!");
+                log::debug!(
+                    "Compress called for none, which involes copying bytes. Prefer not to use it!"
+                );
                 Ok(transformed.to_vec())
             }
             CompressionType::BROTLI => {
@@ -975,7 +977,9 @@ impl CompressionConfig
                 Ok(decompress_size_prepended(bytes).unwrap())
             }
             CompressionType::NONE => {
-                log::debug!("Decompress called for none, which involes copying bytes. Prefer not to use it!");
+                log::debug!(
+                    "Decompress called for none, which involes copying bytes. Prefer not to use it!"
+                );
                 Ok(bytes.to_vec())
             }
             CompressionType::BROTLI => {
@@ -1100,12 +1104,6 @@ pub fn zstd_encoder(
     };
     encoder.include_checksum(false).unwrap();
     encoder
-        .include_magicbytes(false)
-        .expect("Unable to set ZSTD MagicBytes");
-    encoder
-        .include_contentsize(false)
-        .expect("Unable to set ZSTD Content Size Flag");
-    encoder
         .long_distance_matching(true)
         .expect("Unable to set long_distance_matching");
     encoder.window_log(31).expect("Unable to set window_log");
@@ -1130,10 +1128,6 @@ pub fn zstd_decompressor<'a>(
         zstd::bulk::Decompressor::new()
     }
     .unwrap();
-
-    zstd_decompressor
-        .include_magicbytes(false)
-        .expect("Failed to set magicbytes");
 
     // zstd_decompressor.window_log_max(31);
 

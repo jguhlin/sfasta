@@ -2,7 +2,6 @@ pub mod build;
 pub mod codec;
 pub mod compression;
 pub mod fixed_width;
-pub mod libcompression;
 pub mod paged_array;
 pub mod search;
 use std::io;
@@ -122,11 +121,12 @@ pub use build::{
     BPlusPageMeta, BPlusTreeBuilder, BPlusTreeMeta, DuplicatePolicy,
 };
 pub use codec::{
-    encode_front_coded_string_u32, encode_front_coded_string_u32_with_restart,
-    find_front_coded_string_u32_value, FrontCodedStringU32PageDecoder,
+    FrontCodedStringU32PageDecoder, encode_front_coded_string_u32,
+    encode_front_coded_string_u32_with_restart,
+    find_front_coded_string_u32_value,
 };
 pub use compression::*;
-pub use search::{search_with_loader, SearchCursor, SearchFrame, SearchState};
+pub use search::{SearchCursor, SearchFrame, SearchState, search_with_loader};
 
 pub(crate) fn read_u32(
     bytes: &[u8],

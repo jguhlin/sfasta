@@ -19,7 +19,6 @@ use std::{
 };
 
 use crate::{datatypes::*, formats::*, libcompression::*};
-use sfasta_index::BPlusTreeBuilder;
 use std::cmp::Reverse;
 
 /// Main conversion struct
@@ -1210,11 +1209,9 @@ mod tests
         cursor
             .seek(SeekFrom::Start(index_pos))
             .expect("seek to index");
-        let (meta, pages) = sfasta_index::BPlusTreeMeta::decode_from_reader(
-            &mut cursor,
-            index_pos,
-        )
-        .expect("decode meta");
+        let (meta, pages) =
+            BPlusTreeMeta::decode_from_reader(&mut cursor, index_pos)
+                .expect("decode meta");
         let _root = pages
             .iter()
             .find(|page| page.page_id == meta.root_page)

@@ -11,10 +11,13 @@ use std::{
 use crossbeam::utils::Backoff;
 
 use super::Builder;
-use crate::{datatypes::Loc, libcompression::*};
-use sfasta_index::{
-    fixed_width::OffsetOnly,
-    paged_array::{PagedArray, PagedArrayBuilder},
+use crate::{
+    datatypes::Loc,
+    index::{
+        fixed_width::OffsetOnly,
+        paged_array::{PagedArray, PagedArrayBuilder},
+    },
+    libcompression::*,
 };
 
 #[inline]

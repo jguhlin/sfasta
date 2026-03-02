@@ -1,1 +1,1 @@
-pub use sfasta_index::*;
+pub use crate::index::*;

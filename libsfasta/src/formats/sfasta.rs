@@ -388,19 +388,20 @@ impl IdIndex
 
         let mut cached_frames: HashMap<
             u64,
-            sfasta_index::SearchFrame<Vec<u8>, u32>,
+            crate::libcompression::SearchFrame<Vec<u8>, u32>,
         > = HashMap::new();
 
         let mut results = Vec::with_capacity(keys.len());
 
         for key in keys {
             let target = key.as_bytes().to_vec();
-            let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
+            let mut cursor =
+                crate::libcompression::SearchCursor::<Vec<u8>, u32>::new();
             let mut state = cursor.start_search(target.clone(), *root_page);
 
             loop {
                 match state {
-                    sfasta_index::SearchState::NeedPage(page_id) => {
+                    crate::libcompression::SearchState::NeedPage(page_id) => {
                         if let Some(frame) = cached_frames.get(&page_id) {
                             state = cursor.resume(frame.clone());
                             continue;
@@ -413,7 +414,8 @@ impl IdIndex
                             .ok()
                             .and_then(|idx| pages.get(idx))
                         else {
-                            state = sfasta_index::SearchState::NotFound;
+                            state =
+                                crate::libcompression::SearchState::NotFound;
                             continue;
                         };
 
@@ -423,7 +425,8 @@ impl IdIndex
                             .and_then(|_| input.read_exact(&mut bytes))
                             .is_err()
                         {
-                            state = sfasta_index::SearchState::NotFound;
+                            state =
+                                crate::libcompression::SearchState::NotFound;
                             continue;
                         }
 
@@ -433,7 +436,7 @@ impl IdIndex
                                     Ok(decompressed) => decompressed,
                                     Err(_) => {
                                         state =
-                                            sfasta_index::SearchState::NotFound;
+                                            crate::libcompression::SearchState::NotFound;
                                         continue;
                                     }
                                 }
@@ -443,23 +446,23 @@ impl IdIndex
 
                         if page_meta.is_leaf && page_meta.front_coded_leaf {
                             if bytes.first().copied() != Some(0x46) {
-                                state = sfasta_index::SearchState::NotFound;
+                                state = crate::libcompression::SearchState::NotFound;
                                 continue;
                             }
 
-                            match sfasta_index::find_front_coded_string_u32_value(
+                            match crate::libcompression::find_front_coded_string_u32_value(
                                 &bytes[1..],
                                 &target,
                             ) {
                                 Ok(Some(value)) => {
                                     state =
-                                        sfasta_index::SearchState::Found(value);
+                                        crate::libcompression::SearchState::Found(value);
                                 }
                                 Ok(None) => {
-                                    state = sfasta_index::SearchState::NotFound;
+                                    state = crate::libcompression::SearchState::NotFound;
                                 }
                                 Err(_) => {
-                                    state = sfasta_index::SearchState::NotFound;
+                                    state = crate::libcompression::SearchState::NotFound;
                                 }
                             }
                             continue;
@@ -471,27 +474,28 @@ impl IdIndex
                             page_meta.front_coded_leaf,
                             &bytes,
                         ) else {
-                            state = sfasta_index::SearchState::NotFound;
+                            state =
+                                crate::libcompression::SearchState::NotFound;
                             continue;
                         };
                         cached_frames.insert(page_id, frame.clone());
                         state = cursor.resume(frame);
                     }
-                    sfasta_index::SearchState::Found(_) => {
+                    crate::libcompression::SearchState::Found(_) => {
                         break;
                     }
-                    sfasta_index::SearchState::NotFound => {
+                    crate::libcompression::SearchState::NotFound => {
                         break;
                     }
-                    sfasta_index::SearchState::Error(_) => {
-                        state = sfasta_index::SearchState::NotFound;
+                    crate::libcompression::SearchState::Error(_) => {
+                        state = crate::libcompression::SearchState::NotFound;
                         break;
                     }
                 }
             }
 
             let found = match state {
-                sfasta_index::SearchState::Found(value) => Some(value),
+                crate::libcompression::SearchState::Found(value) => Some(value),
                 _ => None,
             };
 
@@ -542,19 +546,20 @@ impl IdIndex
 
         let mut cached_frames: HashMap<
             u64,
-            sfasta_index::SearchFrame<Vec<u8>, u32>,
+            crate::libcompression::SearchFrame<Vec<u8>, u32>,
         > = HashMap::new();
 
         let mut results = Vec::with_capacity(keys.len());
 
         for key in keys {
             let target = key.as_bytes().to_vec();
-            let mut cursor = sfasta_index::SearchCursor::<Vec<u8>, u32>::new();
+            let mut cursor =
+                crate::libcompression::SearchCursor::<Vec<u8>, u32>::new();
             let mut state = cursor.start_search(target.clone(), *root_page);
 
             loop {
                 match state {
-                    sfasta_index::SearchState::NeedPage(page_id) => {
+                    crate::libcompression::SearchState::NeedPage(page_id) => {
                         if let Some(frame) = cached_frames.get(&page_id) {
                             state = cursor.resume(frame.clone());
                             continue;
@@ -567,52 +572,53 @@ impl IdIndex
                             .ok()
                             .and_then(|idx| pages.get(idx))
                         else {
-                            state = sfasta_index::SearchState::NotFound;
+                            state =
+                                crate::libcompression::SearchState::NotFound;
                             continue;
                         };
 
                         let bytes = match fetch_page(page_id).await {
                             Ok(bytes) => bytes,
                             Err(_) => {
-                                state = sfasta_index::SearchState::NotFound;
+                                state = crate::libcompression::SearchState::NotFound;
                                 continue;
                             }
                         };
 
                         let bytes: Vec<u8> = match &page_meta.tree_compression {
-                            Some(compression) => match compression
-                                .decompress(&bytes)
-                            {
-                                Ok(decompressed) => decompressed,
-                                Err(_) => {
-                                    state = sfasta_index::SearchState::NotFound;
-                                    continue;
+                            Some(compression) => {
+                                match compression.decompress(&bytes) {
+                                    Ok(decompressed) => decompressed,
+                                    Err(_) => {
+                                        state = crate::libcompression::SearchState::NotFound;
+                                        continue;
+                                    }
                                 }
-                            },
+                            }
                             None => bytes,
                         };
 
                         if page_meta.is_leaf && page_meta.front_coded_leaf {
                             if bytes.first().copied() != Some(0x46) {
-                                state = sfasta_index::SearchState::NotFound;
+                                state = crate::libcompression::SearchState::NotFound;
                                 continue;
                             }
 
-                            match sfasta_index::find_front_coded_string_u32_value(
+                            match crate::libcompression::find_front_coded_string_u32_value(
                                 &bytes[1..],
                                 &target,
                             ) {
                                 Ok(Some(value)) => {
                                     state =
-                                        sfasta_index::SearchState::Found(value);
+                                        crate::libcompression::SearchState::Found(value);
                                 }
                                 Ok(None) => {
                                     state =
-                                        sfasta_index::SearchState::NotFound;
+                                        crate::libcompression::SearchState::NotFound;
                                 }
                                 Err(_) => {
                                     state =
-                                        sfasta_index::SearchState::NotFound;
+                                        crate::libcompression::SearchState::NotFound;
                                 }
                             }
                             continue;
@@ -624,27 +630,28 @@ impl IdIndex
                             page_meta.front_coded_leaf,
                             &bytes,
                         ) else {
-                            state = sfasta_index::SearchState::NotFound;
+                            state =
+                                crate::libcompression::SearchState::NotFound;
                             continue;
                         };
                         cached_frames.insert(page_id, frame.clone());
                         state = cursor.resume(frame);
                     }
-                    sfasta_index::SearchState::Found(_) => {
+                    crate::libcompression::SearchState::Found(_) => {
                         break;
                     }
-                    sfasta_index::SearchState::NotFound => {
+                    crate::libcompression::SearchState::NotFound => {
                         break;
                     }
-                    sfasta_index::SearchState::Error(_) => {
-                        state = sfasta_index::SearchState::NotFound;
+                    crate::libcompression::SearchState::Error(_) => {
+                        state = crate::libcompression::SearchState::NotFound;
                         break;
                     }
                 }
             }
 
             let found = match state {
-                sfasta_index::SearchState::Found(value) => Some(value),
+                crate::libcompression::SearchState::Found(value) => Some(value),
                 _ => None,
             };
 
@@ -659,17 +666,19 @@ impl IdIndex
         is_leaf_hint: bool,
         front_coded_leaf: bool,
         bytes: &[u8],
-    ) -> io::Result<sfasta_index::SearchFrame<Vec<u8>, u32>>
+    ) -> io::Result<crate::libcompression::SearchFrame<Vec<u8>, u32>>
     {
         if is_leaf_hint {
             if front_coded_leaf {
-                return sfasta_index::SearchFrame::from_front_coded_leaf(
+                return crate::libcompression::SearchFrame::from_front_coded_leaf(
                     page_id, bytes,
                 );
             }
-            return sfasta_index::SearchFrame::from_leaf_page(page_id, bytes);
+            return crate::libcompression::SearchFrame::from_leaf_page(
+                page_id, bytes,
+            );
         }
-        sfasta_index::SearchFrame::from_internal_page(page_id, bytes)
+        crate::libcompression::SearchFrame::from_internal_page(page_id, bytes)
     }
 
     fn write_sorted_pairs_bplus<I, W>(
@@ -691,14 +700,15 @@ impl IdIndex
 
         records.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut builder = sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(
-            profile.order,
-            profile.branch_factor,
-        )
-        .with_front_coded_string_u32_leaves_with_restart(
-            profile.front_coded_restart,
-        )
-        .with_tree_compression(profile.compression.clone());
+        let mut builder =
+            crate::libcompression::BPlusTreeBuilder::<Vec<u8>, u32>::new(
+                profile.order,
+                profile.branch_factor,
+            )
+            .with_front_coded_string_u32_leaves_with_restart(
+                profile.front_coded_restart,
+            )
+            .with_tree_compression(profile.compression.clone());
         let mut prev: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
@@ -766,7 +776,7 @@ impl IdIndex
 
         if u32::from_le_bytes(magic) == BPLUS_MAGIC_U32 {
             let (meta, pages) =
-                sfasta_index::BPlusTreeMeta::decode_from_reader(
+                crate::libcompression::BPlusTreeMeta::decode_from_reader(
                     &mut in_buf,
                     pos,
                 )
@@ -2429,7 +2439,9 @@ mod tests
     {
         let mut out = Cursor::new(Vec::new());
         let mut builder =
-            sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
+            crate::libcompression::BPlusTreeBuilder::<Vec<u8>, u32>::new(
+                256, 256,
+            );
         builder
             .append_sorted(b"bar".to_vec(), 7)
             .expect("Unable to write B+ leaf");
@@ -2474,7 +2486,9 @@ mod tests
     {
         let mut out = Cursor::new(Vec::new());
         let mut builder =
-            sfasta_index::BPlusTreeBuilder::<Vec<u8>, u32>::new(256, 256);
+            crate::libcompression::BPlusTreeBuilder::<Vec<u8>, u32>::new(
+                256, 256,
+            );
         builder
             .append_sorted(b"bar".to_vec(), 7)
             .expect("Unable to write B+ leaf");
