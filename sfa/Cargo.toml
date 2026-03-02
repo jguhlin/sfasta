@@ -20,8 +20,8 @@ name = "sfa"
 path = "src/main.rs"
 
 [dependencies]
-libsfasta = { path = "../libsfasta" }
-compression = { path = "../compression"}
+libsfasta = { path = "../libsfasta", version = "*" }
+compression = { path = "../compression", version = "*" }
 
 crossbeam = "0.8.4"
 sigpipe = "0.1.3"

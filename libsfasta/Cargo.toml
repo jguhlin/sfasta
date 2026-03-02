@@ -21,8 +21,8 @@ name = "libsfasta"
 path = "src/lib.rs"
 
 [dependencies]
-sfasta_index = { path = "../sfasta_index" }
-compression = { path = "../compression"}
+sfasta_index = { path = "../sfasta_index", version = "*" }
+compression = { path = "../compression", version = "*" }
 rand = "0.9"
 rand_core = "0.9"
 rand_chacha = "0.9"
