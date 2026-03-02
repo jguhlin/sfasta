@@ -857,7 +857,8 @@ impl CompressionConfig
     }
 
     /// Currently used by index/store block compression paths.
-    /// NOTE: transform/compression behavior is validated by caller contracts.
+    /// NOTE: transform/compression behavior is validated by caller
+    /// contracts.
     pub fn compress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
         let transformed = self.pre_compression_transform.apply(bytes)?;
@@ -1041,6 +1042,75 @@ impl CompressionConfig
     }
 }
 
+pub(crate) fn write_compression_config<W>(
+    out: &mut W,
+    config: &CompressionConfig,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    out.write_all(&[config.compression_type.code()])?;
+    out.write_all(&config.compression_level.to_le_bytes())?;
+    out.write_all(&[config.pre_compression_transform.code()])?;
+
+    let dict_len = u32::try_from(
+        config
+            .compression_dict
+            .as_ref()
+            .map_or(0, |dict| dict.len()),
+    )
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "compression dictionary too large for u32",
+        )
+    })?;
+    out.write_all(&dict_len.to_le_bytes())?;
+    if let Some(dict) = &config.compression_dict {
+        out.write_all(dict)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_compression_config<R>(
+    input: &mut R,
+) -> io::Result<CompressionConfig>
+where
+    R: Read,
+{
+    let mut code = [0u8; 1];
+    input.read_exact(&mut code)?;
+    let compression_type =
+        CompressionType::from_code(code[0]).map_err(|err| err)?;
+    let mut level = [0u8; 1];
+    input.read_exact(&mut level)?;
+    let compression_level = i8::from_le_bytes(level);
+    input.read_exact(&mut code)?;
+    let pre_compression_transform =
+        CompressionTransform::from_code(code[0]).map_err(|err| err)?;
+    let compression_dict_len = {
+        let mut len = [0u8; 4];
+        input.read_exact(&mut len)?;
+        u32::from_le_bytes(len) as usize
+    };
+
+    let mut compression_dict = vec![0u8; compression_dict_len];
+    if compression_dict_len > 0 {
+        input.read_exact(&mut compression_dict)?;
+    }
+
+    Ok(CompressionConfig {
+        compression_type,
+        compression_level,
+        pre_compression_transform,
+        compression_dict: if compression_dict.is_empty() {
+            None
+        } else {
+            Some(compression_dict)
+        },
+    })
+}
+
 impl CompressionType
 {
     pub const fn default_compression_level(&self) -> i8
@@ -1122,7 +1192,7 @@ pub fn zstd_decompressor<'a>(
     dict: Option<&[u8]>,
 ) -> zstd::bulk::Decompressor<'a>
 {
-    let mut zstd_decompressor = if let Some(dict) = dict {
+    let zstd_decompressor = if let Some(dict) = dict {
         zstd::bulk::Decompressor::with_dictionary(dict)
     } else {
         zstd::bulk::Decompressor::new()

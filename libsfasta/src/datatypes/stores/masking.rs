@@ -1,7 +1,8 @@
 // NOTE: I've spent lots of time converting this to bitvec so that
 // bool would be 1bit instead of 8bits (1 bytes) Compressed, this
 // saves < 1Mbp on a 2.3Gbp uncompressed FASTA file... and triple the
-// length in time for masking. NOTE: Stream vbytes was considered here.
+// length in time for masking. NOTE: Stream vbytes was considered
+// here.
 use std::{
     io::{BufRead, Read, Seek, Write},
     sync::Arc,
@@ -91,6 +92,21 @@ impl MaskingStoreBuilder
         self.inner.write_header(pos, &mut out_buf);
     }
 
+    pub fn write_header_with_profile_id<W>(
+        &mut self,
+        pos: u64,
+        mut out_buf: &mut W,
+        profile_id: u8,
+    ) where
+        W: Write + Seek,
+    {
+        self.inner.write_header_with_profile_id(
+            pos,
+            &mut out_buf,
+            Some(profile_id),
+        );
+    }
+
     pub fn write_block_locations<W>(
         &mut self,
         mut out_buf: W,
@@ -163,7 +179,26 @@ impl Masking
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
-        let inner = BytesBlockStore::from_buffer(&mut in_buf, starting_pos)?;
+        Self::from_buffer_with_compression_config(
+            &mut in_buf,
+            starting_pos,
+            None,
+        )
+    }
+
+    pub fn from_buffer_with_compression_config<R>(
+        mut in_buf: &mut R,
+        starting_pos: u64,
+        stream_compression: Option<&CompressionConfig>,
+    ) -> Result<Self, String>
+    where
+        R: Read + Seek + Send + Sync + BufRead,
+    {
+        let inner = BytesBlockStore::from_buffer_with_compression_config(
+            &mut in_buf,
+            starting_pos,
+            stream_compression,
+        )?;
         Ok(Masking { inner })
     }
 

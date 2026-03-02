@@ -20,7 +20,8 @@
 // SeqLoc stores Locs, which are (u32, u32, u32) (block, start, len)
 // as struct Loc
 
-// NOTE: get_seqloc_by_index optimization remains a future enhancement.
+// NOTE: get_seqloc_by_index optimization remains a future
+// enhancement.
 
 use std::{
     io::{BufRead, Read, Seek, SeekFrom, Write},
@@ -40,7 +41,8 @@ use crate::{
 // type Then the Locs are stored in a Vec<Loc>
 // So masking Locs are found as locs[sequence..sequence+masking]
 // Compressed version is simply Vec<u8> of all the Locs
-// NOTE: Base modification fields are reserved for future stream types.
+// NOTE: Base modification fields are reserved for future stream
+// types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeqLoc
 {
@@ -437,8 +439,8 @@ fn decode_seqloc(
 }
 
 // NOTE: SeqLocsStoreBuilder can be extended with targeted tests.
-// NOTE: For very large data sets, pre-emptive in-memory compression may
-// be added in the future.
+// NOTE: For very large data sets, pre-emptive in-memory compression
+// may be added in the future.
 
 /// Handles access to SeqLocs
 pub struct SeqLocsStoreBuilder

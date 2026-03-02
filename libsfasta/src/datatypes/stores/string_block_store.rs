@@ -105,6 +105,21 @@ impl StringBlockStoreBuilder
         self.inner.write_header(pos, &mut out_buf);
     }
 
+    pub fn write_header_with_profile_id<W>(
+        &mut self,
+        pos: u64,
+        mut out_buf: &mut W,
+        profile_id: u8,
+    ) where
+        W: Write + Seek,
+    {
+        self.inner.write_header_with_profile_id(
+            pos,
+            &mut out_buf,
+            Some(profile_id),
+        );
+    }
+
     pub fn write_block_locations<W>(
         &mut self,
         mut out_buf: W,
@@ -153,11 +168,29 @@ impl StringBlockStore
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
-        let inner =
-            match BytesBlockStore::from_buffer(&mut in_buf, starting_pos) {
-                Ok(inner) => inner,
-                Err(e) => return Err(e),
-            };
+        Self::from_buffer_with_compression_config(
+            &mut in_buf,
+            starting_pos,
+            None,
+        )
+    }
+
+    pub fn from_buffer_with_compression_config<R>(
+        mut in_buf: &mut R,
+        starting_pos: u64,
+        stream_compression: Option<&crate::libcompression::CompressionConfig>,
+    ) -> Result<Self, String>
+    where
+        R: Read + Seek + Send + Sync + BufRead,
+    {
+        let inner = match BytesBlockStore::from_buffer_with_compression_config(
+            &mut in_buf,
+            starting_pos,
+            stream_compression,
+        ) {
+            Ok(inner) => inner,
+            Err(e) => return Err(e),
+        };
 
         let store = StringBlockStore { inner };
         Ok(store)

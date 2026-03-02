@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
 
-use crate::libcompression::{CompressionConfig, CompressionType};
+use crate::libcompression::{
+    CompressionConfig, CompressionType, read_compression_config,
+    write_compression_config,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -262,6 +266,148 @@ pub struct CompressionProfile
     pub index: IndexCompressionProfile,
     pub seqlocs: CompressionConfig,
     pub id_index: IdIndexCompressionProfile,
+}
+
+impl CompressionProfile
+{
+    #[inline]
+    fn write_u64_le<W: Write>(out: &mut W, value: u64) -> io::Result<()>
+    {
+        out.write_all(&value.to_le_bytes())
+    }
+
+    #[inline]
+    fn read_u64_le<R: Read>(input: &mut R) -> io::Result<u64>
+    {
+        let mut value = [0u8; 8];
+        input.read_exact(&mut value)?;
+        Ok(u64::from_le_bytes(value))
+    }
+
+    fn write_compression_profile<W: Write>(&self, out: &mut W)
+    -> io::Result<()>
+    {
+        Self::write_u64_le(out, u64::from(self.block_size))?;
+        Self::write_data_profile(out, &self.data)?;
+        Self::write_index_profile(out, &self.index)?;
+        write_compression_config(out, &self.seqlocs)?;
+        write_compression_config(out, &self.id_index.compression)?;
+        Self::write_u64_le(out, self.id_index.order as u64)?;
+        Self::write_u64_le(out, self.id_index.branch_factor as u64)?;
+        Self::write_u64_le(out, self.id_index.front_coded_restart as u64)?;
+        Ok(())
+    }
+
+    fn write_data_profile<W: Write>(
+        out: &mut W,
+        profile: &DataCompressionProfile,
+    ) -> io::Result<()>
+    {
+        write_compression_config(out, &profile.ids)?;
+        write_compression_config(out, &profile.headers)?;
+        write_compression_config(out, &profile.sequence)?;
+        write_compression_config(out, &profile.masking)?;
+        write_compression_config(out, &profile.quality)?;
+        write_compression_config(out, &profile.signals)?;
+        write_compression_config(out, &profile.modifications)
+    }
+
+    fn write_index_profile<W: Write>(
+        out: &mut W,
+        profile: &IndexCompressionProfile,
+    ) -> io::Result<()>
+    {
+        write_compression_config(out, &profile.ids)?;
+        write_compression_config(out, &profile.headers)?;
+        write_compression_config(out, &profile.sequence)?;
+        write_compression_config(out, &profile.masking)?;
+        write_compression_config(out, &profile.quality)?;
+        write_compression_config(out, &profile.signals)?;
+        write_compression_config(out, &profile.modifications)
+    }
+
+    fn read_u32_as_usize(value: u64) -> io::Result<usize>
+    {
+        usize::try_from(value).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compression profile field exceeds usize",
+            )
+        })
+    }
+
+    fn read_data_profile<R: Read>(
+        input: &mut R,
+    ) -> io::Result<DataCompressionProfile>
+    {
+        Ok(DataCompressionProfile {
+            ids: read_compression_config(input)?,
+            headers: read_compression_config(input)?,
+            sequence: read_compression_config(input)?,
+            masking: read_compression_config(input)?,
+            quality: read_compression_config(input)?,
+            signals: read_compression_config(input)?,
+            modifications: read_compression_config(input)?,
+        })
+    }
+
+    fn read_index_profile<R: Read>(
+        input: &mut R,
+    ) -> io::Result<IndexCompressionProfile>
+    {
+        Ok(IndexCompressionProfile {
+            ids: read_compression_config(input)?,
+            headers: read_compression_config(input)?,
+            sequence: read_compression_config(input)?,
+            masking: read_compression_config(input)?,
+            quality: read_compression_config(input)?,
+            signals: read_compression_config(input)?,
+            modifications: read_compression_config(input)?,
+        })
+    }
+
+    pub(crate) fn write_to_writer<W: Write>(
+        &self,
+        out: &mut W,
+    ) -> io::Result<()>
+    {
+        Self::write_u64_le(out, 1)?; // table version
+        self.write_compression_profile(out)
+    }
+
+    pub(crate) fn read_from_reader<R: Read>(input: &mut R) -> io::Result<Self>
+    {
+        let _version = Self::read_u64_le(input)?;
+        let block_size =
+            u32::try_from(Self::read_u64_le(input)?).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "block_size exceeds u32",
+                )
+            })?;
+        let data = Self::read_data_profile(input)?;
+        let index = Self::read_index_profile(input)?;
+        let seqlocs = read_compression_config(input)?;
+        let id_index_compression = read_compression_config(input)?;
+        let order = Self::read_u64_le(input)?;
+        let branch_factor = Self::read_u64_le(input)?;
+        let front_coded_restart = Self::read_u64_le(input)?;
+
+        Ok(Self {
+            block_size,
+            data,
+            index,
+            seqlocs,
+            id_index: IdIndexCompressionProfile {
+                compression: id_index_compression,
+                order: Self::read_u32_as_usize(order)?,
+                branch_factor: Self::read_u32_as_usize(branch_factor)?,
+                front_coded_restart: Self::read_u32_as_usize(
+                    front_coded_restart,
+                )?,
+            },
+        })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]

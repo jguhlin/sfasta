@@ -9,7 +9,7 @@ use std::{
     sync::RwLock,
 };
 
-use crate::libcompression::CompressionConfig;
+use crate::{datatypes::CompressionProfile, libcompression::CompressionConfig};
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
 
@@ -111,6 +111,47 @@ where
     W: Write,
 {
     write_u8_le(out, profile.to_u8())
+}
+
+fn write_u16_le<W: Write>(out: &mut W, value: u16) -> io::Result<()>
+{
+    out.write_all(&value.to_le_bytes())
+}
+
+fn read_u16_le<R: Read>(input: &mut R) -> io::Result<u16>
+{
+    let mut value = [0u8; 2];
+    input.read_exact(&mut value)?;
+    Ok(u16::from_le_bytes(value))
+}
+
+pub(crate) fn write_profile_table<W>(
+    out: &mut W,
+    profiles: &[CompressionProfile],
+) -> io::Result<()>
+where
+    W: Write,
+{
+    let count = u16::try_from(profiles.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "too many profiles")
+    })?;
+    write_u16_le(out, count)?;
+    for profile in profiles {
+        profile.write_to_writer(out)?;
+    }
+    Ok(())
+}
+
+fn read_profile_table<R>(input: &mut R) -> io::Result<Vec<CompressionProfile>>
+where
+    R: Read,
+{
+    let count = usize::from(read_u16_le(input)?);
+    let mut profiles = Vec::with_capacity(count);
+    for _ in 0..count {
+        profiles.push(CompressionProfile::read_from_reader(input)?);
+    }
+    Ok(profiles)
 }
 
 pub(crate) fn read_profile_id<R>(
@@ -1150,8 +1191,8 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
-    // NOTE: currently returning a Result for compat; keep behavior aligned with
-    // get_sequence_by_seqloc.
+    // NOTE: currently returning a Result for compat; keep behavior
+    // aligned with get_sequence_by_seqloc.
     /// Gets the sequence specified with seqloc, and applies masking
     /// specified with maskingloc.. To have no masking just pass a
     /// blank slice.
@@ -1641,9 +1682,16 @@ impl<'sfa> SfastaParser<'sfa>
             .map_err(|x| format!("Error reading SFASTA parameters: {x}"))?;
         let metadata = read_metadata(&mut in_buf)
             .map_err(|x| format!("Error reading SFASTA metadata: {x}"))?;
+        let compression_profiles = read_profile_table(&mut in_buf)
+            .unwrap_or_else(|_| vec![CompressionProfile::preset_default()]);
+        let default_profile = CompressionProfile::preset_default();
+        let active_profile = compression_profiles
+            .get(usize::from(compression_profile.to_u8()))
+            .or_else(|| compression_profiles.first())
+            .unwrap_or(&default_profile);
 
-        // NOTE: with future versioned formats, parsing should be branched here.
-        // different things when we inevitabily introduce
+        // NOTE: with future versioned formats, parsing should be branched
+        // here. different things when we inevitabily introduce
         // incompatabilities...
 
         let mut sfasta = Sfasta {
@@ -1694,10 +1742,12 @@ impl<'sfa> SfastaParser<'sfa>
             sfasta.seqlocs = Some(seqlocs);
         }
 
-        let sequenceblocks = BytesBlockStore::from_buffer(
-            &mut in_buf,
-            sfasta.directory.sequences_loc.unwrap().get(),
-        );
+        let sequenceblocks =
+            BytesBlockStore::from_buffer_with_compression_config(
+                &mut in_buf,
+                sfasta.directory.sequences_loc.unwrap().get(),
+                Some(&active_profile.data.sequence),
+            );
 
         if sequenceblocks.is_err() {
             return Result::Err(format!(
@@ -1710,42 +1760,47 @@ impl<'sfa> SfastaParser<'sfa>
 
         log::info!("Opening Headers");
         if sfasta.directory.headers_loc.is_some() {
-            let headers = match StringBlockStore::from_buffer(
-                &mut in_buf,
-                sfasta.directory.headers_loc.unwrap().get(),
-            ) {
-                Ok(x) => x,
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA headers - StringBlockStore: {y}"
-                    ));
-                }
-            };
+            let headers =
+                match StringBlockStore::from_buffer_with_compression_config(
+                    &mut in_buf,
+                    sfasta.directory.headers_loc.unwrap().get(),
+                    Some(&active_profile.data.headers),
+                ) {
+                    Ok(x) => x,
+                    Err(y) => {
+                        return Result::Err(format!(
+                            "Error reading SFASTA headers - StringBlockStore: {y}"
+                        ));
+                    }
+                };
 
             sfasta.headers = Some(headers);
         }
 
         log::info!("Opening IDs");
         if sfasta.directory.ids_loc.is_some() {
-            let ids = match StringBlockStore::from_buffer(
-                &mut in_buf,
-                sfasta.directory.ids_loc.unwrap().get(),
-            ) {
-                Ok(x) => x,
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA ids: {y}"
-                    ));
-                }
-            };
+            let ids =
+                match StringBlockStore::from_buffer_with_compression_config(
+                    &mut in_buf,
+                    sfasta.directory.ids_loc.unwrap().get(),
+                    Some(&active_profile.data.ids),
+                ) {
+                    Ok(x) => x,
+                    Err(y) => {
+                        return Result::Err(format!(
+                            "Error reading SFASTA ids: {y}"
+                        ));
+                    }
+                };
             sfasta.ids = Some(ids);
         }
 
         log::info!("Opening Masking");
         if sfasta.directory.masking_loc.is_some() {
-            sfasta.masking = match Masking::from_buffer(
+            sfasta.masking = match Masking::from_buffer_with_compression_config(
                 &mut in_buf,
                 sfasta.directory.masking_loc.unwrap().get(),
+                Some(&active_profile.data.masking),
             ) {
                 Ok(x) => Some(x),
                 Err(y) => {
@@ -2356,8 +2411,8 @@ mod tests
             panic!("Unable to seek to start of file, {x:#?}")
         };
 
-        // NOTE: benchmark async + sync sequence loading paths with both prefetch
-        // settings.
+        // NOTE: benchmark async + sync sequence loading paths with both
+        // prefetch settings.
         let mut sfasta = SfastaParser::open_from_buffer(out_buf).unwrap();
         sfasta.index_load().expect("Unable to load index");
         assert!(sfasta.index_len() == Ok(10));

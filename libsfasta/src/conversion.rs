@@ -636,6 +636,11 @@ impl Converter
         // Write the metadata
         write_metadata(&mut out_fh, sfasta.metadata.as_ref().unwrap())
             .expect("Unable to write Metadata to file");
+        crate::formats::sfasta::write_profile_table(
+            &mut out_fh,
+            std::slice::from_ref(&self.compression_profile),
+        )
+        .expect("Unable to write SFASTA compression profile table");
 
         loc
     }
@@ -1103,7 +1108,11 @@ impl Converter
             let x = headers.as_mut().unwrap();
             headers_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header(headers_location.unwrap().get(), &mut *out_buffer);
+            x.write_header_with_profile_id(
+                headers_location.unwrap().get(),
+                &mut *out_buffer,
+                0,
+            );
         } else {
             headers_location = None;
         }
@@ -1112,7 +1121,11 @@ impl Converter
             let x = ids.as_mut().unwrap();
             ids_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header(ids_location.unwrap().get(), &mut *out_buffer);
+            x.write_header_with_profile_id(
+                ids_location.unwrap().get(),
+                &mut *out_buffer,
+                0,
+            );
         } else {
             ids_location = None;
         }
@@ -1121,7 +1134,11 @@ impl Converter
             let x = masking.as_mut().unwrap();
             masking_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header(masking_location.unwrap().get(), &mut *out_buffer);
+            x.write_header_with_profile_id(
+                masking_location.unwrap().get(),
+                &mut *out_buffer,
+                0,
+            );
         } else {
             masking_location = None;
         }
@@ -1130,7 +1147,11 @@ impl Converter
             let x = sequences.as_mut().unwrap();
             sequences_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header(sequences_location.unwrap().get(), &mut *out_buffer);
+            x.write_header_with_profile_id(
+                sequences_location.unwrap().get(),
+                &mut *out_buffer,
+                Some(0),
+            );
         } else {
             sequences_location = None;
         }
@@ -1139,7 +1160,11 @@ impl Converter
             let x = scores.as_mut().unwrap();
             scores_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header(scores_location.unwrap().get(), &mut *out_buffer);
+            x.write_header_with_profile_id(
+                scores_location.unwrap().get(),
+                &mut *out_buffer,
+                Some(0),
+            );
         } else {
             scores_location = None;
         }
@@ -1339,16 +1364,31 @@ mod tests
     }
 
     fn compression_profiles_for_regression()
-        -> Vec<(CompressionProfile, CompressionProfileKind)>
+    -> Vec<(CompressionProfile, CompressionProfileKind)>
     {
         vec![
-            (CompressionProfile::preset_default(), CompressionProfileKind::Default),
+            (
+                CompressionProfile::preset_default(),
+                CompressionProfileKind::Default,
+            ),
             (CompressionProfile::fast(), CompressionProfileKind::Fast),
-            (CompressionProfile::fastest(), CompressionProfileKind::Fastest),
+            (
+                CompressionProfile::fastest(),
+                CompressionProfileKind::Fastest,
+            ),
             (CompressionProfile::small(), CompressionProfileKind::Small),
-            (CompressionProfile::smallest(), CompressionProfileKind::Smallest),
-            (CompressionProfile::archive(), CompressionProfileKind::Archive),
-            (CompressionProfile::archive_xz(), CompressionProfileKind::ArchiveXz),
+            (
+                CompressionProfile::smallest(),
+                CompressionProfileKind::Smallest,
+            ),
+            (
+                CompressionProfile::archive(),
+                CompressionProfileKind::Archive,
+            ),
+            (
+                CompressionProfile::archive_xz(),
+                CompressionProfileKind::ArchiveXz,
+            ),
         ]
     }
 

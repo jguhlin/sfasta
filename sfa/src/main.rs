@@ -370,34 +370,24 @@ fn main()
             dict_size,
             metadata,
         ),
-        Commands::Summarize { input: _ } => {
-            unsupported_subcommand("summarize")
-        }
-        Commands::Stats { input: _ } => {
-            unsupported_subcommand("stats")
-        }
-        Commands::Bp { input: _ } => {
-            unsupported_subcommand("bp")
-        }
-        Commands::Index { input: _ } => {
-            unsupported_subcommand("index")
-        }
+        Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
+        Commands::Stats { input: _ } => unsupported_subcommand("stats"),
+        Commands::Bp { input: _ } => unsupported_subcommand("bp"),
+        Commands::Index { input: _ } => unsupported_subcommand("index"),
         Commands::Split {
             input: _,
             output: _,
             training: _,
             seed: _,
             length_mode: _,
-        } => {
-            unsupported_subcommand("split")
-        }
+        } => unsupported_subcommand("split"),
         Commands::Run { preload, command } => {
             run_with_preload(preload, command)
         }
     }
 
-    // NOTE: command-specific implementations that are not yet available
-    // are intentionally disabled in this release.
+    // NOTE: command-specific implementations that are not yet
+    // available are intentionally disabled in this release.
 }
 
 fn unsupported_subcommand(name: &str) -> !

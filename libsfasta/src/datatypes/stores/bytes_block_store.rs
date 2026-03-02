@@ -17,7 +17,10 @@ use crate::{
         fixed_width::OffsetOnly,
         paged_array::{PagedArray, PagedArrayBuilder},
     },
-    libcompression::*,
+    libcompression::{
+        CompressionConfig, CompressionWorker, read_compression_config,
+        write_compression_config,
+    },
 };
 
 #[inline]
@@ -30,18 +33,6 @@ fn write_u32_le<W: Write>(out_buf: &mut W, value: u32)
 fn write_u64_le<W: Write>(out_buf: &mut W, value: u64)
 {
     out_buf.write_all(&value.to_le_bytes()).unwrap();
-}
-
-#[inline]
-fn write_i8<W: Write>(out_buf: &mut W, value: i8)
-{
-    out_buf.write_all(&value.to_le_bytes()).unwrap();
-}
-
-#[inline]
-fn write_u8<W: Write>(out_buf: &mut W, value: u8)
-{
-    out_buf.write_all(&[value]).unwrap();
 }
 
 #[inline]
@@ -61,94 +52,14 @@ fn read_u64_le<R: Read>(in_buf: &mut R) -> std::io::Result<u64>
 }
 
 #[inline]
-fn read_u8<R: Read>(in_buf: &mut R) -> std::io::Result<u8>
+fn read_u8_le<R: Read>(in_buf: &mut R) -> std::io::Result<u8>
 {
     let mut buf = [0u8; 1];
     in_buf.read_exact(&mut buf)?;
     Ok(buf[0])
 }
 
-#[inline]
-fn read_i8<R: Read>(in_buf: &mut R) -> std::io::Result<i8>
-{
-    let mut buf = [0u8; 1];
-    in_buf.read_exact(&mut buf)?;
-    Ok(i8::from_le_bytes(buf))
-}
-
-#[inline]
-fn transform_code(transform: CompressionTransform) -> u8
-{
-    transform.code()
-}
-
-#[inline]
-fn transform_from_code(code: u8) -> std::io::Result<CompressionTransform>
-{
-    CompressionTransform::from_code(code).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Unknown compression transform",
-        )
-    })
-}
-
-#[inline]
-fn write_compression_config<W: Write>(
-    mut out_buf: &mut W,
-    config: &CompressionConfig,
-)
-{
-    write_u8(&mut out_buf, config.compression_type.code());
-    write_i8(&mut out_buf, config.compression_level);
-    write_u8(
-        &mut out_buf,
-        transform_code(config.pre_compression_transform),
-    );
-
-    match &config.compression_dict {
-        Some(v) => {
-            let dict_len = u32::try_from(v.len())
-                .expect("compression dictionary too large for u32 length");
-            write_u32_le(&mut out_buf, dict_len);
-            out_buf.write_all(v).unwrap();
-        }
-        None => {
-            write_u32_le(&mut out_buf, 0);
-        }
-    }
-}
-
-#[inline]
-fn read_compression_config<R: Read>(
-    in_buf: &mut R,
-) -> std::io::Result<CompressionConfig>
-{
-    let compression_type = CompressionType::from_code(read_u8(in_buf)?)
-        .map_err(|err| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, err)
-        })?;
-
-    let compression_level = read_i8(in_buf)?;
-    let pre_compression_transform = transform_from_code(read_u8(in_buf)?)?;
-
-    let compression_dict_len = read_u32_le(in_buf)? as usize;
-    let mut compression_dict = vec![0u8; compression_dict_len];
-    if compression_dict_len > 0 {
-        in_buf.read_exact(&mut compression_dict)?;
-    }
-
-    Ok(CompressionConfig {
-        compression_type,
-        compression_level,
-        pre_compression_transform,
-        compression_dict: if compression_dict_len > 0 {
-            Some(compression_dict)
-        } else {
-            None
-        },
-    })
-}
+const INLINE_COMPRESSION_HEADER: u8 = 0xFF;
 
 // Implement some custom errors to return
 #[derive(Debug)]
@@ -505,11 +416,31 @@ impl BytesBlockStoreBuilder
     where
         W: Write + Seek,
     {
+        self.write_header_with_profile_id(pos, &mut out_buf, None)
+    }
+
+    pub fn write_header_with_profile_id<W>(
+        &mut self,
+        pos: u64,
+        mut out_buf: &mut W,
+        profile_id: Option<u8>,
+    ) where
+        W: Write + Seek,
+    {
         out_buf.seek(SeekFrom::Start(pos)).unwrap();
-        write_compression_config(
-            &mut out_buf,
-            self.compression_config.as_ref(),
-        );
+        match profile_id {
+            Some(profile_id) => {
+                out_buf.write_all(&[profile_id]).unwrap();
+            }
+            None => {
+                out_buf.write_all(&[INLINE_COMPRESSION_HEADER]).unwrap();
+                write_compression_config(
+                    &mut out_buf,
+                    self.compression_config.as_ref(),
+                )
+                .expect("Unable to write compression config");
+            }
+        }
         write_u64_le(&mut out_buf, self.block_locations_pos);
         write_u32_le(&mut out_buf, self.block_size);
     }
@@ -718,9 +649,37 @@ impl BytesBlockStore
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
+        Self::from_buffer_with_compression_config::<R>(
+            &mut in_buf,
+            starting_pos,
+            None,
+        )
+    }
+
+    pub fn from_buffer_with_compression_config<R>(
+        mut in_buf: &mut R,
+        starting_pos: u64,
+        stream_compression: Option<&CompressionConfig>,
+    ) -> Result<Self, String>
+    where
+        R: Read + Seek + Send + Sync + BufRead,
+    {
         in_buf.seek(SeekFrom::Start(starting_pos)).unwrap();
-        let compression_config = read_compression_config(&mut in_buf)
-            .map_err(|e| format!("Error decoding compression config: {e}"))?;
+        let profile_id = read_u8_le(&mut in_buf).map_err(|e| {
+            format!("Error decoding stream compression profile id: {e}")
+        })?;
+
+        let compression_config = if profile_id == INLINE_COMPRESSION_HEADER {
+            read_compression_config(&mut in_buf).map_err(|e| {
+                format!("Error decoding inline compression config: {e}")
+            })?
+        } else {
+            let stream_compression = stream_compression.ok_or_else(|| {
+                "Compression profile table not available for stream config"
+                    .to_string()
+            })?;
+            stream_compression.clone()
+        };
         let block_locations_pos = read_u64_le(&mut in_buf)
             .map_err(|e| format!("Error decoding block location: {e}"))?;
         let block_size = read_u32_le(&mut in_buf)
@@ -753,6 +712,7 @@ impl BytesBlockStore
 mod tests
 {
     use super::*;
+    use crate::libcompression::{CompressionTransform, CompressionType};
 
     #[test]
     fn test_add_id()
