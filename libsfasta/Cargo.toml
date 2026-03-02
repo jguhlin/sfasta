@@ -42,7 +42,7 @@ liblzma = "0.3.6"
 lz4_flex = "0.12"
 brotli = "8.0.0"
 snap = "1.1.1"
-bzip2 = { version = "0.5.0", features = ["static"] }
+bzip2 = { version = "0.6", features = ["static"] }
 binout = "0.3"
 rayon = "1.10.0"
 num = { version = "0.4.1", features = ["alloc", "libm"] }
