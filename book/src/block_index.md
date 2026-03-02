@@ -1,21 +1,48 @@
-# Block Index
+# PagedArray Index
 
-## Format
-| Name | Type | Description |
-| ---- | ---- | ----------- |
-| Configuration | [Configuration Struct](#configuration) | Configuration to read this index |
-| Block Indexes | Vec\<u64\> | Compressed Block Locations, stored as Stream Vbyte(?) |
-| Block Locations | Vec\<u32\> | Locations of each block, offset from the end of the configuration (thus, loc of next byte after config + u32) |
+`PagedArray<T: FixedWidthValue>` is the fixed-width index used for stream blocks and
+seqloc boundaries.
 
-## Configuration
-| Name | Type | Description |
-| ---- | ---- | ----------- |
-| Quantity | u8 | Number of total block indexes, as each only supports u32 addressing |
-| Locations Per Block | u16 | Number of blocks locations per index block |
-| Next Block | u64 | Location of the next block index, if applicable |
-| Block Index | u32 | Location of the indices for this block (at the end, after all blocks). Location is end of configuration + this u32 |
+It replaces unbounded vectors for hot-path offsets with compact, page-oriented
+metadata and direct arithmetic index math.
 
-## Over u32::MAX
-If the file is over u32::MAX bytes, the block index will be split into multiple parts. The first part will be stored at the end of the file, and the next part will be stored at the location specified by the `Next Block` field in the configuration. Each block will have a configuration, and the last block will have a `Next Block` of 0.
+## Why It Exists
+For a dense key space (`0..N-1`), random access should be O(1).
+`PagedArray` stores page metadata so the runtime can jump directly to the page and
+slot.
 
-Likely not implemented yet.
+## Serialized Shape
+
+1. `magic` (`u32`, `0x5041_4745`)
+2. `logical_items_per_page` (`u64`)
+3. `len` (`u64`)
+4. `page_count` (`u64`)
+5. optional compression marker (`u8` + config)
+6. `page_count` × page descriptors
+7. concatenated compressed or raw page payloads
+
+## Page Descriptor
+
+Each entry stores:
+
+- `page_index` (`u64`)
+- `start_key` (`u64`)
+- `item_count` (`u32`)
+- `byte_offset` (`u64`)
+- `byte_len` (`u32`)
+
+`byte_offset`/`byte_len` point to the payload segment in the concatenated page
+stream.
+
+## Read/Write Path
+
+- Writer fills values and flushes each full page.
+- Page payloads are optionally compressed (e.g. ZSTD).
+- Reader validates keys per page and returns `T` values directly from decoded page bytes.
+
+## Typical Uses in SFASTA
+
+- Block-location indexes for `BytesBlockStore` stores (sequence IDs, headers, raw
+  sequence bytes, etc.)
+- `SeqLocsStore` boundary index
+- Any fixed-width on-disk mapping from contiguous integer key to payload offset

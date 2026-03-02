@@ -1,209 +1,102 @@
 # SFASTA File Format Definition
-Version 0.0.3
+Version 1
 
-## Rationale / Need
-FASTA/Q format is slow for random access, even with an index provided by samtools.
+## Overview
+SFASTA is WORM-oriented and optimized for random sequence lookups.
 
-## Pros/Cons
-By concatenating all of the sequences into successive blocks, it becomes more difficult to add or remove sequences at a whim. However, many large sequence files are rarely changed (NT, UniProt, nr, reads, etc).
+This file format is intentionally compact and explicit: fixed little-endian
+primitive fields, small fixed-size headers, and index structures designed for
+small random reads.
 
-### Overview
-* Directory struct
-* Parameters struct
-* Metadata struct
-* Sequence streams
-* Scores stream
-* Masking Stream
-* Index struct
-* Order Struct
+## On-Disk Layout
+At file start, the format is fixed:
 
-## Header
-| Data Type | Name | Description |
-| ---:|:--- |:--- |
-| [u8; 6] | b"sfasta" | Indicates an sfasta file |
-| u64 | Version | Version of the SFASTA file (currently set to 1) |
-| struct | [Directory](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/directory.rs#L53) | Directory of the file; u64 bytes pointing to indices, sequence blocks, etc... |
-| struct | [Parameters](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/parameters.rs#L5) | Parameters used to create the file |
-| struct | [Metadata](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/metadata.rs#L3) | unused |
-| structs | [SequenceBlock](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/sequence_block.rs#L11) | Sequences, split into block_size chunks, and compressed on disk (see: [SequenceBlockCompressed](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/sequence_block.rs#L154)) |
-| Vec<u64> | Sequence Block Offsets | Location of each sequence block, in bytes, from the start of the file. Stored on disk as bitpacked u32. |
-| [Header](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/header.rs) Region ||
-| enum | [CompressionType](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/structs.rs#L23) | Type of compression used for the Headers. |
-| u64 | Block Locations Position | Position of the header blocks locations |
-| [u8] | Header Block | Header (everything after the sequence ID in a FASTA file) stored as blocks of u8 on disk, zstd compressed. |
-| [u64] | Header Block Offsets | Location of each header block, in bytes, from the start of the file. |
-| [IDs](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/id.rs) Region ||
-| enum | [CompressionType](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/structs.rs#L23) | Type of compression used for the IDs. |
-| u64 | Block Locations Position | Position of the ID blocks locations |
-| [u8] | ID Block | IDs (everything after the sequence ID in a FASTA file) stored as blocks of u8 on disk, zstd compressed. |
-| [u64] | ID Block Offsets | Location of each header block, in bytes, from the start of the file. |
-| [Masking](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/masking.rs) Region ||
-| u64 | bitpack_len | Length of each bitpacked block |
-| u8 | num_bits| Number of bits used to bitpack each integer |
-| [Packed] | BitPacked Masking Instructions | Bitpacked masking instructions. [See here](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/masking/ml32bit.rs) |
-| [struct] | [SeqLocs](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/data_types/sequence_block.rs) | Sequence locations, stored as a vector of u64. |
-| Special | [Dual Index](https://github.com/jguhlin/sfasta/blob/main/libsfasta/src/dual_level_index/dual_index.rs) | See file for more description. Rest of this table TBD |
+1. `magic` (`[u8; 6]`) = `b"sfasta"`
+2. `version` (`u64`) = `1`
+3. `compression_profile` (`u8`) = `CompressionProfileKind`
+4. `directory` (`DirectoryOnDisk`, 10 × `u64`)
+5. `parameters` (`Parameters`)
+6. `metadata` (`Metadata`)
 
+The next bytes are stream-specific sections in this order:
 
-### Directory
-```
-Directory { 
-    index_loc: u64,
-    seq_loc: u64,
-    scores_loc: Option(u64),
-    // seqinfo_loc: Option(u64),  // Not yet...
-}
-```
+- sequence store
+- id store
+- header store
+- masking store
+- optional scores store
+- optional flags / signal / modification stores
+- seqlocs store
+- id index
 
-Address of various contents of the file. 
+All directory fields are offsets into the file. A value of `0` means
+`None` / not present.
 
-Index loc: Location of the index.  
-Seq Loc: Location of the sequence stream.  
-Scores Loc: (Optional) Location of the scores stream.  
+## Directory Layout
+Defined in `libsfasta/src/datatypes/simple/directory.rs`.
 
-### Parameters
-```
-Parameters { 
-    block_size: u32,
-    compression_type: enum { Zstd, NAF, Lz4, Bzip2, Gzip, ... },
-}
-```
+| Field | Offset Meaning |
+|---|---|
+| `index_loc` | Location of B+ tree index bytes |
+| `ids_loc` | Location of ID `StringBlockStore` header |
+| `seqlocs_loc` | Location of `SeqLocsStore` header |
+| `scores_loc` | Location of scores stream header (optional) |
+| `masking_loc` | Location of masking stream header (optional) |
+| `headers_loc` | Location of header string stream header |
+| `sequences_loc` | Location of sequence block store header |
+| `flags_loc` | Reserved / optional |
+| `modifications_loc` | Reserved / optional |
+| `signals_loc` | Reserved / optional |
 
-Block size is how much sequence is compressed per block, represented by bytes. Default is 4Mbp..... option to benchmarking.
+## Parameters & Metadata
+`Parameters` is currently a single `u32` block-size field (bytes).
 
-Compression type is an ENUM of the compression algorithm used. Zstd is recommended.
+`Metadata` is versioned (`u8` internal marker) and stores optional UTF-8 fields and
+`date_created` as `u64` epoch seconds.
 
-### Metadata
-```
-Metadata {
-    created_by: String,
-    citation_doi: Option(String),
-    citation_url: Option(String),
-    citation_authors: Option(String),
-    date_created: u64,
-    title: Option(String),
-    description: Option(String),
-    notes: Option(String),
-    download_url: Option(String),
-    homepage_url: Option(String),
-}
-```
+## Stream Stores (Sequences / IDs / Headers / Masking / Scores)
+Each stream uses a `BytesBlockStore` with:
 
-### Sequence Stream
-Biological sequences (reads, amino acids, nucleotides, DNA, RNA) are appended to a string of maximum size of block_size, and compressed and stored as a data structur
+- a stream header
+  - compression config (`type`, `level`, transform, optional dictionary)
+  - `block_locations_pos` (`u64`) and block size (`u32`)
+- compressed stream blocks written at runtime
+- a block-location index written as a `PagedArray<OffsetOnly>`
 
-```
-SequenceBlock {
-    compressed_seq: \[u8\],
-}
-```
+Each stream block is stored as:
 
-Each sequence can be addressed by the relevant block_id's and the byte-offset. For example a sequence stored in blocks 3, 4, and 5 starting in block 3 at position 1,024,048 and ending in block 5 at position 1,042 would encompass all of block 4.
+- compressed length (`u32`, little-endian)
+- compressed bytes
 
-### Scores Stream
-```
-ScoresBlock {
-    compressed_seq: \[u8\],
-}
-```
+## ID Index
+`directory.index_loc` points at a serialized on-disk B+ tree built by
+`BPlusTreeBuilder`.
 
-Optional. See @Sequence Stream
+Current behavior:
 
-### Seqinfo Stream
-TBD....
+- immutable, append-only build path
+- ordered insertion (`append_sorted`)
+- configurable front-coded leaf pages for IDs (`front_coded_leaf`)
+- default key type: UTF-8 bytes (`Vec<u8>`)
+- default value type: `u32` sequence ordinal to seqloc
 
-Per sequence metadata? That'd be bad for compression though...
-Open string all concat'd? Then it's unstructued...
+Lookup can run via sync or async state-machine path in
+`libsfasta/src/index/search.rs`.
 
-### Index
-Goal is to **not** store all of NT (for example) in a hashmap in memory at once.
+## SeqLocs Store
+`directory.seqlocs_loc` points to `SeqLocsStore` layout:
 
-#### Alternate Index Type
+1. payload length (`u64`)
+2. optional compression marker + payload bytes
+3. `PagedArray<OffsetOnly>` index of payload boundaries (key 0..N-1)
 
-## Future Variants
-Multiple types of index. "Fast" is uncompressed. "Packed" is compressed with Zstd, maybe even not hashmapped.
-Also supports hashed at 64-bit and 32-bit, and 16-bit for very small files.
+`SeqLocsStore` stores location vectors for each sequence.
+Each `SeqLoc` is encoded as `u32` block references + spans, and looked up by
+ordinal via the index.
 
-#### Index Directory
-```
-IndexDirectory {
-    id_index: Option(u64),
-    block_index: Option(u64),
-    scores_block_index: Option(u64),
-    masking_block_index: Option(u64),
-}
-```
-
-Where u64 is the location from the index directory location.
-
-#### ID Index
-
-Index is stored as compressed blocks of 256(?) elements.
-```
-IndexBlock {
-    first: u64,
-    end: u64,
-    compressed_index: Vec<u8>
-}
-```
-
-First and end are the XxHash encoded in the case of IDs.
-
-Where compressed index is a bincode-encoded zstd compressed:
-
-```
-Index => HashMap<id, location> where
-  id: String
-  location: (Vec<(u32, (u64, u64))>, Option<Vec<(u32, (u64, u64))>>)
-```
-
-Second option and locs above are for scores (None if no scores)
-
-#### NOT USING BELOW
-
-#### Need multiple indices, one for blocks, one for score blocks, one for seq ID's...
-
-```
-IndexMetadata {
-    index_levels: u8,
-}
-```
-
-Index levels are how many levels the index branches go before becoming "leafs" which serve as endpoints.
-
-```
-Index {
-    idx: HashMap(\[u8\], struct(Index OR IndexLeaf)),
-}
-```
-
-```
-IndexLeaf {
-    idx: HashMap(\[u8\], Info),
-}
-```
-
-```
-Info {
-    id: String, // Sequence ID
-    seq_start: (block_id, u32),
-    seq_end: (block_id, u32),
-    scores_start: Option(block_id, u32),
-    scores_end: Option(block_id, u32),
-    seqinfo_start: TBD,
-    seqinfo_end: TBD,
-    seqtype: ENUM( DNA, RNA, Protein ),
-    seqlength: u64,
-}
-```
-
-### Future
-Make it easier to add / remove sequences...
-Add a separate area of sequence headers? Right now to list all sequences in a file must read the entire index and print out the info. On the other hand, as long as they are properly chopped up, it should be small...
-
-# Changes
-## Version 0.0.2
-Merge index into file. Split sequences, scores, and seq info into separate streams for more efficient compression.
-
-## Version 0.0.1
-Only optimized for larger sequences and was very slow for reads. File size was larger than gzip despite having better compression.
+## References
+- `libsfasta/src/formats/sfasta.rs` (file header + open/write path)
+- `libsfasta/src/datatypes/simple/` (directory / parameters / metadata)
+- `libsfasta/src/datatypes/seq_loc.rs` (seqloc payload + index)
+- `libsfasta/src/datatypes/stores/bytes_block_store.rs` (stream headers + block layout)
+- `libsfasta/src/index/` (PagedArray, B+ tree, async/sync search state machine)

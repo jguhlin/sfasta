@@ -1,224 +1,76 @@
 # File Format
-The SFASTA format uses explicit little-endian binary sections for on-disk data, with compact page-oriented metadata for hot paths.
 
-Unlike many other formats, SFASTA is written more similar to a database, and meant to be crawled to properly understand. Linear processing will be difficult, and provide no benefits. Once the directory is read, it is possible to seek to the file location to prase the next bit of data.
+SFASTA is a compact WORM-oriented container for FASTA/Q data and random lookup
+metadata.
 
-It also means if the order of the data changes, the file format remains stable, assuming the directory remains in the same location at the head of the file.
+## File Header
 
-## File Format
+At byte zero, files start with:
 
-| Name | Type | Description |
-| ---- | ---- | ----------- |
-| Header | str | b"SFASTA" - The "Magic Bytes" |
-| Version | u64 | Indicates the version, for future compatability |
-| Directory | [Directory](#directory) | Locations of index, sequences, masking, etc... |
-| Parameters | [Parameters](#parameters) | Parameters used to create the file |
-| Metadata | [Metadata](#metadata) | Metadata about the file |
-| Compressed Blocks | [Compressed Blocks](#compressed-blocks) | Individual compressed blocks |
-| Block Locations | [B+ tree](#b-plus-tree) | Stored in this order: headers, ids, masking, sequences, scores |
-| Headers | [Block Store Headers](#block-store-headers) | Stored in the following order: Headers, IDs, Masking, Sequences, Scores | 
+1. `b"sfasta"` (`[u8; 6]`)
+2. `u64` format version (`1`)
+3. `u8` compression profile kind
+4. `DirectoryOnDisk` (10 × `u64` offsets)
+5. `Parameters` (`block_size`)
+6. `Metadata`
+
+Directory offset value `0` means the component is absent.
 
 ## Directory
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| Index Loc | u64 | Location of the index B+ tree |
-| IDs Loc | u64 | Location of the ID Block Store Headers |
-| SeqLocs Loc | u64 | Location of the SeqLocs Store Headers |
-| Scores Loc | u64 | Location of the quality scores store headers |
-| Masking Loc | u64 | Location of the masking store headers |
-| Headers loc | u64 | Location of the headers store headers |
-| Sequences Loc | u64 | Location of the sequences stores headers |
-| Flags Loc | u64 | Not yet implemented |
-| Signals Loc | u64 | Not yet implemented |
-| Mods Loc | u64 | Not yet implemented |
 
-For all directory entries, 0 indicates None.
+Located in `libsfasta/src/datatypes/simple/directory.rs`.
 
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Directory
-{
-    pub index_loc: Option<NonZeroU64>,
-    pub ids_loc: Option<NonZeroU64>,
-    pub seqlocs_loc: Option<NonZeroU64>,
-    pub scores_loc: Option<NonZeroU64>,
-    pub masking_loc: Option<NonZeroU64>,
-    pub headers_loc: Option<NonZeroU64>,
-    pub sequences_loc: Option<NonZeroU64>,
-    pub flags_loc: Option<NonZeroU64>,
-    pub signals_loc: Option<NonZeroU64>,
-    pub mods_loc: Option<NonZeroU64>,
-}
-```
+| Field | Meaning |
+| --- | --- |
+| `index_loc` | ID index root structure (`IdIndex` / B+ tree) |
+| `ids_loc` | ID string store header |
+| `seqlocs_loc` | Sequence-location store header |
+| `scores_loc` | Optional score stream header |
+| `masking_loc` | Optional masking stream header |
+| `headers_loc` | Header string store header |
+| `sequences_loc` | Sequence byte stream header |
+| `flags_loc` | Reserved / optional |
+| `modifications_loc` | Reserved / optional |
+| `signals_loc` | Reserved / optional |
 
-## Parameters
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| block size | u32 | Block size used for storage. |
+## Stream Stores
 
-Likely to be removed, and headers to store block size for each individual data type.
+Sequences, IDs, headers, and masking all use `BytesBlockStore`:
 
-```rust
-#[derive(Debug, Clone)]
-pub struct Parameters
-{
-    pub block_size: u32,
-}
-```
+- stream header with compression config + block size + index offset
+- fixed blocks encoded as:
+  - `u32` compressed size
+  - compressed bytes
+- location lookup index as `PagedArray<OffsetOnly>`
 
-## Metadata
-Metadata is stored uncompressed, so that the files can be found with grep and metadata rapidly accessed. These are all open ended, and formats are not enforced.
+Compression is codec-driven and can vary by profile.
 
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| created_by | Option<String> | |
-| citation_doi | Option<String> | |
-| citation_url | Option<String> | |
-| citation_authors | Option<String> | |
-| date_created | Option<String> | |
-| title | Option<String> | |
-| description | Option<String> | |
-| notes | Option<String> | |
-| download_url | Option<String> | |
-| homepage_url | Option<String> | |
-| version | Option<String> | |
+## ID Index
 
-```rust
-#[derive(
-    Debug,
-    Clone,
-    bincode::Encode,
-    bincode::Decode,
-    Default,
-    Serialize,
-    Deserialize,
-)]
-pub struct Metadata
-{
-    pub created_by: Option<String>,
-    pub citation_doi: Option<String>,
-    pub citation_url: Option<String>,
-    pub citation_authors: Option<String>,
-    pub date_created: u64,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub notes: Option<String>,
-    pub download_url: Option<String>,
-    pub homepage_url: Option<String>,
-    pub version: Option<usize>,
-}
-```
+The ID index is stored as an on-disk B+ tree.
 
-## Compressed Blocks
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| data | Vec u8  | |
+- ordered ID insertion and immutable bottom-up build
+- optional front-coded string leaf pages for compact storage
+- page payloads may be compressed as a single stream policy
+- random lookup is I/O-free at logic level via state machine (`SearchCursor`)
 
-Data is converted when the block size is reached, or if the file processing is complete. Data is converted to bytes (u8) depending on the store being used (Strings, Masking, etc).
+`IdIndex` is located by `index_loc` and parsed through `formats/sfasta.rs`.
 
-Data is bincoded to Vec u8 , the block is individually compressed, and bincoded into the file as Vec u8.
+## SeqLocs
 
-## Block Store Headers
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| Compression Config | [CompressionConfig](#compression-config) | Configuration for this datatype |
-| Location of the Blocks B+ Tree Index | [B+Tree](#b-plus-tree) | Location of the B+ Tree index |
-| Block Size | u32 | Size of uncompressed blocks for this data type |
+`SeqLocsStore` stores the per-sequence `SeqLoc` payload and an index.
 
-## Compression Config
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| Compression Type | enum | [Compression Type](#compression-type) |
-| Compression Level | i8 | Compression level to use for this data type |
+- payload length + optional compression metadata
+- concatenated encoded `SeqLoc` bytes
+- boundary index `PagedArray<OffsetOnly>` for O(1) ordinal lookup
 
-```rust
-pub struct CompressionConfig
-{
-    pub compression_type: CompressionType,
-    pub compression_level: i8,
+Each lookup maps sequence ordinal -> boundary pair -> payload slice -> `SeqLoc`.
 
-    #[serde(skip)]
-    pub compression_dict: Option<Vec<u8>>,
-}
-```
+## References
 
-## Compression Type
-```rust
-#[derive(
-    PartialEq,
-    Eq,
-    Debug,
-    Clone,
-    Copy,
-    bincode::Encode,
-    bincode::Decode,
-    Serialize,
-    Deserialize,
-)]
-#[non_exhaustive]
-pub enum CompressionType
-{
-    ZSTD,   // 1 should be default compression ratio
-    LZ4,    // 9 should be default compression ratio
-    SNAPPY, // Implemented
-    GZIP,   // Implemented
-    NONE,   // No Compression
-    XZ,     // Implemented, 6 is default ratio
-    BROTLI, // Implemented, 6 is default
-    BZIP2,  // Implemented
-    RLE,    // Basic byte run-length encoding
-    OpenZL, // OpenZL serial typed-compression graph
-    DeltaU32, // Delta + varint for u32 streams
-}
-```
-
-## B+ Tree
-The B+ tree is stored on disk only.
-
-B+ tree pages are encoded as compact [pages](#b-plus-tree-pages).
-
-```rust
-pub struct BPlusTreeDisk<K: Key, V: Value>
-{
-    pub root: NodeDisk<K, V>,
-    pub start: u64, /* On disk position of the B+ tree, such that
-                     * all locations are start + offset */
-    pub compression: Option<CompressionConfig>,
-}
-```
-
-### Node
-| Field | Type | Description |
-|:-----:|:----:|:-----------:|
-| is_root | bool | Is the root node? |
-| is_leaf | bool | Is a leaf node? |
-| state | NodeState | Is the node on the disk, or loaded into memory? |
-| keys | Vec(k) | Vector of the keys |
-| children | Vec(NodeDisk) | Children of this node (invalid if is_leaf) |
-| values | Vec(V) | Values of this leaf node, invalid if is_leaf is false |
-
-```rust
-#[derive(Debug, Clone)]
-pub struct NodeDisk<K, V>
-{
-    pub is_root: bool,
-    pub is_leaf: bool,
-    pub state: NodeState,
-    pub keys: Vec<K>,
-    pub children: Option<Vec<Box<NodeDisk<K, V>>>>,
-    pub values: Option<Vec<V>>,
-}
-```
-
-### Node State
-Represents if the B+ tree node is currently on disk, compressed, or stored in memory (and thus accessible). If stored on disk, contains the location of the data.
-
-```rust
-#[derive(Debug, Clone)]
-pub enum NodeState
-{
-    InMemory,
-    Compressed(Vec<u8>),
-    OnDisk(u32),
-}
-```
+- `FORMAT.md` (full crate format reference)
+- `libsfasta/src/index/paged_array.rs`
+- `libsfasta/src/index/build.rs`
+- `libsfasta/src/index/search.rs`
+- `libsfasta/src/datatypes/stores/bytes_block_store.rs`
+- `libsfasta/src/datatypes/seq_loc.rs`
