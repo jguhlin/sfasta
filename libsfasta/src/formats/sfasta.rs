@@ -1817,6 +1817,161 @@ impl<'sfa> SfastaParser<'sfa>
         log::info!("File open complete");
         Ok(sfasta)
     }
+
+    /// Open a file and execute many ID lookups in parallel.
+    ///
+    /// This helper is the main "random indexing" entry point for
+    /// workloads that issue many random ID lookups. It opens one
+    /// reader handle per worker thread so internal mutable caches
+    /// (sequence block cache, seqloc index page cache, etc.) stay
+    /// thread-local.
+    pub fn get_sequence_by_ids_parallel<P, I>(
+        path: P,
+        ids: &[I],
+        threads: usize,
+        async_mode: bool,
+    ) -> Result<Vec<Option<Sequence>>, String>
+    where
+        P: AsRef<std::path::Path>,
+        I: AsRef<str>,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let requested_threads = if threads == 0 { 1 } else { threads };
+        let filename = path.as_ref().to_string_lossy().to_string();
+
+        let queries = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (index, id.as_ref().to_string()))
+            .collect::<Vec<_>>();
+
+        let all_results = if requested_threads == 1 {
+            sfasta_id_worker_lookup(filename, queries, async_mode)?
+        } else {
+            let mut chunks = vec![Vec::new(); requested_threads];
+            for (chunk_idx, item) in queries.into_iter().enumerate() {
+                let target = chunk_idx % requested_threads;
+                chunks[target].push(item);
+            }
+
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+                let filename = filename.clone();
+                let async_mode = async_mode;
+                handles.push(std::thread::spawn(move || {
+                    sfasta_id_worker_lookup(filename, chunk, async_mode)
+                }));
+            }
+
+            let mut ordered = Vec::new();
+            for handle in handles {
+                let mut batch = handle
+                    .join()
+                    .map_err(|_| "faidx worker panicked".to_string())?
+                    .map_err(|why| why.to_string())?;
+                ordered.append(&mut batch);
+            }
+
+            ordered
+        };
+
+        let mut output = vec![None; ids.len()];
+        for (idx, seq) in all_results {
+            output[idx] = seq;
+        }
+
+        Ok(output)
+    }
+}
+
+fn sfasta_id_worker_lookup(
+    filename: String,
+    ids: Vec<(usize, String)>,
+    async_mode: bool,
+) -> Result<Vec<(usize, Option<Sequence>)>, String>
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let in_buf = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    nix::fcntl::posix_fadvise(
+        &in_buf,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+    )
+    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+
+    let in_buf = std::io::BufReader::new(in_buf);
+    let mut sfasta =
+        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+
+    let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+    let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
+
+    let sequences = if async_mode {
+        let page_map = sfasta.id_index_pages().ok_or_else(|| {
+            "ID index pages unavailable for async mode".to_string()
+        })?;
+        let mut index_pages = HashMap::with_capacity(page_map.len());
+        page_map.into_iter().for_each(|(page_id, offset, len)| {
+            index_pages.insert(page_id, (offset, len));
+        });
+
+        let mut fetch_page = {
+            let index_pages = index_pages;
+            let filename = filename.clone();
+
+            move |page_id| {
+                let page = index_pages.get(&page_id).copied();
+                let filename = filename.clone();
+                async move {
+                    let Some((byte_offset, byte_len)) = page else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Unknown index page",
+                        ));
+                    };
+
+                    let mut file =
+                        std::fs::File::open(&filename).map_err(|why| {
+                            io::Error::new(
+                                io::ErrorKind::Other,
+                                why.to_string(),
+                            )
+                        })?;
+                    let mut buffer = vec![0u8; byte_len];
+                    file.seek(SeekFrom::Start(byte_offset))?;
+                    file.read_exact(&mut buffer)?;
+                    Ok(buffer)
+                }
+            }
+        };
+
+        let sequences = futures::executor::block_on(
+            sfasta.get_sequence_by_ids_async(&borrowed, &mut fetch_page),
+        )
+        .map_err(|why: &'static str| why.to_string())?;
+
+        sequences
+    } else {
+        sfasta
+            .get_sequence_by_ids(&borrowed)
+            .map_err(|why| why.to_string())?
+    };
+
+    Ok(ids
+        .into_iter()
+        .zip(sequences.into_iter())
+        .map(|((idx, _), sequence)| (idx, sequence))
+        .collect())
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -2035,8 +2190,10 @@ mod tests
     use crate::conversion::Converter;
     use futures::executor::block_on;
     use std::{
+        env, fs,
         fs::File,
         io::{BufReader, Cursor},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     #[test]
@@ -2389,6 +2546,55 @@ mod tests
             sfasta.get_sequence_by_ids(&ids).expect("batch sync failed");
 
         assert_eq!(batch_async, batch_sync);
+    }
+
+    #[test]
+    pub fn test_sfasta_get_sequence_by_ids_parallel()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(6)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+        let ids = ["needle", "does-not-exist", "needle_last", "needle"];
+
+        let mut expected_sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        expected_sfasta
+            .index_load()
+            .expect("Unable to load index for expected path");
+        let expected = expected_sfasta
+            .get_sequence_by_ids(&ids)
+            .expect("Unable to compute expected");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = env::temp_dir()
+            .join(format!("sfasta-parallel-api-{now}-{}", std::process::id()));
+        fs::write(&path, bytes).expect("Unable to persist temporary sfasta");
+
+        let parallel =
+            SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 3, false)
+                .expect("Parallel lookup failed");
+        let parallel_async =
+            SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 4, true)
+                .expect("Parallel async-like lookup failed");
+
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(expected, parallel);
+        assert_eq!(expected, parallel_async);
     }
 
     #[test]

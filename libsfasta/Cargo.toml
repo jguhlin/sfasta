@@ -61,6 +61,8 @@ core_affinity = "0.8.1"
 humansize = "2.1.3"
 serde_yml = "0.0.12"
 serde = { version = "1.0.228", features = ["derive", "serde_derive"] }
+futures = "0.3.31"
+nix = { version = "0.31.2", features = ["fs"] }
 
 [features]
 default = ["openzl"]
@@ -86,7 +88,6 @@ criterion = "0.8.2"
 generic-array = "1.0.0"
 numeric-array = "0.6"
 num-traits = "0.2.18"
-futures = "0.3.31"
 
 [[bench]]
 name = "front_coded"
