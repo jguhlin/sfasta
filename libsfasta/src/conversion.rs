@@ -1338,6 +1338,175 @@ mod tests
         // NOTE: add more tests for conversion edge cases
     }
 
+    fn compression_profiles_for_regression()
+        -> Vec<(CompressionProfile, CompressionProfileKind)>
+    {
+        vec![
+            (CompressionProfile::preset_default(), CompressionProfileKind::Default),
+            (CompressionProfile::fast(), CompressionProfileKind::Fast),
+            (CompressionProfile::fastest(), CompressionProfileKind::Fastest),
+            (CompressionProfile::small(), CompressionProfileKind::Small),
+            (CompressionProfile::smallest(), CompressionProfileKind::Smallest),
+            (CompressionProfile::archive(), CompressionProfileKind::Archive),
+            (CompressionProfile::archive_xz(), CompressionProfileKind::ArchiveXz),
+        ]
+    }
+
+    fn sample_fasta_bytes() -> &'static [u8]
+    {
+        b">seq_alpha\nACGTACGTN\n\
+>seq_beta\nTTTTAAAACCCGGG\n\
+>seq_gamma\nNNNNAAAACCCCGGTT\n\
+"
+    }
+
+    fn assert_profile_roundtrip(
+        profile: CompressionProfile,
+        expected_kind: CompressionProfileKind,
+    )
+    {
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_compression_profile(profile)
+            .with_index();
+
+        let mut sfasta = SfastaParser::open_from_buffer(converter.convert(
+            &mut Cursor::new(sample_fasta_bytes()),
+            Box::new(Cursor::new(Vec::new())),
+        ))
+        .expect("Unable to open converted sfasta");
+
+        assert_eq!(sfasta.compression_profile, expected_kind);
+        let params = sfasta
+            .parameters
+            .as_ref()
+            .expect("Expected parser parameters to be present");
+        assert!(params.block_size > 0);
+
+        let sequences = sfasta
+            .get_sequence_by_ids(&[
+                "seq_alpha",
+                "seq_beta",
+                "seq_gamma",
+                "missing",
+            ])
+            .expect("Unable to read sequences");
+
+        assert_eq!(
+            sequences[0]
+                .as_ref()
+                .expect("Missing seq_alpha")
+                .sequence
+                .as_ref()
+                .expect("Missing seq_alpha payload"),
+            b"ACGTACGTN"
+        );
+        assert_eq!(
+            sequences[1]
+                .as_ref()
+                .expect("Missing seq_beta")
+                .sequence
+                .as_ref()
+                .expect("Missing seq_beta payload"),
+            b"TTTTAAAACCCGGG"
+        );
+        assert_eq!(
+            sequences[2]
+                .as_ref()
+                .expect("Missing seq_gamma")
+                .sequence
+                .as_ref()
+                .expect("Missing seq_gamma payload"),
+            b"NNNNAAAACCCCGGTT"
+        );
+        assert!(sequences[3].is_none());
+    }
+
+    #[test]
+    fn test_preset_profile_roundtrip_regression()
+    {
+        init();
+
+        for (profile, kind) in compression_profiles_for_regression() {
+            assert_profile_roundtrip(profile, kind);
+        }
+    }
+
+    #[test]
+    fn test_custom_rle_profile_roundtrip_regression()
+    {
+        init();
+
+        let rle = CompressionConfig::new()
+            .with_compression_type(CompressionType::RLE)
+            .with_compression_level(0);
+
+        let profile = CompressionProfile {
+            block_size: 32,
+            data: DataCompressionProfile {
+                ids: rle.clone(),
+                headers: rle.clone(),
+                sequence: rle.clone(),
+                masking: rle.clone(),
+                quality: rle.clone(),
+                signals: rle.clone(),
+                modifications: rle.clone(),
+            },
+            index: IndexCompressionProfile {
+                ids: rle.clone(),
+                headers: rle.clone(),
+                sequence: rle.clone(),
+                masking: rle.clone(),
+                quality: rle.clone(),
+                signals: rle.clone(),
+                modifications: rle.clone(),
+            },
+            seqlocs: rle.clone(),
+            id_index: IdIndexCompressionProfile {
+                compression: rle.clone(),
+                order: 128,
+                branch_factor: 128,
+                front_coded_restart: 2,
+            },
+        };
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_compression_profile(profile)
+            .with_index();
+
+        let mut sfasta = SfastaParser::open_from_buffer(converter.convert(
+            &mut Cursor::new(sample_fasta_bytes()),
+            Box::new(Cursor::new(Vec::new())),
+        ))
+        .expect("Unable to open converted sfasta");
+
+        assert_eq!(sfasta.compression_profile, CompressionProfileKind::Custom);
+
+        let sequences = sfasta
+            .get_sequence_by_ids(&["seq_alpha", "seq_beta", "seq_gamma"])
+            .expect("Unable to read sequences");
+
+        assert_eq!(
+            sequences[0]
+                .as_ref()
+                .expect("Missing seq_alpha")
+                .sequence
+                .as_ref()
+                .expect("Missing seq_alpha payload"),
+            b"ACGTACGTN"
+        );
+
+        assert!(
+            !sfasta
+                .compression_profile
+                .compatibility_matrix()
+                .decode_supported
+        );
+    }
+
     #[test]
     fn test_small_file_heuristic_adjusts_id_index_chunk_records()
     {

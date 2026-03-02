@@ -10,7 +10,7 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
 - [x] Add shared compression-profile section in sfasta header.
 - [x] Add B+ page compression as smallest-mode option.
 - [x] Add small-file conversion profile heuristics.
-- [ ] Add comprehensive compression benchmark/regression tests.
+- [x] Add comprehensive compression benchmark/regression tests.
 
 ## 1) Codec Taxonomy (in `compression` crate)
 - [x] Decide new codec names as explicit algorithm options.
