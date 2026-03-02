@@ -152,6 +152,13 @@ impl StringBlockStoreBuilder
             .add(input)
             .expect("Failed to add string to block store")
     }
+
+    pub fn add_bytes(&mut self, input: &[u8]) -> Vec<Loc>
+    {
+        self.inner
+            .add_bytes(input)
+            .expect("Failed to add string to block store")
+    }
 }
 
 pub struct StringBlockStore

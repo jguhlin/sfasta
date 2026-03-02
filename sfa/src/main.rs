@@ -17,6 +17,7 @@ extern crate rand;
 extern crate rand_chacha;
 
 use std::{
+    collections::VecDeque,
     env,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
@@ -508,6 +509,65 @@ fn run_with_preload(_custom_preload: Option<String>, _command: Vec<String>)
     std::process::exit(1);
 }
 
+const DEFAULT_FAIDX_QUERY_BATCH_SIZE: usize = 4096;
+
+struct QueryBatchReader<R>
+where
+    R: Read,
+{
+    reader: BufReader<R>,
+    pending: VecDeque<String>,
+    line: String,
+}
+
+impl<R: Read> QueryBatchReader<R>
+{
+    fn new(reader: R) -> Self
+    {
+        Self {
+            reader: BufReader::new(reader),
+            pending: VecDeque::new(),
+            line: String::new(),
+        }
+    }
+
+    fn next_batch(
+        &mut self,
+        batch_size: usize,
+    ) -> std::io::Result<Option<Vec<String>>>
+    {
+        let mut batch = Vec::with_capacity(batch_size);
+        while batch.len() < batch_size {
+            while let Some(item) = self.pending.pop_front() {
+                batch.push(item);
+                if batch.len() >= batch_size {
+                    return Ok(Some(batch));
+                }
+            }
+
+            self.line.clear();
+            let bytes = self.reader.read_line(&mut self.line)?;
+            if bytes == 0 {
+                return if batch.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(batch))
+                };
+            }
+
+            self.pending.extend(
+                self.line
+                    .split_whitespace()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string),
+            );
+        }
+
+        Ok(Some(batch))
+    }
+}
+
 fn read_query_ids_from_reader<R: Read>(
     reader: R,
     query_ids: &mut Vec<String>,
@@ -557,6 +617,45 @@ fn collect_query_ids(
     Ok(query_ids)
 }
 
+fn run_faidx_batch(
+    input: &str,
+    query_ids: &[String],
+    threads: usize,
+    async_mode: bool,
+    line_length: usize,
+) -> Result<(usize, usize), String>
+{
+    let sfasta_filename = input.to_string();
+    let mut missing = 0usize;
+    let sequences = SfastaParser::get_sequence_by_ids_parallel(
+        &sfasta_filename,
+        query_ids,
+        threads,
+        async_mode,
+    )
+    .map_err(|why| format!("Unable to execute faidx: {why}"))?;
+
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+
+    let mut found = 0usize;
+    for (id, maybe_sequence) in query_ids.iter().zip(sequences.iter()) {
+        let Some(sequence) = maybe_sequence else {
+            eprintln!("warning: ID not found: {id}");
+            missing += 1;
+            continue;
+        };
+
+        found += 1;
+        let record = format_faidx_record(id, sequence, line_length);
+        stdout
+            .write_all(record.as_bytes())
+            .map_err(|why| format!("Unable to write FASTA output: {why}"))?;
+    }
+
+    Ok((found, missing))
+}
+
 // NOTE: Subsequence support
 fn faidx(
     input: &str,
@@ -568,44 +667,106 @@ fn faidx(
     strict: bool,
 )
 {
-    let query_ids = collect_query_ids(ids.to_vec(), ids_file, stdin_ids)
-        .unwrap_or_else(|reason| {
-            panic!("Unable to collect query IDs: {reason}");
-        });
-
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
         panic!("{reason}");
     }
 
-    let sfasta_filename = input.to_string();
     let line_length = 60;
-    let sequences = SfastaParser::get_sequence_by_ids_parallel(
-        &sfasta_filename,
-        query_ids.as_slice(),
-        threads,
-        async_mode,
-    )
-    .expect("Unable to execute faidx");
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    let mut missing = 0usize;
 
-    for (id, maybe_sequence) in query_ids.iter().zip(sequences.iter()) {
-        let Some(sequence) = maybe_sequence else {
-            eprintln!("warning: ID not found: {id}");
-            missing += 1;
-            continue;
-        };
+    let mut total_queries = 0usize;
+    let mut total_missing = 0usize;
 
-        let record = format_faidx_record(id, sequence, line_length);
-        stdout
-            .write_all(record.as_bytes())
-            .expect("Unable to write to stdout");
+    if ids_file.is_none() && !stdin_ids {
+        let query_ids = collect_query_ids(ids.to_vec(), ids_file, stdin_ids)
+            .unwrap_or_else(|reason| {
+                panic!("Unable to collect query IDs: {reason}");
+            });
+        total_queries = query_ids.len();
+        let (_found, missing) = run_faidx_batch(
+            input,
+            &query_ids,
+            threads,
+            async_mode,
+            line_length,
+        )
+        .unwrap_or_else(|reason| panic!("{reason}"));
+        total_missing = missing;
+
+        if total_missing > 0 {
+            eprintln!(
+                "warning: {total_missing} / {total_queries} IDs not found"
+            );
+        }
+        let _ = std::io::stdout().lock().flush();
+        return;
     }
-    if missing > 0 {
-        eprintln!("warning: {missing} / {} IDs not found", query_ids.len());
+
+    if !ids.is_empty() {
+        total_queries += ids.len();
+        let (_found, missing) = run_faidx_batch(
+            input,
+            ids.as_slice(),
+            threads,
+            async_mode,
+            line_length,
+        )
+        .unwrap_or_else(|reason| panic!("Unable to execute faidx: {reason}"));
+        total_missing += missing;
     }
-    let _ = stdout.flush();
+
+    if let Some(path) = ids_file {
+        let file = File::open(&path).unwrap_or_else(|reason| {
+            panic!("Unable to open ID file {path}: {reason}")
+        });
+        let mut reader = QueryBatchReader::new(file);
+        while let Ok(Some(batch)) =
+            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE)
+        {
+            total_queries += batch.len();
+            let (_found, missing) = run_faidx_batch(
+                input,
+                &batch,
+                threads,
+                async_mode,
+                line_length,
+            )
+            .unwrap_or_else(|reason| {
+                panic!("Unable to process query batch: {reason}")
+            });
+            total_missing += missing;
+        }
+    }
+
+    if stdin_ids {
+        let stdin = std::io::stdin();
+        let stdin = stdin.lock();
+        let mut reader = QueryBatchReader::new(stdin);
+        while let Ok(Some(batch)) =
+            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE)
+        {
+            total_queries += batch.len();
+            let (_found, missing) = run_faidx_batch(
+                input,
+                &batch,
+                threads,
+                async_mode,
+                line_length,
+            )
+            .unwrap_or_else(|reason| {
+                panic!("Unable to process query batch: {reason}")
+            });
+            total_missing += missing;
+        }
+    }
+
+    if total_queries == 0 {
+        panic!("No query IDs provided");
+    }
+
+    if total_missing > 0 {
+        eprintln!("warning: {total_missing} / {total_queries} IDs not found");
+    }
+    let _ = std::io::stdout().lock().flush();
 }
 
 fn format_faidx_record(

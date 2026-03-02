@@ -670,14 +670,9 @@ fn resolve_sfasta_path(original: &str, mode: &str) -> String
 #[cfg(unix)]
 fn fadvise_random(file: &std::fs::File) -> io::Result<()>
 {
-    fcntl::posix_fadvise(
-        file,
-        0,
-        0,
-        PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map(|_| ())
-    .map_err(io::Error::other)
+    fcntl::posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_RANDOM)
+        .map(|_| ())
+        .map_err(io::Error::other)
 }
 
 #[cfg(not(unix))]

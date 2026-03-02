@@ -1,5 +1,5 @@
 use criterion::{
-    criterion_group, criterion_main, BenchmarkId, Criterion, Throughput,
+    BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
 use libsfasta::index::{
     BPlusPageMeta, BPlusTreeBuilder, BPlusTreeMeta, SearchCursor, SearchFrame,
@@ -7,11 +7,14 @@ use libsfasta::index::{
     encode_front_coded_string_u32_with_restart,
     find_front_coded_string_u32_value,
 };
-use std::hint::black_box;
-use std::io::{Cursor, Seek, SeekFrom};
-use std::time::Duration;
+use std::{
+    hint::black_box,
+    io::{Cursor, Seek, SeekFrom},
+    time::Duration,
+};
 
-fn build_ids(count: usize) -> Vec<(Vec<u8>, u32)> {
+fn build_ids(count: usize) -> Vec<(Vec<u8>, u32)>
+{
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let chr = i % 32;
@@ -23,15 +26,20 @@ fn build_ids(count: usize) -> Vec<(Vec<u8>, u32)> {
     out
 }
 
-fn build_sorted_ids(count: usize) -> Vec<(Vec<u8>, u32)> {
+fn build_sorted_ids(count: usize) -> Vec<(Vec<u8>, u32)>
+{
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push((format!("seq_{i:09}").into_bytes(), u32::try_from(i).unwrap_or(u32::MAX)));
+        out.push((
+            format!("seq_{i:09}").into_bytes(),
+            u32::try_from(i).unwrap_or(u32::MAX),
+        ));
     }
     out
 }
 
-fn build_binary_leaf_page(count: usize) -> Vec<u8> {
+fn build_binary_leaf_page(count: usize) -> Vec<u8>
+{
     let mut out = Vec::new();
     out.push(0x4c);
     out.extend_from_slice(&(count as u64).to_le_bytes());
@@ -46,7 +54,8 @@ fn build_binary_leaf_page(count: usize) -> Vec<u8> {
     out
 }
 
-fn build_internal_page() -> Vec<u8> {
+fn build_internal_page() -> Vec<u8>
+{
     let mut out = Vec::new();
     out.push(0x49);
     out.extend_from_slice(&(2u64).to_le_bytes());
@@ -61,7 +70,8 @@ fn build_internal_page() -> Vec<u8> {
 fn build_front_coded_index(
     entries: usize,
     restart_interval: usize,
-) -> (BPlusTreeMeta, Vec<BPlusPageMeta>, Vec<u8>) {
+) -> (BPlusTreeMeta, Vec<BPlusPageMeta>, Vec<u8>)
+{
     let mut builder = BPlusTreeBuilder::<Vec<u8>, u32>::new(128, 128)
         .with_front_coded_string_u32_leaves_with_restart(restart_interval);
 
@@ -79,7 +89,8 @@ fn build_front_coded_index(
     (meta, pages, out.into_inner())
 }
 
-fn page_index_map(pages: &[BPlusPageMeta]) -> Vec<usize> {
+fn page_index_map(pages: &[BPlusPageMeta]) -> Vec<usize>
+{
     let max_page =
         pages.iter().map(|page| page.page_id).max().unwrap_or(0) as usize;
     let mut map = vec![usize::MAX; max_page.saturating_add(1)];
@@ -97,7 +108,8 @@ fn search_front_coded_index(
     pages: &[BPlusPageMeta],
     page_map: &[usize],
     data: &[u8],
-) -> Option<u32> {
+) -> Option<u32>
+{
     let mut cursor = SearchCursor::<Vec<u8>, u32>::new();
     let mut state = cursor.start_search(target.to_vec(), meta.root_page);
 
@@ -115,7 +127,8 @@ fn search_front_coded_index(
 
                 let frame = if page.is_leaf {
                     if page.front_coded_leaf {
-                        SearchFrame::from_front_coded_leaf(page_id, page_bytes).ok()?
+                        SearchFrame::from_front_coded_leaf(page_id, page_bytes)
+                            .ok()?
                     } else {
                         SearchFrame::from_leaf_page(page_id, page_bytes).ok()?
                     }
@@ -132,14 +145,13 @@ fn search_front_coded_index(
     }
 }
 
-fn front_coded_lookup_benchmarks(c: &mut Criterion) {
+fn front_coded_lookup_benchmarks(c: &mut Criterion)
+{
     let entries = build_ids(8_192);
     let plain = encode_front_coded_string_u32(entries.clone()).unwrap();
-    let restart = encode_front_coded_string_u32_with_restart(
-        entries.clone(),
-        Some(16),
-    )
-    .unwrap();
+    let restart =
+        encode_front_coded_string_u32_with_restart(entries.clone(), Some(16))
+            .unwrap();
 
     let mut group = c.benchmark_group("front_coded_lookup");
     group.throughput(Throughput::Elements(entries.len() as u64));
@@ -198,7 +210,8 @@ fn front_coded_lookup_benchmarks(c: &mut Criterion) {
     group.finish();
 }
 
-fn page_decoder_benchmarks(c: &mut Criterion) {
+fn page_decoder_benchmarks(c: &mut Criterion)
+{
     let ids = build_ids(8_192);
     let front_encoded = encode_front_coded_string_u32(ids.clone()).unwrap();
     let mut front_leaf = Vec::with_capacity(front_encoded.len() + 1);
@@ -249,7 +262,8 @@ fn page_decoder_benchmarks(c: &mut Criterion) {
     group.finish();
 }
 
-fn tree_search_benchmarks(c: &mut Criterion) {
+fn tree_search_benchmarks(c: &mut Criterion)
+{
     let entries = 32_768;
     let (meta, pages, data) = build_front_coded_index(entries, 16);
     let page_map = page_index_map(&pages);

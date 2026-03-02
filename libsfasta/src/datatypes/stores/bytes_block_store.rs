@@ -115,7 +115,7 @@ impl Builder<Vec<u8>> for BytesBlockStoreBuilder
 {
     fn add(&mut self, input: Vec<u8>) -> Result<Vec<Loc>, &str>
     {
-        self.add(input)
+        self.add_bytes(&input)
     }
 
     fn finalize(&mut self) -> Result<(), &str>
@@ -321,6 +321,13 @@ impl BytesBlockStoreBuilder
     /// bytes in the block store (can span multiple blocks)
     pub fn add(&mut self, input: Vec<u8>) -> Result<Vec<Loc>, &str>
     {
+        self.add_bytes(&input)
+    }
+
+    /// Add borrowed bytes to the block store without allocating an
+    /// intermediate Vec.
+    pub fn add_bytes(&mut self, input: &[u8]) -> Result<Vec<Loc>, &str>
+    {
         if self.finalized {
             panic!("Cannot add to finalized block store.");
         }
@@ -328,40 +335,31 @@ impl BytesBlockStoreBuilder
         let mut current_block = self.block_locations.len();
         let mut locs = Vec::with_capacity(8);
 
-        let mut written = 0;
+        let mut written = 0usize;
         let mut start_position = self.data.len();
 
         while written < input.len() {
             // How many bytes can we write to the current block?
             let remaining = self.block_size as usize - self.data.len();
 
-            // If we can write the entire input, do so
-            if input.len() - written <= remaining as usize {
-                self.data.extend_from_slice(&input[written..]);
-                written += input[written..].len();
-
-                // len is how many bytes are copied from the slice
-                let len = (self.data.len() - start_position) as u32;
-
-                locs.push(Loc {
-                    block: current_block as u32,
-                    start: start_position as u32,
-                    len,
-                });
+            let write_size = if input.len() - written <= remaining as usize {
+                input.len() - written
             } else {
-                self.data.extend_from_slice(
-                    &input[written..(written + remaining as usize)],
-                );
-                written += remaining as usize;
-                // len is how many bytes are copied from the slice
-                let len = (self.data.len() - start_position) as u32;
+                remaining
+            };
+            let chunk = &input[written..written + write_size];
+            written += write_size;
 
-                locs.push(Loc {
-                    block: current_block as u32,
-                    start: start_position as u32,
-                    len,
-                });
-            }
+            self.data.extend_from_slice(chunk);
+
+            // len is how many bytes are copied from the slice
+            let len = (self.data.len() - start_position) as u32;
+
+            locs.push(Loc {
+                block: current_block as u32,
+                start: start_position as u32,
+                len,
+            });
 
             debug_assert!(self.data.len() <= self.block_size as usize);
             if self.data.len() == self.block_size as usize {
@@ -372,44 +370,100 @@ impl BytesBlockStoreBuilder
         }
 
         Ok(locs)
-
-        // let mut start = data.len();
-        // data.extend_from_slice(input);
-        // let end = data.len().saturating_sub(1);
-        //
-        // let compressed_blocks_count = self.block_locations.len();
-        //
-        // let starting_block = (start / self.block_size) +
-        // compressed_blocks_count; let ending_block = (end /
-        // self.block_size) + compressed_blocks_count;
-        //
-        // let mut locs = Vec::with_capacity((input.len() /
-        // self.block_size).saturating_add(1));
-        //
-        // Process at block boundaries...
-        // for block in starting_block..=ending_block {
-        // let block_start = start % self.block_size;
-        // let block_end = if block == ending_block {
-        // (end % self.block_size).saturating_add(1)
-        // } else {
-        // self.block_size
-        // };
-        // start = block_end;
-        //
-        // let len = match block_end.checked_sub(block_start) {
-        // Some(v) => v,
-        // None => return Err("Block end < block start"),
-        // };
-        //
-        // locs.push(Loc {
-        // block: block as u32,
-        // start: block_start as u32,
-        // len: len as u32,
-        // });
-        // }
-        //
-        // Ok(locs)
     }
+
+    /// Add borrowed bytes and uppercase them while copying.
+    pub fn add_ascii_uppercase_bytes(
+        &mut self,
+        input: &[u8],
+    ) -> Result<Vec<Loc>, &str>
+    {
+        if self.finalized {
+            panic!("Cannot add to finalized block store.");
+        }
+
+        let mut current_block = self.block_locations.len();
+        let mut locs = Vec::with_capacity(8);
+
+        let mut written = 0usize;
+        let mut start_position = self.data.len();
+
+        while written < input.len() {
+            // How many bytes can we write to the current block?
+            let remaining = self.block_size as usize - self.data.len();
+
+            let write_size = if input.len() - written <= remaining as usize {
+                input.len() - written
+            } else {
+                remaining
+            };
+            let chunk = &input[written..written + write_size];
+            written += write_size;
+
+            self.data.extend(chunk.iter().copied().map(|byte| {
+                if byte.is_ascii_lowercase() {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte
+                }
+            }));
+
+            // len is how many bytes are copied from the slice
+            let len = (self.data.len() - start_position) as u32;
+
+            locs.push(Loc {
+                block: current_block as u32,
+                start: start_position as u32,
+                len,
+            });
+
+            debug_assert!(self.data.len() <= self.block_size as usize);
+            if self.data.len() == self.block_size as usize {
+                self.compress_block();
+                current_block += 1;
+                start_position = self.data.len();
+            }
+        }
+
+        Ok(locs)
+    }
+
+    // let mut start = data.len();
+    // data.extend_from_slice(input);
+    // let end = data.len().saturating_sub(1);
+    //
+    // let compressed_blocks_count = self.block_locations.len();
+    //
+    // let starting_block = (start / self.block_size) +
+    // compressed_blocks_count; let ending_block = (end /
+    // self.block_size) + compressed_blocks_count;
+    //
+    // let mut locs = Vec::with_capacity((input.len() /
+    // self.block_size).saturating_add(1));
+    //
+    // Process at block boundaries...
+    // for block in starting_block..=ending_block {
+    // let block_start = start % self.block_size;
+    // let block_end = if block == ending_block {
+    // (end % self.block_size).saturating_add(1)
+    // } else {
+    // self.block_size
+    // };
+    // start = block_end;
+    //
+    // let len = match block_end.checked_sub(block_start) {
+    // Some(v) => v,
+    // None => return Err("Block end < block start"),
+    // };
+    //
+    // locs.push(Loc {
+    // block: block as u32,
+    // start: block_start as u32,
+    // len: len as u32,
+    // });
+    // }
+    //
+    // Ok(locs)
 
     /// Write out the header for BytesBlockStore
     pub fn write_header<W>(&mut self, pos: u64, mut out_buf: &mut W)
@@ -797,5 +851,46 @@ mod tests
         assert!(store.dict_samples == 128);
         assert!(store.dict_size == 64 * 1024);
         assert!(store.block_size == 10);
+    }
+
+    #[test]
+    fn test_add_bytes_matches_owned()
+    {
+        let mut store_owned = BytesBlockStoreBuilder::default();
+        let mut store_borrowed = BytesBlockStoreBuilder::default();
+
+        store_owned.block_size = 64;
+        store_borrowed.block_size = 64;
+
+        let input = b"alpha_beta_gamma";
+        let loc_owned = store_owned
+            .add(input.to_vec())
+            .expect("Owned add should work");
+        let loc_borrowed = store_borrowed
+            .add_bytes(input)
+            .expect("Borrowed add should work");
+
+        assert_eq!(loc_owned, loc_borrowed);
+    }
+
+    #[test]
+    fn test_add_ascii_uppercase_bytes()
+    {
+        let mut store = BytesBlockStoreBuilder::default();
+        store.block_size = 16;
+        let locs = store
+            .add_ascii_uppercase_bytes(b"acgtNnXx")
+            .expect("Uppercase add should work");
+
+        assert_eq!(store.data, b"ACGTNNXX".to_vec());
+
+        let loc = &locs[0];
+
+        assert_eq!(locs.len(), 1);
+        assert_eq!(loc.block, 0);
+        assert_eq!(loc.start, 0);
+        assert_eq!(loc.len, 8);
+
+        assert!(store.block_locations.is_empty());
     }
 }

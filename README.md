@@ -28,6 +28,19 @@ sfa convert MyFile.fasta
 sfa convert MyFile.fasta.gz
 ```
 
+For very large FASTA/FASTQ inputs, tune parser throughput with
+`--parse-buffer-kb` (buffer size in KiB):
+
+```bash
+sfa convert MyFile.fasta --parse-buffer-kb 4096
+```
+
+You can benchmark this setting with:
+
+```bash
+./bench_scripts/bench_parse_buffer.sh MyFile.fasta
+```
+
 Compression profiles are supported. The built-in ones can be accessed with
 `--fast`, `--small`, `--smallest`, `--archive`, and `--archive-xz`.
 ```bash
@@ -78,6 +91,9 @@ For large ID lists, pass a file or stdin:
 sfa faidx MyFile.sfasta --ids-file ids.txt
 cat ids.txt | sfa faidx MyFile.sfasta --stdin
 ```
+
+`sfa faidx` consumes `--ids-file` and `--stdin` in batches so very large
+query sets do not get fully buffered in memory before execution.
 
 For random-batch ML sampling, enable multiple threads and async index reads:
 ```bash

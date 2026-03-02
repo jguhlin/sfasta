@@ -134,6 +134,11 @@ impl MaskingStoreBuilder
 
     pub fn add(&mut self, seq: Vec<u8>) -> Vec<Loc>
     {
+        self.add_bytes(&seq)
+    }
+
+    pub fn add_bytes(&mut self, seq: &[u8]) -> Vec<Loc>
+    {
         // If none are lowercase, nope out here... Written in a way that
         // allows for easy vectorization for SIMD
         let arch = Arch::new();

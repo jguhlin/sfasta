@@ -39,6 +39,7 @@ pub struct Converter
     dict_size: u64,
     compression_profile: CompressionProfile,
     compression_profile_kind: CompressionProfileKind,
+    parse_reader_buffer_bytes: usize,
     id_index_chunk_records: usize,
     id_index_chunk_records_was_set: bool,
     metadata: Option<Metadata>,
@@ -47,6 +48,7 @@ pub struct Converter
 const DEFAULT_ID_INDEX_CHUNK_RECORDS: usize = 1_000_000;
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const SMALL_FILE_ID_INDEX_CHUNK_RECORDS: usize = 10_000_000;
+const DEFAULT_PARSE_READER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default settings for Converter
 ///
@@ -70,6 +72,7 @@ impl Default for Converter
             dict_size: 110 * 1024,
             compression_profile: CompressionProfile::preset_default(),
             compression_profile_kind: CompressionProfileKind::Default,
+            parse_reader_buffer_bytes: DEFAULT_PARSE_READER_BUFFER_BYTES,
             id_index_chunk_records: DEFAULT_ID_INDEX_CHUNK_RECORDS,
             id_index_chunk_records_was_set: false,
             metadata: None,
@@ -585,6 +588,20 @@ impl Converter
         self
     }
 
+    /// Configure the parse reader buffer size in bytes.
+    pub fn with_parse_reader_buffer_bytes(
+        &mut self,
+        parse_reader_buffer_bytes: usize,
+    ) -> &mut Self
+    {
+        assert!(
+            parse_reader_buffer_bytes > 0,
+            "parse_reader_buffer_bytes must be greater than 0"
+        );
+        self.parse_reader_buffer_bytes = parse_reader_buffer_bytes;
+        self
+    }
+
     pub fn maybe_apply_small_file_heuristics(&mut self, input_bytes: u64)
     {
         if self.id_index_chunk_records_was_set {
@@ -944,7 +961,11 @@ impl Converter
                 .with_dict_size(self.dict_size);
         }
 
-        let mut reader = parse_fastx_reader(in_buf).unwrap();
+        let mut reader = parse_fastx_reader(std::io::BufReader::with_capacity(
+            self.parse_reader_buffer_bytes,
+            in_buf,
+        ))
+        .unwrap();
 
         while let Some(x) = reader.next() {
             match x {
@@ -957,28 +978,24 @@ impl Converter
 
                     // Scores
                     let score_locs = if let Some(quals) = x.qual() {
-                        let quals = quals.to_vec();
                         // NOTE: evaluate lightweight precompression transforms
                         // for quals if needed
-                        let loc = scores.add(quals);
+                        let loc = scores.add_bytes(quals);
                         loc.unwrap()
                     } else {
                         vec![]
                     };
 
-                    let masking_locs = masking.add(seq.to_vec());
+                    let masking_locs = masking.add_bytes(&seq);
 
-                    // Capitalize and add to sequences
-                    let mut seq = seq.to_vec();
-                    seq.make_ascii_uppercase();
-                    let loc = sequences.add(seq);
+                    // Capitalize while writing
+                    let loc = sequences.add_ascii_uppercase_bytes(&seq);
                     let sequence_locs = loc.unwrap();
 
-                    let myid = seqid.to_vec();
-                    let id_locs = ids.add(myid.to_vec());
+                    let id_locs = ids.add_bytes(seqid);
 
                     let headers_loc = if let Some(x) = seqheader {
-                        headers.add(x.to_vec())
+                        headers.add_bytes(x)
                     } else {
                         vec![]
                     };
@@ -996,7 +1013,7 @@ impl Converter
 
                     let loc = seqlocs.add_to_index(seqloc);
                     ids_to_locs
-                        .push(myid, loc)
+                        .push(seqid.to_vec(), loc)
                         .expect("Unable to buffer id index pair");
                 }
                 Err(x) => {
