@@ -62,6 +62,15 @@ Query a file by sequence ID:
 
 `sfa faidx MyFile.sfasta Chr1`
 
+For many IDs, pass a file (or stdin):
+
+`sfa faidx MyFile.sfasta --ids-file ids.txt`
+`cat ids.txt | sfa faidx MyFile.sfasta --stdin`
+
+For large random-sampling batches, use multiple threads and async traversal:
+
+`sfa faidx MyFile.sfasta --ids-file ids.txt --threads 8 --async`
+
 For help:
 
 `sfa --help`

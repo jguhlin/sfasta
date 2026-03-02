@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
-    sync::RwLock,
+    sync::{Arc, Mutex, RwLock},
 };
 
 use crate::{datatypes::CompressionProfile, libcompression::CompressionConfig};
@@ -1897,19 +1897,21 @@ fn sfasta_id_worker_lookup(
         return Ok(Vec::new());
     }
 
-    let in_buf = std::fs::File::open(&filename)
+    let file = std::fs::File::open(&filename)
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
-        &in_buf,
+        &file,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
     )
     .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
 
-    let in_buf = std::io::BufReader::new(in_buf);
+    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
+        format!("Unable to duplicate file descriptor for {filename}: {why}")
+    })?);
     let mut sfasta =
         SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
 
@@ -1926,12 +1928,15 @@ fn sfasta_id_worker_lookup(
         });
 
         let mut fetch_page = {
+            let file = file.try_clone().map_err(|why| {
+                format!("Unable to duplicate file descriptor for async lookup: {why}")
+            })?;
+            let file = Arc::new(Mutex::new(file));
             let index_pages = index_pages;
-            let filename = filename.clone();
 
             move |page_id| {
+                let file = Arc::clone(&file);
                 let page = index_pages.get(&page_id).copied();
-                let filename = filename.clone();
                 async move {
                     let Some((byte_offset, byte_len)) = page else {
                         return Err(io::Error::new(
@@ -1940,13 +1945,12 @@ fn sfasta_id_worker_lookup(
                         ));
                     };
 
-                    let mut file =
-                        std::fs::File::open(&filename).map_err(|why| {
-                            io::Error::new(
-                                io::ErrorKind::Other,
-                                why.to_string(),
-                            )
-                        })?;
+                    let mut file = file.lock().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::Other,
+                            "file lock poisoned",
+                        )
+                    })?;
                     let mut buffer = vec![0u8; byte_len];
                     file.seek(SeekFrom::Start(byte_offset))?;
                     file.read_exact(&mut buffer)?;

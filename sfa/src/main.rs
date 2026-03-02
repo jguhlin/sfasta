@@ -19,7 +19,7 @@ extern crate rand_chacha;
 use std::{
     env,
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -147,9 +147,20 @@ enum Commands
     Faidx
     {
         input: String,
+        /// IDs to query (space-separated). Omit to load from
+        /// --ids-file or --stdin.
         ids: Vec<String>,
         #[clap(long = "async")]
+        /// Use async index page fetch path (recommended for random
+        /// workloads with many threads).
         async_mode: bool,
+        /// Read query IDs from a UTF-8 text file (one or more IDs per
+        /// line).
+        #[clap(long)]
+        ids_file: Option<String>,
+        /// Read query IDs from stdin (one or more IDs per line).
+        #[clap(long)]
+        stdin: bool,
         #[clap(short, long, default_value_t = 1)]
         threads: usize,
         /// Reject files using unknown compression profiles
@@ -200,6 +211,10 @@ enum Commands
         /// 512 (512kbp) is the default
         #[clap(short, long)]
         blocksize: Option<u32>,
+
+        /// Reader buffer size for FASTA/FASTQ parsing in KiB
+        #[clap(long)]
+        parse_buffer_kb: Option<usize>,
 
         /// Zstandard compression for all. Prefer to use a profile
         #[clap(long)]
@@ -307,10 +322,12 @@ fn main()
         Commands::Faidx {
             input,
             ids,
+            ids_file,
+            stdin,
             async_mode,
             threads,
             strict,
-        } => faidx(&input, &ids, async_mode, threads, strict),
+        } => faidx(&input, &ids, ids_file, stdin, async_mode, threads, strict),
         Commands::Convert {
             input,
             threads,
@@ -337,6 +354,7 @@ fn main()
             dict_size,
             metadata,
             lz4,
+            parse_buffer_kb,
         } => convert(
             &input,
             threads as usize,
@@ -363,6 +381,7 @@ fn main()
             dict_samples,
             dict_size,
             metadata,
+            parse_buffer_kb,
         ),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
         Commands::Stats { input: _ } => unsupported_subcommand("stats"),
@@ -489,18 +508,70 @@ fn run_with_preload(_custom_preload: Option<String>, _command: Vec<String>)
     std::process::exit(1);
 }
 
+fn read_query_ids_from_reader<R: Read>(
+    reader: R,
+    query_ids: &mut Vec<String>,
+) -> std::io::Result<()>
+{
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        query_ids.extend(
+            line.split_whitespace()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+        );
+        line.clear();
+    }
+    Ok(())
+}
+
+fn collect_query_ids(
+    mut query_ids: Vec<String>,
+    ids_file: Option<String>,
+    read_stdin: bool,
+) -> Result<Vec<String>, String>
+{
+    if let Some(path) = ids_file {
+        let file = File::open(&path).map_err(|reason| {
+            format!("Unable to open ID file {path}: {reason}")
+        })?;
+        read_query_ids_from_reader(file, &mut query_ids).map_err(|reason| {
+            format!("Unable to read ID file {path}: {reason}")
+        })?;
+    }
+
+    if read_stdin {
+        let stdin = std::io::stdin();
+        let stdin = stdin.lock();
+        read_query_ids_from_reader(stdin, &mut query_ids).map_err(
+            |reason| format!("Unable to read IDs from stdin: {reason}"),
+        )?;
+    }
+
+    if query_ids.is_empty() {
+        return Err("No query IDs provided".to_string());
+    }
+
+    Ok(query_ids)
+}
+
 // NOTE: Subsequence support
 fn faidx(
     input: &str,
     ids: &Vec<String>,
+    ids_file: Option<String>,
+    stdin_ids: bool,
     async_mode: bool,
     threads: usize,
     strict: bool,
 )
 {
-    if ids.is_empty() {
-        return;
-    }
+    let query_ids = collect_query_ids(ids.to_vec(), ids_file, stdin_ids)
+        .unwrap_or_else(|reason| {
+            panic!("Unable to collect query IDs: {reason}");
+        });
 
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
         panic!("{reason}");
@@ -510,7 +581,7 @@ fn faidx(
     let line_length = 60;
     let sequences = SfastaParser::get_sequence_by_ids_parallel(
         &sfasta_filename,
-        ids.as_slice(),
+        query_ids.as_slice(),
         threads,
         async_mode,
     )
@@ -519,7 +590,7 @@ fn faidx(
     let mut stdout = stdout.lock();
     let mut missing = 0usize;
 
-    for (id, maybe_sequence) in ids.iter().zip(sequences.iter()) {
+    for (id, maybe_sequence) in query_ids.iter().zip(sequences.iter()) {
         let Some(sequence) = maybe_sequence else {
             eprintln!("warning: ID not found: {id}");
             missing += 1;
@@ -532,7 +603,7 @@ fn faidx(
             .expect("Unable to write to stdout");
     }
     if missing > 0 {
-        eprintln!("warning: {missing} / {} IDs not found", ids.len());
+        eprintln!("warning: {missing} / {} IDs not found", query_ids.len());
     }
     let _ = stdout.flush();
 }
@@ -709,6 +780,7 @@ fn convert(
     dict_samples: u64,
     dict_size: u64,
     metadata: Option<String>,
+    parse_buffer_kb: Option<usize>,
 )
 {
     let fs_metadata =
@@ -872,6 +944,14 @@ fn convert(
             panic!("Block size too large");
         }
         converter.with_block_size(size as usize);
+    }
+
+    if let Some(parse_buffer_kb) = parse_buffer_kb {
+        converter.with_parse_reader_buffer_bytes(
+            parse_buffer_kb
+                .checked_mul(1024)
+                .expect("Parse buffer size overflow"),
+        );
     }
 
     if dict {
