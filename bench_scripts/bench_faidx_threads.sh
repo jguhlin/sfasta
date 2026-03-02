@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Or export QUERY_IDS with space-separated IDs to synthesize a temporary file.
 #
 # Optional env vars:
-#   THREADS_OVERRIDE="1 2 4 8"
+#   THREADS_OVERRIDE="8 16 24"
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <sfasta_file> [query_ids_file] [runs] [out_dir]"
@@ -54,7 +54,7 @@ if [[ ! -f "${IDS_FILE}" ]]; then
   exit 1
 fi
 
-THREADS=(1 2 4 8)
+THREADS=(8 16 24)
 if [[ -n "${THREADS_OVERRIDE:-}" ]]; then
   THREADS=(${THREADS_OVERRIDE})
 fi

@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+rm -f /tmp/aves_refprot_default.sfasta && ./target/release/sfa convert --threads 14 --blocksize 16384 /tmp/aves_refprot_default.fasta,29.01247217578,0.14950581797085563,29.07830647578,182.39164412666665,24.44663368666666,28.84134730778,29.11776274378
+rm -f /tmp/aves_refprot_fastest.sfasta && ./target/release/sfa convert --threads 14 --blocksize 16384 --fastest /tmp/aves_refprot_fastest.fasta,26.822989298446668,0.16990007252687447,26.79797467178,67.91873812666667,22.94492435333333,26.66698330078,27.00400992278

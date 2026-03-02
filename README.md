@@ -95,10 +95,11 @@ cat ids.txt | sfa faidx MyFile.sfasta --stdin
 `sfa faidx` consumes `--ids-file` and `--stdin` in batches so very large
 query sets do not get fully buffered in memory before execution.
 
-For random-batch ML sampling, enable multiple threads and async index reads:
+For large random-sampling batches, enable multiple threads and async index reads:
 ```bash
-sfa faidx MyFile.sfasta --ids-file ids.txt --threads 8 --async
+sfa faidx MyFile.sfasta --ids-file ids.txt --threads 16 --async
 ```
+For benchmarking, we now focus on thread counts **8, 16, 24** (lower counts provide less signal for this workload).
 
 For help:
 ```bash
