@@ -26,9 +26,6 @@ use std::{
     thread,
 };
 
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-
 use clap::{Parser, Subcommand};
 use futures::executor::block_on;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -586,9 +583,9 @@ fn faidx_worker_lookup(
 
     let in_buf = File::open(filename).expect("Unable to open file");
 
-    #[cfg(unix)]
+#[cfg(unix)]
     nix::fcntl::posix_fadvise(
-        in_buf.as_raw_fd(),
+        &in_buf,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
@@ -702,7 +699,7 @@ fn view(input: &str, strict: bool)
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
-        in_buf.as_raw_fd(),
+        &in_buf,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
@@ -775,7 +772,7 @@ fn list(input: &str, strict: bool)
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
-        in_buf.as_raw_fd(),
+        &in_buf,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
@@ -1031,7 +1028,7 @@ pub fn generic_open_file_pb(
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
-        file.as_raw_fd(),
+        &file,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,

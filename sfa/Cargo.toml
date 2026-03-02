@@ -50,7 +50,7 @@ serde_yml = "0.0.12"
 
 # Unix only
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29.0", features = ["fs"] }
+nix = { version = "0.31.2", features = ["fs"] }
 
 [dependencies.clap]
 version = "4.5"
