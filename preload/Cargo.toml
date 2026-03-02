@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2"
-mimalloc = "0.1.41"
+mimalloc = "0.1.48"
 libsfasta = { path = "../libsfasta", version = "0.3.5" }
 
 # Unix only
