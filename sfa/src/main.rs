@@ -517,15 +517,22 @@ fn faidx(
     .expect("Unable to execute faidx");
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
+    let mut missing = 0usize;
+
     for (id, maybe_sequence) in ids.iter().zip(sequences.iter()) {
         let Some(sequence) = maybe_sequence else {
-            panic!("No sequence found for {id}");
+            eprintln!("warning: ID not found: {id}");
+            missing += 1;
+            continue;
         };
 
         let record = format_faidx_record(id, sequence, line_length);
         stdout
             .write_all(record.as_bytes())
             .expect("Unable to write to stdout");
+    }
+    if missing > 0 {
+        eprintln!("warning: {missing} / {} IDs not found", ids.len());
     }
     let _ = stdout.flush();
 }
