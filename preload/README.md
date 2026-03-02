@@ -6,6 +6,8 @@ The crate builds `libsfasta_translator.so` and intercepts common zlib entrypoint
 `gzopen64`, `gzread`, `gzwrite`, `gzseek`, `gztell`, `gzgets`, `gzgetc`,
 `gzputc`, `gzungetc`, `gzeof`, `gzerror`, `gzclearerr`, `gzbuffer`,
 `gzsetparams`, `gzclose`, `gzclose_r`, `gzclose_w`, `gzdopen`, `gzoffset`,
+and common htslib BGZF entrypoints (`bgzf_open`, `bgzf_dopen`, `bgzf_read`,
+`bgzf_write`, `bgzf_seek`, `bgzf_close`, `bgzf_flush`).
 `uncompress`, `zlibVersion`, `mmap`, `munmap`).
 
 For `.sfasta` / `.sfa` paths opened through `gzopen*`, it converts stream output

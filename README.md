@@ -80,7 +80,7 @@ sfa --help
 
 ### Legacy interoperability
 
-This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that use `zlib`-style `gz*` APIs can read
+This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that use `zlib`/HTSlib APIs can read
 `*.sfasta` files via legacy compressed FASTA/FASTQ names (for example `*.fasta.gz`, `*.fa.gz`, `*.fna.gz`, `*.bgz`, `*.fgz`).
 
 Build the shim:
@@ -111,6 +111,8 @@ Or use the new `sfa run` entrypoint to avoid exporting `LD_PRELOAD` yourself:
 ```bash
 sfa run --preload /path/to/libsfasta_translator.so -- /tmp/read_sfasta genome.fasta.gz
 ```
+Legacy `htslib` callers that use BGZF APIs (`bgzf_open`, `bgzf_read`, `bgzf_seek`, `bgzf_close`, etc.) can use the same path-substitution behavior where
+available.
 
 `sfa run` sets `LD_PRELOAD` for the child process only and keeps it isolated to that command. If `--preload` is not
 provided, `sfa run` attempts to locate `libsfasta_translator.so` automatically (for example `./target/release/libsfasta_translator.so`).
