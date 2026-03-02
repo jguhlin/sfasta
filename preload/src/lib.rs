@@ -1725,13 +1725,38 @@ mod tests
     }
 
     #[test]
-    fn resolves_bgz_variants_to_sfasta_if_missing()
+    fn resolves_bgzf_variants_to_sfasta_if_missing()
     {
         let dir = mk_temp_dir();
         let gz = dir.join("assembly.fna.bgz");
         let sfasta = dir.join("assembly.fna.sfasta");
         fs::write(&sfasta, b"").expect("write sfasta");
         let resolved = resolve_sfasta_path(gz.to_str().expect("path"), "rb");
+        assert_eq!(resolved, sfasta.to_str().expect("path"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn respects_original_bgz_path_if_present()
+    {
+        let dir = mk_temp_dir();
+        let bgz = dir.join("assembly.fasta.bgz");
+        let sfasta = dir.join("assembly.fasta.sfasta");
+        fs::write(&bgz, b"").expect("write original bgz");
+        fs::write(&sfasta, b"").expect("write sfasta");
+        let resolved = resolve_sfasta_path(bgz.to_str().expect("path"), "rb");
+        assert_eq!(resolved, bgz.to_str().expect("path"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolves_fgz_variant_to_sfasta_if_missing()
+    {
+        let dir = mk_temp_dir();
+        let fgz = dir.join("assembly.fgz");
+        let sfasta = dir.join("assembly.sfasta");
+        fs::write(&sfasta, b"").expect("write sfasta");
+        let resolved = resolve_sfasta_path(fgz.to_str().expect("path"), "rb");
         assert_eq!(resolved, sfasta.to_str().expect("path"));
         fs::remove_dir_all(&dir).ok();
     }
