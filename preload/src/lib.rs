@@ -12,9 +12,6 @@ use libsfasta::prelude::*;
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-
-#[cfg(unix)]
 use nix::fcntl::{self, PosixFadviseAdvice};
 
 type RawGzFile = *mut c_void;
@@ -674,7 +671,7 @@ fn resolve_sfasta_path(original: &str, mode: &str) -> String
 fn fadvise_random(file: &std::fs::File) -> io::Result<()>
 {
     fcntl::posix_fadvise(
-        file.as_raw_fd(),
+        file,
         0,
         0,
         PosixFadviseAdvice::POSIX_FADV_RANDOM,
