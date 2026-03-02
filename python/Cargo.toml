@@ -12,5 +12,5 @@ name = "sfasta"
 crate-type = ["cdylib"]
 
 [dependencies]
-libsfasta = { path = "../libsfasta", version = "*" }
+libsfasta = { path = "../libsfasta", version = "0.3.4" }
 pyo3 = { version = "0.28.2", features = ["extension-module", "abi3-py38"] }

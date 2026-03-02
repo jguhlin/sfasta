@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 libc = "0.2"
 mimalloc = "0.1.41"
-libsfasta = { path = "../libsfasta", version = "*" }
+libsfasta = { path = "../libsfasta", version = "0.3.4" }
 
 # Unix only
 [target.'cfg(unix)'.dependencies]
