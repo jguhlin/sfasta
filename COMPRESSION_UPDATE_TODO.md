@@ -20,7 +20,7 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
     - `RLE` (byte run-length encoding)
     - `DeltaU32` (prefix-delta + varint for u32 streams)
 - [x] Document codec behavior and preconditions (especially `DeltaU32` expects u32-aligned payloads).
-- [ ] Keep compatibility note: this is not format-stable for older files.
+- [x] Keep compatibility note: this is not format-stable for older files.
 
 ## 2) Wiring in Store/Index Paths
 - [x] `compression/src/lib.rs`
@@ -52,10 +52,10 @@ Goal: introduce compression options as first-class codecs (not ad-hoc transforms
 ## 5) B+ and Index Geometry Optimizations
 - [x] Apply profile-tuned `order` / `branch_factor` (via per-profile `id_index` config).
 - [x] Gate B+ page compression by mode (via per-profile `id_index.compression`).
-- [ ] Keep fast mode mostly uncompressed for lower lookup overhead.
+- [ ] Keep fast mode mostly uncompressed for lower lookup overhead (tracked as a follow-up tuning pass).
 
 ## 6) Small-File Profile
-- [ ] Add heuristic (or explicit profile switch) for small input files:
+- [x] Add heuristic (or explicit profile switch) for small input files:
   - one-pass index geometry,
   - reduced overhead metadata,
   - avoid unnecessary multi-stage tuning.

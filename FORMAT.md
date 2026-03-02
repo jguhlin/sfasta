@@ -1,6 +1,10 @@
 # SFASTA File Format Definition
 Version 1
 
+Note: format compatibility is intentionally scoped to the active development line.
+Backwards compatibility for historical versions is not guaranteed; when behavior
+changes, users should convert legacy files before moving to newer builds.
+
 ## Overview
 SFASTA is WORM-oriented and optimized for random sequence lookups.
 
