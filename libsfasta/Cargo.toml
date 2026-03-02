@@ -87,3 +87,7 @@ generic-array = "1.0.0"
 numeric-array = "0.6"
 num-traits = "0.2.18"
 futures = "0.3.31"
+
+[[bench]]
+name = "front_coded"
+harness = false

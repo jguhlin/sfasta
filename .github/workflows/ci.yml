@@ -24,4 +24,4 @@ jobs:
       - run: cargo build -p sfasta-python --verbose
       - run: cargo test --verbose
       - run: python3 -m unittest python/tests/test_sfasta_bindings.py
-      - run: cargo bench -p libsfasta
+      - run: cargo bench -p libsfasta --bench front_coded
