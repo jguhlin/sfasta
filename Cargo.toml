@@ -6,6 +6,7 @@ members = [
 	"compression", 
 	"sfasta_index",
 	"preload",
+	"python",
 ]
 
 [patch.crates-io]

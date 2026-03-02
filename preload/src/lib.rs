@@ -40,19 +40,15 @@ type GzPutsFn = unsafe extern "C" fn(RawGzFile, *const c_char) -> c_int;
 type GzErrorFn = unsafe extern "C" fn(RawGzFile, *mut c_int) -> *const c_char;
 type GzClearErrFn = unsafe extern "C" fn(RawGzFile);
 type BgzfDopenFn = unsafe extern "C" fn(c_int, *const c_char) -> RawGzFile;
-type BgzfReadFn = unsafe extern "C" fn(
-    RawGzFile,
-    *mut c_void,
-    libc::size_t,
-) -> libc::ssize_t;
+type BgzfReadFn =
+    unsafe extern "C" fn(RawGzFile, *mut c_void, libc::size_t) -> libc::ssize_t;
 type BgzfWriteFn = unsafe extern "C" fn(
     RawGzFile,
     *const c_void,
     libc::size_t,
 ) -> libc::ssize_t;
 type BgzfCloseFn = unsafe extern "C" fn(RawGzFile) -> c_int;
-type BgzfSeekFn =
-    unsafe extern "C" fn(RawGzFile, i64, c_int) -> i64;
+type BgzfSeekFn = unsafe extern "C" fn(RawGzFile, i64, c_int) -> i64;
 type BgzfTellFn = unsafe extern "C" fn(RawGzFile) -> i64;
 type BgzfFlushFn = unsafe extern "C" fn(RawGzFile) -> c_int;
 type UncompressFn = unsafe extern "C" fn(
@@ -943,10 +939,8 @@ fn resolve_bgzf_dopen() -> BgzfDopenFn
 {
     static SYMBOL: OnceLock<BgzfDopenFn> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_NEXT,
-            b"bgzf_dopen\0".as_ptr() as *const _,
-        );
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"bgzf_dopen\0".as_ptr() as *const _);
         if sym.is_null() {
             panic!("preload: unable to resolve symbol bgzf_dopen");
         }
@@ -971,10 +965,8 @@ fn resolve_bgzf_write() -> BgzfWriteFn
 {
     static SYMBOL: OnceLock<BgzfWriteFn> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_NEXT,
-            b"bgzf_write\0".as_ptr() as *const _,
-        );
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"bgzf_write\0".as_ptr() as *const _);
         if sym.is_null() {
             panic!("preload: unable to resolve symbol bgzf_write");
         }
@@ -986,10 +978,8 @@ fn resolve_bgzf_close() -> BgzfCloseFn
 {
     static SYMBOL: OnceLock<BgzfCloseFn> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_NEXT,
-            b"bgzf_close\0".as_ptr() as *const _,
-        );
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"bgzf_close\0".as_ptr() as *const _);
         if sym.is_null() {
             panic!("preload: unable to resolve symbol bgzf_close");
         }
@@ -1027,10 +1017,8 @@ fn resolve_bgzf_flush() -> BgzfFlushFn
 {
     static SYMBOL: OnceLock<BgzfFlushFn> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_NEXT,
-            b"bgzf_flush\0".as_ptr() as *const _,
-        );
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"bgzf_flush\0".as_ptr() as *const _);
         if sym.is_null() {
             panic!("preload: unable to resolve symbol bgzf_flush");
         }
@@ -1311,7 +1299,8 @@ pub extern "C" fn bgzf_read(
     let gz_file = unsafe { &mut *file };
     match gz_file.mode {
         GzMode::Passthrough => {
-            let handle = gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
+            let handle =
+                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
             if handle.is_null() {
                 return -1;
             }
@@ -1336,7 +1325,8 @@ pub extern "C" fn bgzf_write(
     let gz_file = unsafe { &mut *file };
     match gz_file.mode {
         GzMode::Passthrough => {
-            let handle = gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
+            let handle =
+                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
             if handle.is_null() {
                 return -1;
             }
@@ -1353,7 +1343,8 @@ pub extern "C" fn bgzf_close(file: *mut GzFile) -> c_int
     let gz_file = unsafe { Box::from_raw(file) };
     match gz_file.mode {
         GzMode::Passthrough => {
-            let handle = gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
+            let handle =
+                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
             if handle.is_null() {
                 0
             } else {

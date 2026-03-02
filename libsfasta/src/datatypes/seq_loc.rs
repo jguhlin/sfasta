@@ -734,6 +734,10 @@ impl SeqLocsStore
     where
         R: Read + Seek + BufRead,
     {
+        if self.preloaded {
+            return Ok(());
+        }
+
         log::info!("Prefetching SeqLocs");
         self.preloaded_data.clear();
 
@@ -1198,5 +1202,48 @@ mod tests
         assert_eq!(seqloc.signal_pos(), 20..25);
         assert_eq!(seqloc.headers_pos(), 25..30);
         assert_eq!(seqloc.mods_pos(), 30..35);
+    }
+
+    #[test]
+    fn preloaded_seqlocs_are_idempotent()
+    {
+        let mut seqloc = SeqLoc::new();
+        let dummy_locs = vec![
+            Loc::new(0, 0, 10),
+            Loc::new(1, 0, 10),
+            Loc::new(2, 0, 10),
+            Loc::new(3, 0, 10),
+            Loc::new(4, 0, 10),
+        ];
+        seqloc.add_locs(
+            &dummy_locs,
+            &dummy_locs,
+            &dummy_locs,
+            &dummy_locs,
+            &dummy_locs,
+            &dummy_locs,
+            &dummy_locs,
+        );
+
+        let mut store = SeqLocsStoreBuilder::new();
+        store.add_to_index(seqloc.clone());
+        let mut store_buf = Vec::new();
+        {
+            let mut out = std::io::Cursor::new(&mut store_buf);
+            let mut out = std::io::BufWriter::new(&mut out);
+            store
+                .write_to_buffer(&mut out)
+                .expect("Unable to write seqloc store");
+        }
+
+        let mut in_buf = std::io::Cursor::new(store_buf);
+        let mut store = SeqLocsStore::from_existing(0, &mut in_buf).unwrap();
+
+        store.get_all_seqlocs(&mut in_buf).unwrap();
+        let first = store.get_seqloc(&mut in_buf, 0).unwrap().unwrap();
+        store.get_all_seqlocs(&mut in_buf).unwrap();
+        let second = store.get_seqloc(&mut in_buf, 0).unwrap().unwrap();
+
+        assert_eq!(first, second);
     }
 }

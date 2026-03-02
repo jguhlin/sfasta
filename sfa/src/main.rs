@@ -290,7 +290,8 @@ enum Commands
     Run
     {
         /// Optional explicit preload library path (defaults to
-        /// target/release|debug/libsfasta_translator.so when available).
+        /// target/release|debug/libsfasta_translator.so when
+        /// available).
         #[clap(short, long)]
         preload: Option<String>,
         /// The command to run under LD_PRELOAD.
@@ -826,72 +827,58 @@ fn view(input: &str, strict: bool)
     )
     .expect("Fadvise Failed");
 
-    let sfasta =
+    let mut sfasta =
         SfastaParser::open_from_buffer(BufReader::new(in_buf)).unwrap();
 
     if sfasta.seqlocs.is_none() {
         panic!("File is empty or corrupt");
     }
 
-    let _line_length = 80;
+    let line_length = 80usize;
 
     let stdout = std::io::stdout().lock();
-    let _stdout = std::io::BufWriter::new(stdout);
-    let _common = b"> \n";
+    let mut stdout = std::io::BufWriter::new(stdout);
 
-    // let seqlocs = sfasta.get_seqlocs().unwrap().unwrap().to_vec();
+    sfasta.get_seqlocs().unwrap();
 
-    // for seqloc in seqlocs {
-    // let id = sfasta.get_id(seqloc.get_ids()).unwrap();
-    //
-    // stdout.write_all(&common[..1]).unwrap();
-    // stdout.write_all(id.as_bytes()).unwrap();
-    //
-    // if seqloc.has_headers() {
-    // stdout
-    // .write_all(
-    // sfasta
-    // .get_header(seqloc.get_headers())
-    // .expect("Unable to fetch header")
-    // .as_bytes(),
-    // )
-    // .unwrap();
-    // }
-    //
-    // stdout.write_all(b"\n").unwrap();
-    //
-    // let sequence = sfasta
-    // .get_sequence(seqloc.get_sequence(), seqloc.get_masking())
-    // .expect("Unable to fetch sequence");
-    //
-    // #[cfg(nightly)]
-    // {
-    // let newlines = (0..1).map(|_|
-    // std::io::IoSlice::new(b"\n")).cycle(); let x = sequence
-    // .chunks(line_length)
-    // .map(|x| std::io::IoSlice::new(x))
-    // .zip(newlines)
-    // .map(|x| [x.0, x.1])
-    // .flatten()
-    // .collect::<Vec<_>>();
-    // stdout.write_all_vectored(&mut x).unwrap();
-    // }
-    //
-    // #[cfg(not(nightly))]
-    // {
-    // sequence.chunks(line_length).for_each(|x| {
-    // stdout.write_all(x).unwrap();
-    // stdout.write_all(b"\n").unwrap();
-    // });
-    // }
-    //
-    // 60 matches samtools faidx output
-    // But 80 is common elsewhere...
-    //
-    // print_sequence(&mut stdout, &sequence, 80);
-    // stdout.flush().expect("Unable to flush stdout buffer");
-    //
-    // }
+    for i in 0..sfasta.len() {
+        let Some(seqloc) = sfasta.get_seqloc(i).unwrap() else {
+            continue;
+        };
+
+        let Some(sequence) = sfasta.get_sequence_by_seqloc(&seqloc).unwrap()
+        else {
+            continue;
+        };
+
+        let query =
+            String::from_utf8_lossy(sequence.id.as_deref().unwrap_or(&[]))
+                .to_string();
+        stdout.write_all(b">").unwrap();
+        stdout.write_all(query.as_bytes()).unwrap();
+        if let Some(header) = sequence.header {
+            stdout.write_all(b" ").unwrap();
+            stdout.write_all(&header).unwrap();
+        }
+        stdout.write_all(b"\n").unwrap();
+
+        if let Some(sequence_bytes) = sequence.sequence {
+            let chunks = sequence_bytes.chunks_exact(line_length);
+            let remainder = chunks.remainder();
+            chunks.for_each(|chunk| {
+                stdout.write_all(chunk).unwrap();
+                stdout.write_all(b"\n").unwrap();
+            });
+            if !remainder.is_empty() {
+                stdout.write_all(remainder).unwrap();
+                stdout.write_all(b"\n").unwrap();
+            }
+        } else {
+            stdout.write_all(b"\n").unwrap();
+        }
+    }
+
+    stdout.flush().expect("Unable to flush stdout buffer");
 }
 
 fn list(input: &str, strict: bool)
