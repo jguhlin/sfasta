@@ -1,6 +1,10 @@
 # Compressed Blocks
 
-Compressed blocks are contiguous blocks of data compressed with the [specified compression algorithm and level](./parameters.md). These blocks are stored as they are created, and thus in no logical order. 
+Compressed blocks are contiguous blocks of data compressed with the configured
+codec and level.
+
+These blocks are written as sequence data is processed and remain
+independent for decompression.
 
 Compressed blocks can be data of any type:
 * Sequence
@@ -8,4 +12,5 @@ Compressed blocks can be data of any type:
 * Sequence Header / ID
 * Sequence Masking
 
-Each block is given a numeric ID (starting at 0), and a location (start and end) in the file. This is later stored in the [block index](../block_index.md)
+Each block is given a numeric ID (starting at 0), and a location (start and end) in the file.
+The locations are stored in a [block index](../block_index.md) (`PagedArray`).
