@@ -237,18 +237,73 @@ pub(crate) fn read_directory_on_disk<R>(
 where
     R: Read,
 {
+    let sanitize = |value: u64| if value == u64::MAX { 0 } else { value };
+
     Ok(DirectoryOnDisk {
-        index_loc: read_u64_le(input)?,
-        ids_loc: read_u64_le(input)?,
-        seqlocs_loc: read_u64_le(input)?,
-        scores_loc: read_u64_le(input)?,
-        masking_loc: read_u64_le(input)?,
-        headers_loc: read_u64_le(input)?,
-        sequences_loc: read_u64_le(input)?,
-        flags_loc: read_u64_le(input)?,
-        modifications_loc: read_u64_le(input)?,
-        signals_loc: read_u64_le(input)?,
+        index_loc: sanitize(read_u64_le(input)?),
+        ids_loc: sanitize(read_u64_le(input)?),
+        seqlocs_loc: sanitize(read_u64_le(input)?),
+        scores_loc: sanitize(read_u64_le(input)?),
+        masking_loc: sanitize(read_u64_le(input)?),
+        headers_loc: sanitize(read_u64_le(input)?),
+        sequences_loc: sanitize(read_u64_le(input)?),
+        flags_loc: sanitize(read_u64_le(input)?),
+        modifications_loc: sanitize(read_u64_le(input)?),
+        signals_loc: sanitize(read_u64_le(input)?),
     })
+}
+
+fn parse_header_with_profile<R>(
+    input: &mut R,
+) -> io::Result<(
+    CompressionProfileKind,
+    DirectoryOnDisk,
+    Parameters,
+    Metadata,
+    Vec<CompressionProfile>,
+)>
+where
+    R: Read + Seek,
+{
+    let profile = read_profile_id(input)?;
+    let directory = read_directory_on_disk(input)?;
+    let parameters = read_parameters(input)?;
+    let metadata = read_metadata(input)?;
+
+    let compression_profiles = read_profile_table(input)
+        .unwrap_or_else(|_| vec![CompressionProfile::preset_default()]);
+
+    Ok((
+        profile,
+        directory,
+        parameters,
+        metadata,
+        compression_profiles,
+    ))
+}
+
+fn parse_header_without_profile<R>(
+    input: &mut R,
+) -> io::Result<(
+    CompressionProfileKind,
+    DirectoryOnDisk,
+    Parameters,
+    Metadata,
+)>
+where
+    R: Read + Seek,
+{
+    let directory = read_directory_on_disk(input)?;
+    let parameters = read_parameters(input)?;
+
+    let metadata = read_metadata(input).unwrap_or_else(|_| Metadata::default());
+
+    Ok((
+        CompressionProfileKind::Default,
+        directory,
+        parameters,
+        metadata,
+    ))
 }
 
 pub(crate) fn write_parameters<W>(
@@ -300,43 +355,79 @@ where
 
 pub(crate) fn read_metadata<R>(input: &mut R) -> io::Result<Metadata>
 where
-    R: Read,
+    R: Read + Seek,
 {
-    let metadata_version = read_u8_le(input)?;
-    if metadata_version != SFASTA_METADATA_FORMAT_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Unsupported metadata format version: {metadata_version}"),
-        ));
+    let metadata_start = input.stream_position()?;
+
+    let read_manual_metadata = |input: &mut R| -> io::Result<Metadata> {
+        Ok(Metadata {
+            created_by: read_optional_string(input)?,
+            citation_doi: read_optional_string(input)?,
+            citation_url: read_optional_string(input)?,
+            citation_authors: read_optional_string(input)?,
+            date_created: read_u64_le(input)?,
+            title: read_optional_string(input)?,
+            description: read_optional_string(input)?,
+            notes: read_optional_string(input)?,
+            download_url: read_optional_string(input)?,
+            homepage_url: read_optional_string(input)?,
+            version: match read_u8_le(input)? {
+                0 => None,
+                1 => Some(usize::try_from(read_u64_le(input)?).map_err(
+                    |_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Metadata.version value does not fit usize",
+                        )
+                    },
+                )?),
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid metadata version marker: {other}"),
+                    ));
+                }
+            },
+        })
+    };
+
+    let first_byte = read_u8_le(input)?;
+    if first_byte == SFASTA_METADATA_FORMAT_VERSION {
+        input.seek(SeekFrom::Start(metadata_start + 1))?;
+        return read_manual_metadata(input);
     }
 
-    Ok(Metadata {
-        created_by: read_optional_string(input)?,
-        citation_doi: read_optional_string(input)?,
-        citation_url: read_optional_string(input)?,
-        citation_authors: read_optional_string(input)?,
-        date_created: read_u64_le(input)?,
-        title: read_optional_string(input)?,
-        description: read_optional_string(input)?,
-        notes: read_optional_string(input)?,
-        download_url: read_optional_string(input)?,
-        homepage_url: read_optional_string(input)?,
-        version: match read_u8_le(input)? {
-            0 => None,
-            1 => Some(usize::try_from(read_u64_le(input)?).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Metadata.version value does not fit usize",
-                )
-            })?),
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Invalid metadata version marker: {other}"),
-                ));
-            }
-        },
-    })
+    input.seek(SeekFrom::Start(metadata_start))?;
+    if let Ok(metadata) = bincode::decode_from_std_read::<Metadata, _, _>(
+        input,
+        bincode::config::standard().with_fixed_int_encoding(),
+    ) {
+        return Ok(metadata);
+    }
+    input.seek(SeekFrom::Start(metadata_start))?;
+    if let Ok(metadata) = bincode::decode_from_std_read::<Metadata, _, _>(
+        input,
+        bincode::config::standard(),
+    ) {
+        return Ok(metadata);
+    }
+
+    input.seek(SeekFrom::Start(metadata_start))?;
+    if let Ok(metadata) = read_manual_metadata(input) {
+        return Ok(metadata);
+    }
+
+    input.seek(SeekFrom::Start(metadata_start + 1))?;
+    match read_u8_le(input) {
+        Ok(0) | Ok(1) => {
+            input.seek(SeekFrom::Start(metadata_start + 1))?;
+            read_manual_metadata(input)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unsupported metadata format marker: {first_byte}"),
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1661,14 +1752,10 @@ impl<'sfa> SfastaParser<'sfa>
                 return Err(format!("Error reading SFASTA version: {y}"));
             }
         };
-        let compression_profile = match read_profile_id(&mut in_buf) {
-            Ok(x) => x,
-            Err(y) => {
-                return Err(format!(
-                    "Error reading SFASTA compression profile: {y}"
-                ));
-            }
-        };
+        let header_position = in_buf.stream_position().map_err(|x| {
+            format!("Error reading SFASTA header position: {x}")
+        })?;
+
         if version != SFASTA_FORMAT_VERSION {
             return Result::Err(format!(
                 "Invalid SFASTA Format. File is version {} but this library only supports version 1",
@@ -1676,14 +1763,37 @@ impl<'sfa> SfastaParser<'sfa>
             ));
         }
 
-        let directory = read_directory_on_disk(&mut in_buf)
-            .map_err(|x| format!("Error reading SFASTA directory: {x}"))?;
-        let parameters = read_parameters(&mut in_buf)
-            .map_err(|x| format!("Error reading SFASTA parameters: {x}"))?;
-        let metadata = read_metadata(&mut in_buf)
-            .map_err(|x| format!("Error reading SFASTA metadata: {x}"))?;
-        let compression_profiles = read_profile_table(&mut in_buf)
-            .unwrap_or_else(|_| vec![CompressionProfile::preset_default()]);
+        let (
+            compression_profile,
+            directory,
+            parameters,
+            metadata,
+            compression_profiles,
+        ) = match parse_header_with_profile(&mut in_buf) {
+            Ok(result) => result,
+            Err(_) => {
+                in_buf.seek(SeekFrom::Start(header_position)).map_err(|x| {
+                    format!(
+                        "Error resetting buffer for legacy header parse: {x}"
+                    )
+                })?;
+
+                let (compression_profile, directory, parameters, metadata) =
+                    parse_header_without_profile(&mut in_buf).map_err(|x| {
+                        format!(
+                            "Error reading SFASTA legacy header (without profile): {x}"
+                        )
+                    })?;
+
+                (
+                    compression_profile,
+                    directory,
+                    parameters,
+                    metadata,
+                    vec![CompressionProfile::preset_default()],
+                )
+            }
+        };
         let default_profile = CompressionProfile::preset_default();
         let active_profile = compression_profiles
             .get(usize::from(compression_profile.to_u8()))
@@ -1723,12 +1833,13 @@ impl<'sfa> SfastaParser<'sfa>
             sfasta.index = None;
         }
 
-        log::info!("SeqLocs");
-        in_buf
-            .seek(SeekFrom::Start(sfasta.directory.seqlocs_loc.unwrap().get()))
-            .expect("Unable to work with seek API");
-
         if sfasta.directory.seqlocs_loc.is_some() {
+            log::info!("SeqLocs");
+            in_buf
+                .seek(SeekFrom::Start(
+                    sfasta.directory.seqlocs_loc.unwrap().get(),
+                ))
+                .expect("Unable to work with seek API");
             let seqlocs_loc = sfasta.directory.seqlocs_loc.unwrap().get();
             let seqlocs =
                 match SeqLocsStore::from_existing(seqlocs_loc, &mut in_buf) {
@@ -1742,21 +1853,25 @@ impl<'sfa> SfastaParser<'sfa>
             sfasta.seqlocs = Some(seqlocs);
         }
 
-        let sequenceblocks =
-            BytesBlockStore::from_buffer_with_compression_config(
-                &mut in_buf,
-                sfasta.directory.sequences_loc.unwrap().get(),
-                Some(&active_profile.data.sequence),
-            );
+        if let Some(sequences_loc) = sfasta.directory.sequences_loc {
+            let sequenceblocks =
+                BytesBlockStore::from_buffer_with_compression_config(
+                    &mut in_buf,
+                    sequences_loc.get(),
+                    Some(&active_profile.data.sequence),
+                );
 
-        if sequenceblocks.is_err() {
-            return Result::Err(format!(
-                "Error reading SFASTA sequence blocks: {:?}",
-                sequenceblocks.err()
-            ));
+            if sequenceblocks.is_err() {
+                return Result::Err(format!(
+                    "Error reading SFASTA sequence blocks: {:?}",
+                    sequenceblocks.err()
+                ));
+            }
+
+            sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
+        } else {
+            sfasta.sequenceblocks = None;
         }
-
-        sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
 
         log::info!("Opening Headers");
         if sfasta.directory.headers_loc.is_some() {
@@ -2831,5 +2946,30 @@ mod tests
         assert_eq!(async_batch.remove(0), Some(7));
         assert_eq!(async_batch.remove(0), Some(5));
         assert_eq!(async_batch.remove(0), None);
+    }
+
+    #[test]
+    pub fn test_read_metadata_legacy_format_version_0()
+    {
+        let metadata = Metadata::default();
+        let mut bytes = Vec::new();
+
+        write_u8_le(&mut bytes, 0).unwrap();
+        write_optional_string(&mut bytes, &metadata.created_by).unwrap();
+        write_optional_string(&mut bytes, &metadata.citation_doi).unwrap();
+        write_optional_string(&mut bytes, &metadata.citation_url).unwrap();
+        write_optional_string(&mut bytes, &metadata.citation_authors).unwrap();
+        write_u64_le(&mut bytes, metadata.date_created).unwrap();
+        write_optional_string(&mut bytes, &metadata.title).unwrap();
+        write_optional_string(&mut bytes, &metadata.description).unwrap();
+        write_optional_string(&mut bytes, &metadata.notes).unwrap();
+        write_optional_string(&mut bytes, &metadata.download_url).unwrap();
+        write_optional_string(&mut bytes, &metadata.homepage_url).unwrap();
+        write_u8_le(&mut bytes, 0).unwrap();
+
+        let mut input = Cursor::new(bytes);
+        let decoded = read_metadata(&mut input).unwrap();
+
+        assert_eq!(decoded, metadata);
     }
 }
