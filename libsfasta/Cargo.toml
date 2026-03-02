@@ -46,7 +46,7 @@ bzip2 = { version = "0.6", features = ["static"] }
 binout = "0.3"
 rayon = "1.10.0"
 num = { version = "0.4.1", features = ["alloc", "libm"] }
-pulp = "0.21"
+pulp = "0.22"
 
 # getrandom = { version = "0.2.10", features = ["js"] }
 # bumpalo = "3.13.0"
