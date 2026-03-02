@@ -24,6 +24,10 @@ Raw outputs are stored under:
 - `perf_baseline_2026-03-03/faidx_threads.md`
 - `perf_baseline_2026-03-03/conversion_scaling_threads.csv`
 - `perf_baseline_2026-03-03/conversion_scaling_threads.md`
+- `perf_baseline_2026-03-03/faidx_threads_nt_randids.csv`
+- `perf_baseline_2026-03-03/faidx_threads_nt_randids.md`
+- `perf_baseline_2026-03-03/faidx_threads_nt_valid_ids.csv`
+- `perf_baseline_2026-03-03/faidx_threads_nt_valid_ids.md`
 
 ### Blocksize 16384 kbp, threads=14
 - `sfa convert --blocksize 16384` (default profile): **29.012 s** mean (3 runs)
@@ -82,12 +86,57 @@ Observations:
 
 Future faidx baselines should generally use 8, 16, and 24 threads (lower thread counts provide little insight at this scale).
 
+## Long-Haul NT Sweep (Fresh Rebuild)
+Workload: `/mnt/data2/nt/nt.gz` rebuilt into `/tmp/nt_reference.sfasta` with:
+`sfa convert --threads 24 --blocksize 32768 /tmp/nt_reference.gz` (where `/tmp/nt_reference.gz` symlinks to `/mnt/data2/nt/nt.gz`).
+
+Observed conversion time (one run):
+- `/usr/bin/time ./sfa convert ...`: **4091.67 s** (`real`), with `user 30851.06`, `sys 4537.59`.
+
+Output size:
+- `nt.gz` (input): `216,968,193,080` bytes (`~202 GB`)
+- `nt_reference.sfasta` (new build): `155,940,780,872` bytes (`~146 GB`)
+- Compression ratio: **0.719×** of input.
+
+## Faidx Thread/Mode Baseline (NT, mixed-validity IDs)
+Workload: `/tmp/nt_reference.sfasta` with `500` IDs sampled from legacy `nt.fai` (some IDs may miss; see next section), warm cache.
+
+From `perf_baseline_2026-03-03/faidx_threads_nt_randids.csv`:
+- sync-8: **25.363 s**
+- async-8: **25.396 s**
+- sync-16: **22.261 s**
+- async-16: **21.583 s**
+- sync-24: **23.878 s**
+- async-24: **22.868 s**
+
+Observations:
+- Mixed-validity workload was roughly flat from 8→16 and regressed at 24 in this run, likely due workload noise (I/O/cache variance and unresolved IDs).
+- In this exact run, best result was `async-16`.
+
+## Faidx Thread/Mode Baseline (NT, valid IDs)
+Workload: `/tmp/nt_reference.sfasta` with `500` IDs confirmed present by `sfa list`.
+
+From `perf_baseline_2026-03-03/faidx_threads_nt_valid_ids.csv`:
+- sync-8: **9.595 s**
+- async-8: **9.496 s**
+- sync-16: **10.348 s**
+- async-16: **10.323 s**
+- sync-24: **12.880 s**
+- async-24: **12.849 s**
+
+Observations:
+- Cache-aware valid-ID workload remains fastest at 8 threads for this query mix and dataset.
+- `sync-16`/`async-16` are not beneficial here, and 24 threads is clearly worse in this run.
+
 ## Commands Used
 - `SFA_BIN=$(realpath ./target/release/sfa) THREADS_OVERRIDE='1 2 4 8' RUNS=5 ./bench_scripts/bench_faidx_threads.sh /tmp/aves_refprot.sfasta /tmp/aves_refprot_random_ids_500.txt 5 perf_baseline_2026-03-02`
 - `SFA_BIN=$(realpath ./target/release/sfa) THREADS_OVERRIDE='8 16 24' RUNS=5 ./bench_scripts/bench_faidx_threads.sh /tmp/aves_refprot.sfasta /tmp/aves_refprot_random_ids_500.txt 5 perf_baseline_2026-03-03`
 - `hyperfine --runs 3 --warmup 1 --export-csv /mnt/data/development/sfasta/perf_baseline_2026-03-03/conversion_scaling_threads.csv --export-markdown /mnt/data/development/sfasta/perf_baseline_2026-03-03/conversion_scaling_threads.md '... --threads 8 ...' '... --threads 16 ...' '... --threads 24 ...'`
+- `ln -sf /mnt/data2/nt/nt.gz /tmp/nt_reference.gz && /usr/bin/time ./target/release/sfa convert --threads 24 --blocksize 32768 /tmp/nt_reference.gz`
 - `hyperfine ...` commands listed in `perf_baseline_2026-03-02/conversion.csv`/`.md` for conversion checks
 - `/usr/bin/time ./target/release/sfa convert --threads 14 --blocksize 16384 --archive /tmp/aves_refprot_archive.fasta >/tmp/archive_convert.out`
+- `SFA_BIN=$(realpath ./target/release/sfa) THREADS_OVERRIDE='8 16 24' RUNS=3 ./bench_scripts/bench_faidx_threads.sh /tmp/nt_reference.sfasta /tmp/nt_random_ids_500.txt 3 /tmp/perf_nt_longhaul_2026-03-03`
+- `SFA_BIN=$(realpath ./target/release/sfa) THREADS_OVERRIDE='8 16 24' RUNS=3 ./bench_scripts/bench_faidx_threads.sh /tmp/nt_reference.sfasta /tmp/nt_reference_ids_500_valid.txt 3 /tmp/perf_nt_longhaul_valid_2026-03-03`
 
 Next baseline step (optional):
 - Add the same suite against a larger mixed workload (single nucleotide, protein + huge-ID-space).
