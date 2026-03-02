@@ -21,7 +21,6 @@ path = "src/main.rs"
 
 [dependencies]
 libsfasta = { path = "../libsfasta", version = "0.3.4" }
-compression = { path = "../compression", version = "0.0.1" }
 
 crossbeam = "0.8.4"
 sigpipe = "0.1.3"

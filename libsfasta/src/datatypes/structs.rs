@@ -1,6 +1,6 @@
 use std::{any::Any, io::prelude::*};
 
-use libcompression::*;
+use crate::libcompression::*;
 
 // SuperTrait -- needed for pyO3
 pub trait ReadAndSeek: Read + Seek + BufRead {}

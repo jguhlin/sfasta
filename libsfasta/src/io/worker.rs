@@ -15,7 +15,7 @@ use std::{
 
 use flume::{Receiver, Sender};
 
-use libcompression::*;
+use crate::libcompression::*;
 
 pub struct Worker<W: Write + Seek + Send + Seek + 'static>
 {
@@ -114,15 +114,20 @@ fn worker<W>(
 
         if !output_buffer.is_empty() {
             // Get current location
-            output_buffer.iter().enumerate().for_each(|(i, x)| {
-                let loc = &output_locs[i];
-                loc.store(output.stream_position().unwrap(), Ordering::Relaxed);
-                let x_len = x.len() as u32;
-                output
-                    .write_all(&x_len.to_le_bytes())
-                    .expect("Unable to write compressed block length");
-                output.write_all(x).expect("Unable to write block bytes");
-            });
+            output_buffer.iter().enumerate().for_each(
+                |(i, x): (usize, &Vec<u8>)| {
+                    let loc: &Arc<AtomicU64> = &output_locs[i];
+                    loc.store(
+                        output.stream_position().unwrap(),
+                        Ordering::Relaxed,
+                    );
+                    let x_len = x.len() as u32;
+                    output
+                        .write_all(&x_len.to_le_bytes())
+                        .expect("Unable to write compressed block length");
+                    output.write_all(x).expect("Unable to write block bytes");
+                },
+            );
 
             output_buffer.clear();
             output_locs.clear();

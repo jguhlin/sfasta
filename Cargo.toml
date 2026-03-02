@@ -3,7 +3,6 @@ resolver = "2"
 members = [
 	"libsfasta",
 	"sfa",
-	"compression", 
 	"sfasta_index",
 	"preload",
 	"python",

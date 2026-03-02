@@ -28,7 +28,7 @@ use std::{
     ops::Range,
 };
 
-use libcompression::*;
+use crate::libcompression::*;
 use sfasta_index::{
     fixed_width::{BlockLocator, OffsetOnly},
     paged_array::{PagedArray, PagedArrayBuilder},

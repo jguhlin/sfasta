@@ -18,8 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{datatypes::*, formats::*};
-use libcompression::*;
+use crate::{datatypes::*, formats::*, libcompression::*};
 use sfasta_index::BPlusTreeBuilder;
 use std::cmp::Reverse;
 

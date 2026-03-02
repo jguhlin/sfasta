@@ -1,6 +1,8 @@
-use crate::fixed_width::FixedWidthValue;
-use libcompression::{
-    CompressionConfig, CompressionTransform, CompressionType,
+use crate::{
+    fixed_width::FixedWidthValue,
+    libcompression::{
+        CompressionConfig, CompressionTransform, CompressionType,
+    },
 };
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},

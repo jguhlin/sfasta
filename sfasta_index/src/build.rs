@@ -3,10 +3,10 @@ use crate::{
         encode_front_coded_string_u32,
         encode_front_coded_string_u32_with_restart,
     },
+    libcompression::{
+        CompressionConfig, CompressionTransform, CompressionType,
+    },
     Key, Value,
-};
-use libcompression::{
-    CompressionConfig, CompressionTransform, CompressionType,
 };
 use std::{
     cmp::Ordering,

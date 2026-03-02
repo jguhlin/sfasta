@@ -6,10 +6,12 @@ use std::{
 use simdutf8::basic::from_utf8;
 
 use super::Builder;
-use crate::datatypes::{
-    BlockStoreError, BytesBlockStore, BytesBlockStoreBuilder, Loc,
+use crate::{
+    datatypes::{
+        BlockStoreError, BytesBlockStore, BytesBlockStoreBuilder, Loc,
+    },
+    libcompression::*,
 };
-use libcompression::*;
 
 pub struct StringBlockStoreBuilder
 {

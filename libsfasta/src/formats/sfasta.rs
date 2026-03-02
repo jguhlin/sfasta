@@ -9,7 +9,7 @@ use std::{
     sync::RwLock,
 };
 
-use libcompression::CompressionConfig;
+use crate::libcompression::CompressionConfig;
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
 
@@ -427,7 +427,7 @@ impl IdIndex
                             continue;
                         }
 
-                        let bytes = match &page_meta.tree_compression {
+                        let bytes: Vec<u8> = match &page_meta.tree_compression {
                             Some(compression) => {
                                 match compression.decompress(&bytes) {
                                     Ok(decompressed) => decompressed,
@@ -579,7 +579,7 @@ impl IdIndex
                             }
                         };
 
-                        let bytes = match &page_meta.tree_compression {
+                        let bytes: Vec<u8> = match &page_meta.tree_compression {
                             Some(compression) => match compression
                                 .decompress(&bytes)
                             {

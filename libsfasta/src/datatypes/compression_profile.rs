@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use libcompression::{CompressionConfig, CompressionType};
+use crate::libcompression::{CompressionConfig, CompressionType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -325,7 +325,7 @@ impl IndexCompressionProfile
 mod tests
 {
     use super::*;
-    use libcompression::CompressionType;
+    use crate::libcompression::CompressionType;
 
     #[test]
     fn test_parsing_compression_profile()

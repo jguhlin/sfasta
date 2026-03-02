@@ -11,8 +11,7 @@ use std::{
 use crossbeam::utils::Backoff;
 
 use super::Builder;
-use crate::datatypes::Loc;
-use libcompression::*;
+use crate::{datatypes::Loc, libcompression::*};
 use sfasta_index::{
     fixed_width::OffsetOnly,
     paged_array::{PagedArray, PagedArrayBuilder},
@@ -106,7 +105,9 @@ fn write_compression_config<W: Write>(
 
     match &config.compression_dict {
         Some(v) => {
-            write_u32_le(&mut out_buf, v.len() as u32);
+            let dict_len = u32::try_from(v.len())
+                .expect("compression dictionary too large for u32 length");
+            write_u32_le(&mut out_buf, dict_len);
             out_buf.write_all(v).unwrap();
         }
         None => {
