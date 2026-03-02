@@ -1,6 +1,6 @@
 [package]
 name = "libsfasta"
-version = "0.3.4"
+version = "0.3.5"
 authors = ["Joseph Guhlin <joseph.guhlin@gmail.com>"]
 edition = "2024"
 rust-version = "1.92"

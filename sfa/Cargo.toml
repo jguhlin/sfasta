@@ -1,6 +1,6 @@
 [package]
 name = "sfasta"
-version = "0.3.5"
+version = "0.3.6"
 authors = ["Joseph Guhlin <joseph.guhlin@gmail.com>"]
 edition = "2021"
 rust-version = "1.92"
@@ -20,7 +20,7 @@ name = "sfa"
 path = "src/main.rs"
 
 [dependencies]
-libsfasta = { path = "../libsfasta", version = "0.3.4" }
+libsfasta = { path = "../libsfasta", version = "0.3.5" }
 
 crossbeam = "0.8.4"
 sigpipe = "0.1.3"
