@@ -1,4 +1,4 @@
-# SFASTA Index Migration TODO
+# SFASTA Index Migration Plan
 
 - [x] 0. Rename and normalize naming
   - [x] Remove `bulk_load_bplus_tree/` crate directory and keep only `sfasta_index/`.

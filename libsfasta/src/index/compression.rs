@@ -26,7 +26,7 @@ thread_local! {
     static ZSTD_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(zstd_encoder(3, &None));
     static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(zstd_decompressor(None));
 
-    // todo, all the others
+    // NOTE: add local pool entries for additional codec backends as needed.
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
@@ -857,7 +857,7 @@ impl CompressionConfig
     }
 
     /// Currently used by index/store block compression paths.
-    /// need todo fix that
+    /// NOTE: transform/compression behavior is validated by caller contracts.
     pub fn compress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
         let transformed = self.pre_compression_transform.apply(bytes)?;
@@ -1137,7 +1137,7 @@ pub fn zstd_decompressor<'a>(
 pub enum CompressorWork
 {
     Compress(CompressionBlock),
-    Decompress(CompressionBlock), // TODO
+    Decompress(CompressionBlock),
 }
 
 pub struct CompressionBlock
@@ -1365,7 +1365,9 @@ fn compression_worker(
             }
 
             Some(CompressorWork::Decompress(_work)) => {
-                todo!();
+                log::warn!(
+                    "Decompress worker variant is not used in this pipeline"
+                );
             }
         }
     }

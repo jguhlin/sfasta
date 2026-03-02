@@ -1,4 +1,4 @@
-# Bincode Hand-Roll TODO
+# Bincode Hand-Roll Notes
 
 ## Status: Completed
 - [x] `sfasta_index` page codecs are now manual LE encoders/decoders for hot paths:

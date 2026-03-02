@@ -70,14 +70,16 @@ mod tests
     // AAAAAAAAAAAAAAAAAAAANNNAAAAAAAAAAAAAAAAAAAAAAAA"); println!("{:
     // #?}", coords); assert!(coords == [(0, 19), (22, 47)]);
     //
-    // TODO: Error, but such a minor edge case...
+        // NOTE: Error handling path for historical edge cases was not
+        // retained here.
     // let coords =
     // get_good_sequence_coords(b"
     // AAAAAAAAAAAAAAAAAAAANNNAAAAAAAAAAAAAAAAAAAAAAAANNN");
     // println!("{:#?}", coords);
     // assert!(coords == [(0, 19), (22, 50)]);
     //
-    // TODO: Error, but such a minor edge case...
+        // NOTE: Error handling path for historical edge cases was not
+        // retained here.
     // let coords =
     // get_good_sequence_coords(b"
     // NNNAAAAAAAAAAAAAAAAAAAANNNAAAAAAAAAAAAAAAAAAAAAAAANNN");

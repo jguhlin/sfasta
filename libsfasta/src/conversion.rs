@@ -717,8 +717,7 @@ impl Converter
             self.compression_profile.block_size * 1024,
         );
 
-        // TODO: Here is where we would write out the Seqinfo stream (if it's
-        // decided to do it)
+        // NOTE: Seqinfo stream write path is disabled in this build.
 
         // The index points to the location of the Location structs.
         // Location blocks are chunked into SEQLOCS_CHUNK_SIZE
@@ -727,7 +726,7 @@ impl Converter
         // This will then point to the different location blocks where the
         // sequence is...
         //
-        // TODO: Optional index can probably be handled better...
+        // NOTE: Optional index handling can probably be handled better.
         let seqlocs_location: u64;
 
         let mut out_buffer_thread = out_buffer.lock().unwrap();
@@ -865,11 +864,11 @@ impl Converter
             IdIndexBuildInputWriter::new(self.id_index_chunk_records)
                 .expect("Unable to create id index spill writer");
 
-        // TODO: Multithread this part -- maybe, now with compression logic
+        // NOTE: multithread this part -- maybe, now with compression logic
         // into a threadpool maybe not... Idea: split into queue's for
         // headers, IDs, sequence, etc.... Thread that handles the
         // heavy lifting of the incoming Seq structs
-        // TODO: Set compression stuff here...
+        // NOTE: set compression handling in this section.
         // And batch this part...
 
         let compression_workers_thread = Arc::clone(&compression_workers);
@@ -878,7 +877,7 @@ impl Converter
         seqlocs =
             seqlocs.with_compression(self.compression_profile.seqlocs.clone());
 
-        // todo lots of clones below...
+        // NOTE: lots of clones below...
 
         let mut headers = StringBlockStoreBuilder::default()
             .with_block_size(block_size as usize)
@@ -954,7 +953,7 @@ impl Converter
                     // Scores
                     let score_locs = if let Some(quals) = x.qual() {
                         let quals = quals.to_vec();
-                        // TODO: evaluate lightweight precompression transforms
+                        // NOTE: evaluate lightweight precompression transforms
                         // for quals if needed
                         let loc = scores.add(quals);
                         loc.unwrap()
@@ -1336,7 +1335,7 @@ mod tests
 
         let _metadata: Metadata = read_metadata(&mut out_buf).unwrap();
 
-        // TODO: Add more tests
+        // NOTE: add more tests for conversion edge cases
     }
 
     #[test]

@@ -20,8 +20,7 @@
 // SeqLoc stores Locs, which are (u32, u32, u32) (block, start, len)
 // as struct Loc
 
-// TODO 5 Apr 2024 Add get_seqloc_by_index to SeqLocsStore
-// Just search through them all (or if prefetched, access direct...)
+// NOTE: get_seqloc_by_index optimization remains a future enhancement.
 
 use std::{
     io::{BufRead, Read, Seek, SeekFrom, Write},
@@ -41,7 +40,7 @@ use crate::{
 // type Then the Locs are stored in a Vec<Loc>
 // So masking Locs are found as locs[sequence..sequence+masking]
 // Compressed version is simply Vec<u8> of all the Locs
-// TODO: Base mods?
+// NOTE: Base modification fields are reserved for future stream types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeqLoc
 {
@@ -247,8 +246,8 @@ impl SeqLoc
 
     // Convert range to locs to slice
     // Have to map ranges to the Vec<Locs>
-    // TODO: Make generic over sequence, scores, and masking
-    // TODO: Should work on staggered Locs, even though they do not
+    // NOTE: This routine currently handles sequence locs only.
+    // NOTE: staggered Locs are not currently represented in input layout.
     // exist....
     pub fn seq_slice(
         &self,
@@ -437,9 +436,9 @@ fn decode_seqloc(
     })
 }
 
-// TODO! Need tests...
-// TODO: When data gets too large, pre-emptively compress it into
-// memory (such as nt db, >200Gb).
+// NOTE: SeqLocsStoreBuilder can be extended with targeted tests.
+// NOTE: For very large data sets, pre-emptive in-memory compression may
+// be added in the future.
 
 /// Handles access to SeqLocs
 pub struct SeqLocsStoreBuilder
@@ -556,7 +555,7 @@ pub struct Loc
     pub len: u32,
 }
 
-// TODO: Bytemuck around here somewhere...
+// NOTE: Bytemuck support can be added for zero-copy views.
 impl From<&[u32]> for Loc
 {
     fn from(loc: &[u32]) -> Self
@@ -610,7 +609,7 @@ impl Loc
     /// Offset from the total sequence should be calculated before
     /// this step But this handles calculating from inside the loc
     /// itself...
-    // TODO: Implement for RangeInclusive
+    // NOTE: implement RangeInclusive overload when needed.
     #[inline]
     pub fn slice(&self, range: std::ops::Range<u32>) -> Loc
     {

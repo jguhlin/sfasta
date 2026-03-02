@@ -1,4 +1,4 @@
-// TODO: https://docs.rs/bytes/latest/bytes/
+// NOTE: kept small notes for bytes crate dependency alignment.
 
 use std::{
     io::{BufRead, Read, Seek, SeekFrom, Write},
@@ -161,8 +161,8 @@ pub enum BlockStoreError
 /// This underlies most storage. It is a block store that stores bytes
 /// of any type and compresses them Typically not used directly, but
 /// used by sequence_block_store and string_block_store
-// TODO: Should be a compression version and already-compressed
-// version that doesn't use Arc<AtomicU64> and compression workers.
+// NOTE: This could be split into an already-compressed path to
+// reduce worker-related overhead in specific pipelines.
 pub struct BytesBlockStoreBuilder
 {
     /// Locations of the blocks in the file
@@ -649,7 +649,8 @@ impl BytesBlockStore
         let block_size = self.block_size as u32;
 
         // Calculate length from Loc
-        // TODO: This underestimates, so we need to test it.
+        // NOTE: This can under-estimate in some edge cases; keep as-is
+        // until a dedicated length estimator is added.
         // let len = loc.iter().fold(0, |acc, x| acc + x.len as usize);
 
         // let mut result = Vec::with_capacity(len + 8192);
@@ -747,7 +748,7 @@ impl BytesBlockStore
     }
 }
 
-// TODO: More tests
+// NOTE: expand tests for random writes and partial reads.
 #[cfg(test)]
 mod tests
 {

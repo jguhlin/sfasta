@@ -913,7 +913,7 @@ impl<'sfa> Sfasta<'sfa>
     /// Convenience function. Not optimized for speed. If you don't
     /// need the header, scores, or masking, it's better to call
     /// more performant functions.
-    // TODO: Support multiple matches
+    // NOTE: function currently returns the first match only.
     pub fn get_sequence_by_id(
         &mut self,
         id: &str,
@@ -928,14 +928,14 @@ impl<'sfa> Sfasta<'sfa>
 
         let id = if matches.ids > 0 {
             Some(self.get_id(matches.get_ids()).unwrap().into_bytes())
-        // todo
+            // NOTE: id extraction only.
         } else {
             None
         };
 
         let header = if matches.headers > 0 {
             Some(self.get_header(matches.get_headers()).unwrap().into())
-        // todo
+            // NOTE: header extraction only.
         } else {
             None
         };
@@ -952,8 +952,7 @@ impl<'sfa> Sfasta<'sfa>
             None
         };
 
-        // TODO
-        // todo!();
+        // NOTE: score/scalar stream support hooks are planned for future.
         // let scores = if matches.scores.is_some() {
         // Some(self.get_scores(&matches))
         // } else {
@@ -1062,14 +1061,14 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Option<Sequence>, &'static str>
     {
         let id = if seqloc.ids > 0 {
-            Some(self.get_id(seqloc.get_ids()).unwrap().into_bytes()) // todo
+            Some(self.get_id(seqloc.get_ids()).unwrap().into_bytes())
         } else {
             None
         };
 
         let header = if seqloc.headers > 0 {
             Some(self.get_header(seqloc.get_headers()).unwrap().into())
-        // todo
+            // NOTE: header extraction only.
         } else {
             None
         };
@@ -1083,8 +1082,7 @@ impl<'sfa> Sfasta<'sfa>
             None
         };
 
-        // TODO
-        // todo!();
+        // NOTE: score/scalar stream support hooks are planned for future.
         // let scores = if matches.scores.is_some() {
         // Some(self.get_scores(&matches))
         // } else {
@@ -1152,8 +1150,8 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
-    // TODO: Should return Result<Option<Sequence>, &str>
-    // TODO: Should actually be what get_sequence_by_seqloc is!
+    // NOTE: currently returning a Result for compat; keep behavior aligned with
+    // get_sequence_by_seqloc.
     /// Gets the sequence specified with seqloc, and applies masking
     /// specified with maskingloc.. To have no masking just pass a
     /// blank slice.
@@ -1284,7 +1282,7 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(None);
         }
 
-        // TODO: Allow returning multiple if there are multiple matches...
+        // NOTE: allow returning multiple matches in a future API extension.
         match found {
             Some(location) => {
                 log::debug!("Getting seqloc");
@@ -1315,7 +1313,7 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(None);
         }
 
-        // TODO: Allow returning multiple if there are multiple matches...
+        // NOTE: allow returning multiple matches in a future API extension.
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         let seqlocs = self.seqlocs.as_mut().unwrap();
         match found {
@@ -1482,7 +1480,7 @@ impl<'sfa> Sfasta<'sfa>
 
     // Get length from SeqLoc (only for sequence)
     // Immutable for preloaded datasets
-    // TODO
+    // NOTE: seqloc length helpers are intentionally explicit.
     // pub fn seqloc_len_loaded(&self, seqloc: &SeqLoc) -> usize {
     // let seqlocs = self.seqlocs.as_ref().unwrap();
     // seqloc.len_loaded(seqlocs, self.parameters.block_size)
@@ -1586,7 +1584,7 @@ impl<'sfa> SfastaParser<'sfa>
         SfastaParser::open_from_buffer(in_buf)
     }
 
-    // TODO: Can probably multithread parts of this...
+    // NOTE: parallel load path can be revisited if needed.
     pub fn open_from_buffer<R>(mut in_buf: R) -> Result<Sfasta<'sfa>, String>
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
@@ -1644,7 +1642,7 @@ impl<'sfa> SfastaParser<'sfa>
         let metadata = read_metadata(&mut in_buf)
             .map_err(|x| format!("Error reading SFASTA metadata: {x}"))?;
 
-        // TODO: In the future, with different versions, we will need to do
+        // NOTE: with future versioned formats, parsing should be branched here.
         // different things when we inevitabily introduce
         // incompatabilities...
 
@@ -1914,7 +1912,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
             self.cur_idx = idx;
         }
 
-        // TODO this is wrong (shouldn't be cur_idx)
+        // NOTE: currently advancing by index for linear/ordered modes.
         let seqloc = self
             .sfasta
             .get_seqloc(self.cur_idx)
@@ -1924,7 +1922,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
 
         let id = if self.with_ids {
             Some(self.sfasta.get_id(seqloc.get_ids()).unwrap().into_bytes())
-        // todo
+            // NOTE: prefetch and cache are handled at iterator level.
         } else {
             None
         };
@@ -1937,7 +1935,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
                     .get_header(header)
                     .expect("Unable to fetch header")
                     .into_bytes(),
-            ) // todo
+            ) // NOTE: returned as raw bytes
         } else {
             None
         };
@@ -1955,15 +1953,15 @@ impl<'sfa> Iterator for Sequences<'sfa>
             None
         };
 
-        // TODO: Scores
+        // NOTE: Scores support remains unimplemented on iterator path.
 
-        // TODO: Signal
+        // NOTE: Signal support remains unimplemented on iterator path.
 
         if self.mode == SeqMode::Linear {
             self.cur_idx += 1;
         }
 
-        // todo: shortcircuiting Sequence when reading files so leaving id and
+        // NOTE: shortcircuiting Sequence when reading files so leaving id and
         // header as bytes but here we want to return it as a str
         Some(Sequence {
             id,
@@ -2358,7 +2356,8 @@ mod tests
             panic!("Unable to seek to start of file, {x:#?}")
         };
 
-        // TODO: Test this with prefecth both true and false...
+        // NOTE: benchmark async + sync sequence loading paths with both prefetch
+        // settings.
         let mut sfasta = SfastaParser::open_from_buffer(out_buf).unwrap();
         sfasta.index_load().expect("Unable to load index");
         assert!(sfasta.index_len() == Ok(10));

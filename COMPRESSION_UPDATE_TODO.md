@@ -1,4 +1,4 @@
-# Compression Update TODO
+# Compression Update Plan
 
 Goal: introduce compression options as first-class codecs (not ad-hoc transforms), with strong defaults for fast random access and smaller archived files.
 

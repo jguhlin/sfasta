@@ -118,8 +118,7 @@ fn inspect_incompatible_sfasta_profile(
     Ok(())
 }
 
-// TODO: Print out GIT_VERSION in the version text with CLAP (as well
-// as the Cargo.toml version).
+// NOTE: GIT_VERSION integration can be wired into clap output later.
 
 #[derive(Parser)]
 #[clap(arg_required_else_help = true)]
@@ -371,147 +370,40 @@ fn main()
             dict_size,
             metadata,
         ),
-        Commands::Summarize { input: _ } => todo!(),
-        Commands::Stats { input: _ } => todo!(),
-        Commands::Bp { input: _ } => todo!(),
-        Commands::Index { input: _ } => todo!(),
+        Commands::Summarize { input: _ } => {
+            unsupported_subcommand("summarize")
+        }
+        Commands::Stats { input: _ } => {
+            unsupported_subcommand("stats")
+        }
+        Commands::Bp { input: _ } => {
+            unsupported_subcommand("bp")
+        }
+        Commands::Index { input: _ } => {
+            unsupported_subcommand("index")
+        }
         Commands::Split {
             input: _,
             output: _,
             training: _,
             seed: _,
             length_mode: _,
-        } => todo!(),
+        } => {
+            unsupported_subcommand("split")
+        }
         Commands::Run { preload, command } => {
             run_with_preload(preload, command)
         }
     }
 
-    // if let Some(matches) = matches.subcommand_matches("convert") {
-    // convert(&matches);
-    // }
-    //
-    // if let Some(matches) = matches.subcommand_matches("stats") {
-    // let filename = matches.value_of("input").unwrap();
-    // let file = match File::open(filename) {
-    // Err(why) => panic!("Couldn't open {}: {}", filename,
-    // why.to_string()), Ok(file) => file,
-    // };
-    //
-    // let file = BufReader::with_capacity(8 * 1024 * 1024, file);
-    // let sfasta = SfastaParser::open_from_buffer(file);
-    // println!("Successfully opened SFASTA");
-    // println!("Found: {} entries",
-    // sfasta.index.as_ref().unwrap().len()); println!("{:#?}",
-    // sfasta.index.as_ref().unwrap().ids); }
-    //
-    // TODO: Make this faster but putting the decompression into
-    // another thread... Probs not worth it (NT takes ~10m on my
-    // machine) if let Some(matches) =
-    // matches.subcommand_matches("summarize") {
-    // let fasta_filename = matches.value_of("input").unwrap();
-    // let metadata = fs::metadata(fasta_filename).expect("Unable to
-    // get filesize"); let pb = ProgressBar::new(metadata.len());
-    // let pb = style_pb(pb);
-    //
-    // let buf = generic_open_file_pb(pb, fasta_filename);
-    // let buf = pb.wrap_read(buf.2);
-    // let summary = summarize_fasta(&mut BufReader::with_capacity(4 *
-    // 1024 * 1024, buf.2)); println!("File: {}", fasta_filename);
-    // println!("Total Entries: {}", summary.0);
-    // println!("Total Sequence: {}",
-    // summary.2.iter().sum::<usize>()); }
-    //
-    // if let Some(matches) = matches.subcommand_matches("faidx") {
-    // let sfasta_filename = matches.value_of("input").unwrap();
-    //
-    // let in_buf = File::open(sfasta_filename).expect("Unable to open
-    // file"); let sfasta =
-    // SfastaParser::open_from_buffer(BufReader::with_capacity(4 *
-    // 1024 * 1024, in_buf));
-    //
-    // let ids = matches.values_of("ids").unwrap();
-    // for i in ids {
-    // let results = sfasta
-    // .find(i)
-    // .expect(&format!("Unable to find {} in file {}", i,
-    // sfasta_filename)) .unwrap();
-    // for result in results {
-    // let sequence = sfasta
-    // .get_sequence(&result.3)
-    // .expect("Unable to fetch sequence");
-    // println!(">{}", i);
-    // println!("{}", from_utf8(&sequence).unwrap());
-    // }
-    // }
-    // }
-    //
-    // TODO: Store sequence IDs in insertion order at the end of the
-    // file insertion-order output should be a custom function
-    // (Decompress entire block, output sequences appropriately)
-    // So don't need this more random (and slower) method anymore...
-    // if let Some(matches) = matches.subcommand_matches("view") {
-    // TODO: Add ability to store sequences in order, to reorder
-    // sequences, and to identify when sequences are in order and
-    // display them that way...
-    //
-    // let sfasta_filename = matches.value_of("input").unwrap();
-    //
-    // let in_buf = File::open(sfasta_filename).expect("Unable to open
-    // file"); let mut sfasta =
-    // SfastaParser::open_from_buffer(BufReader::with_capacity(8 *
-    // 1024 * 1024, in_buf));
-    //
-    // TODO: We could process this in blocks to be more memory
-    // efficient... sfasta.decompress_all_ids();
-    //
-    // let mut bump = Bump::new();
-    //
-    // for seqid in
-    // sfasta.index.as_ref().unwrap().ids.as_ref().unwrap() {
-    // let results = sfasta
-    // .find(&seqid)
-    // .expect(&format!("Unable to find {} in file {}, even though it
-    // is in the index! File is likely corrupt, or this
-    // is a serious bug.", &seqid, sfasta_filename)) .unwrap();
-    //
-    // TODO: Disabled bumpalo... for now...
-    // for result in results {
-    // let sequence = sfasta
-    // .get_sequence(&result.3)
-    // .expect("Unable to fetch sequence");
-    // println!(">{}", seqid);
-    // println!("{}", from_utf8(&sequence).unwrap());
-    // }
-    //
-    // bump.reset();
-    // }
-    // }
-    //
-    // if let Some(matches) = matches.subcommand_matches("list") {
-    // let sfasta_filename = matches.value_of("input").unwrap();
-    //
-    // let in_buf = File::open(sfasta_filename).expect("Unable to open
-    // file"); let mut sfasta =
-    // SfastaParser::open_from_buffer(BufReader::with_capacity(32 *
-    // 1024 * 1024, in_buf));
-    //
-    // sfasta.decompress_all_ids();
-    //
-    // for i in sfasta.index.as_ref().unwrap().ids.as_ref().unwrap().
-    // iter() { println!("{}", i);
-    // }
-    // }
+    // NOTE: command-specific implementations that are not yet available
+    // are intentionally disabled in this release.
+}
 
-    // if let Some(matches) = matches.subcommand_matches("stats") {
-    // stats(&matches);
-    // }
-    // if let Some(matches) = matches.subcommand_matches("split") {
-    // split(&matches);
-    // }
-    // if let Some(matches) = matches.subcommand_matches("index") {
-    // index_file(&matches);
-    // }
+fn unsupported_subcommand(name: &str) -> !
+{
+    eprintln!("{name} is not implemented in this build");
+    std::process::exit(1);
 }
 
 #[cfg(unix)]
@@ -613,7 +505,7 @@ fn run_with_preload(_custom_preload: Option<String>, _command: Vec<String>)
     std::process::exit(1);
 }
 
-// TODO: Subsequence support
+// NOTE: Subsequence support
 fn faidx(
     input: &str,
     ids: &Vec<String>,
@@ -807,7 +699,7 @@ fn format_faidx_record(
     out
 }
 
-// TODO: Line length as an argument
+// NOTE: Line length is currently fixed in this path.
 fn view(input: &str, strict: bool)
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
@@ -919,9 +811,9 @@ fn list(input: &str, strict: bool)
     }
 }
 
-// TODO: Set metadata
-// TODO: Set masking option
-// TODO: Block sizes, index compression type, etc...
+// NOTE: Set metadata
+// NOTE: Set masking option
+// NOTE: Set block sizes, index compression type, etc...
 fn convert(
     fasta_filename: &str,
     threads: usize,

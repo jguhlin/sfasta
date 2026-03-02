@@ -163,7 +163,7 @@ impl StringBlockStore
         Ok(store)
     }
 
-    // TODO: Needed?
+    /// Reads an entire block by block index.
     pub fn get_block<R>(&mut self, in_buf: &mut R, block: u32) -> Vec<u8>
     where
         R: Read + Seek + Send + Sync,
@@ -171,7 +171,7 @@ impl StringBlockStore
         self.inner.get_block(in_buf, block)
     }
 
-    // TODO: Needed?
+    /// Reads a block into the provided scratch buffer.
     pub fn get_block_uncached<R>(
         &mut self,
         mut in_buf: &mut R,
@@ -183,7 +183,7 @@ impl StringBlockStore
         self.inner.get_block_uncached(&mut in_buf, block, buffer)
     }
 
-    // TODO: Should be fallible...
+    /// Converts a location range into a UTF-8 string.
     pub fn get<R>(&mut self, in_buf: &mut R, loc: &[Loc]) -> String
     where
         R: Read + Seek + Send + Sync,

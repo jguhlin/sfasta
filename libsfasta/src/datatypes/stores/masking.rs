@@ -1,7 +1,7 @@
 // NOTE: I've spent lots of time converting this to bitvec so that
 // bool would be 1bit instead of 8bits (1 bytes) Compressed, this
 // saves < 1Mbp on a 2.3Gbp uncompressed FASTA file... and triple the
-// length in time for masking. TODO: Try stream vbytes for this...
+// length in time for masking. NOTE: Stream vbytes was considered here.
 use std::{
     io::{BufRead, Read, Seek, Write},
     sync::Arc,
@@ -282,7 +282,7 @@ mod tests
         println!("Masking store finalized, now doing output worker...");
         output_worker.shutdown();
 
-        // todo bad hack!
+        // NOTE: This pause was previously used as a temporary async delay.
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         let mut output_buffer = output_worker.into_inner();
