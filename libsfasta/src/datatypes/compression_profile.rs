@@ -153,60 +153,75 @@ impl IdIndexCompressionProfile
 
 impl CompressionProfile
 {
+    #[inline]
+    fn profile_yaml(profile: &str) -> &'static str
+    {
+        match profile {
+            "default" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/default.yaml"
+            )),
+            "fast" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/fast.yaml"
+            )),
+            "fastest" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/fastest.yaml"
+            )),
+            "small" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/small.yaml"
+            )),
+            "smallest" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/smallest.yaml"
+            )),
+            "archive" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/archive.yaml"
+            )),
+            "archive_xz" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/archive_xz.yaml"
+            )),
+            _ => panic!("Unknown compression profile: {profile}"),
+        }
+    }
+
     pub fn preset_default() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/default.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("default")).unwrap()
     }
 
     pub fn fast() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/fast.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("fast")).unwrap()
     }
 
     pub fn fastest() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/fastest.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("fastest")).unwrap()
     }
 
     pub fn small() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/small.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("small")).unwrap()
     }
 
     pub fn smallest() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/smallest.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("smallest")).unwrap()
     }
 
     pub fn archive() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/archive.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("archive")).unwrap()
     }
 
     pub fn archive_xz() -> Self
     {
-        serde_yml::from_str(include_str!(
-            "../../../compression_profiles/archive_xz.yaml"
-        ))
-        .unwrap()
+        serde_yml::from_str(Self::profile_yaml("archive_xz")).unwrap()
     }
 
     pub fn set_global(ct: CompressionType, level: i8) -> Self
@@ -478,7 +493,7 @@ mod tests
     {
         // Load up compression_profiles/default.yaml
         let _default_profile = serde_yml::from_str::<CompressionProfile>(
-            include_str!("../../../compression_profiles/default.yaml"),
+            CompressionProfile::profile_yaml("default"),
         )
         .unwrap();
     }
