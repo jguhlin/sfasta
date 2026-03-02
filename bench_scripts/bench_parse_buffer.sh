@@ -65,12 +65,13 @@ hyperfine \
 
 size_csv="${OUT_DIR}/parse_buffer_sizes.csv"
 echo "parse_buffer_kb,size_bytes" > "${size_csv}"
+sfasta_file="${INPUT_FASTA%.*}.sfasta"
 for buffer_kb in "${buffer_sizes_kb[@]}"; do
-  rm -f "${INPUT_FASTA}.sfasta"
+  rm -f "${sfasta_file}"
   "${SFA_BIN}" convert "${INPUT_FASTA}" --threads "${THREADS}" --blocksize "${BLOCKSIZE}" --parse-buffer-kb "${buffer_kb}" ${index_flag} >/dev/null
-  size_bytes=$(stat -c '%s' "${INPUT_FASTA}.sfasta")
+  size_bytes=$(stat -c '%s' "${sfasta_file}")
   echo "${buffer_kb},${size_bytes}" >> "${size_csv}"
-  rm -f "${INPUT_FASTA}.sfasta"
+  rm -f "${sfasta_file}"
 done
 
 echo "Results:"
