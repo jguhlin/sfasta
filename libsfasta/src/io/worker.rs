@@ -21,6 +21,7 @@ pub struct Worker<W: Write + Seek + Send + Seek + 'static>
 {
     queue: Option<Arc<Sender<OutputBlock>>>,
     receiver_queue: Option<Receiver<OutputBlock>>,
+    handle: Option<JoinHandle<()>>,
     shutdown_flag: Arc<AtomicBool>,
     buffer_size: usize,
 
@@ -32,7 +33,15 @@ impl<W: Write + Seek + Send + Sync + Seek> Worker<W>
 {
     pub fn into_inner(self) -> Box<W>
     {
-        match Arc::try_unwrap(self.output_buffer) {
+        let mut this = self;
+        this.shutdown_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = this.handle.take() {
+            handle.join().unwrap_or_else(|_| {
+                panic!("Failed to join output worker thread");
+            });
+        }
+
+        match Arc::try_unwrap(this.output_buffer) {
             Ok(output_buffer) => output_buffer.into_inner().unwrap(),
             Err(_) => panic!("Could not unwrap output buffer"),
         }
@@ -43,6 +52,7 @@ impl<W: Write + Seek + Send + Sync + Seek> Worker<W>
         Self {
             queue: None,
             receiver_queue: None,
+            handle: None,
             output_buffer,
             buffer_size: 1024,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -60,8 +70,8 @@ impl<W: Write + Seek + Send + Sync + Seek> Worker<W>
         self.buffer_size
     }
 
-    /// Starts the worker thread, and returns the JoinHandle.
-    pub fn start(&mut self) -> JoinHandle<()>
+    /// Starts the worker thread.
+    pub fn start(&mut self)
     {
         let (tx, rx) = flume::bounded(self.buffer_size);
         let queue = Arc::new(tx);
@@ -71,7 +81,8 @@ impl<W: Write + Seek + Send + Sync + Seek> Worker<W>
         let shutdown = Arc::clone(&self.shutdown_flag);
 
         let output_buffer = Arc::clone(&self.output_buffer);
-        thread::spawn(|| worker(rx, shutdown, output_buffer))
+        let handle = thread::spawn(|| worker(rx, shutdown, output_buffer));
+        self.handle = Some(handle);
     }
 
     /// Manually shutdown the worker
@@ -154,7 +165,7 @@ mod tests
         let mut worker = worker.with_buffer_size(8192);
         assert!(worker.buffer_size() == 8192);
 
-        let handle = worker.start();
+        worker.start();
 
         let queue = worker.get_queue();
         let location = Arc::new(AtomicU64::new(0));
@@ -166,12 +177,11 @@ mod tests
             .unwrap();
 
         worker.shutdown();
-        handle.join().unwrap();
-
-        println!("Location: {}", location.load(Ordering::Relaxed));
 
         let output_buffer = worker.into_inner();
         let output_buffer = output_buffer.into_inner();
+
+        println!("Location: {}", location.load(Ordering::Relaxed));
         assert_eq!(output_buffer, vec![3, 0, 0, 0, 1, 2, 3]);
     }
 }

@@ -1056,6 +1056,7 @@ impl Converter
         }
 
         output_worker.shutdown();
+        drop(output_worker);
 
         let formatter = make_format(DECIMAL);
         let mut out_buffer = out_fh.lock().unwrap();
