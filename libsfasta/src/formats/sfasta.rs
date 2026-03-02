@@ -1833,45 +1833,45 @@ impl<'sfa> SfastaParser<'sfa>
             sfasta.index = None;
         }
 
-        if sfasta.directory.seqlocs_loc.is_some() {
-            log::info!("SeqLocs");
-            in_buf
-                .seek(SeekFrom::Start(
-                    sfasta.directory.seqlocs_loc.unwrap().get(),
-                ))
-                .expect("Unable to work with seek API");
-            let seqlocs_loc = sfasta.directory.seqlocs_loc.unwrap().get();
-            let seqlocs =
-                match SeqLocsStore::from_existing(seqlocs_loc, &mut in_buf) {
-                    Ok(x) => x,
-                    Err(y) => {
-                        return Result::Err(format!(
-                            "Error reading SFASTA seqlocs: {y}"
-                        ));
-                    }
-                };
-            sfasta.seqlocs = Some(seqlocs);
+        let seqlocs_loc = sfasta.directory.seqlocs_loc.ok_or_else(|| {
+            "Invalid SFASTA directory: missing SeqLocs section".to_string()
+        })?;
+        log::info!("SeqLocs");
+        in_buf
+            .seek(SeekFrom::Start(seqlocs_loc.get()))
+            .expect("Unable to work with seek API");
+
+        let seqlocs =
+            match SeqLocsStore::from_existing(seqlocs_loc.get(), &mut in_buf) {
+                Ok(x) => x,
+                Err(y) => {
+                    return Result::Err(format!(
+                        "Error reading SFASTA seqlocs: {y}"
+                    ));
+                }
+            };
+        sfasta.seqlocs = Some(seqlocs);
+
+        let sequences_loc =
+            sfasta.directory.sequences_loc.ok_or_else(|| {
+                "Invalid SFASTA directory: missing sequence blocks section"
+                    .to_string()
+            })?;
+        let sequenceblocks =
+            BytesBlockStore::from_buffer_with_compression_config(
+                &mut in_buf,
+                sequences_loc.get(),
+                Some(&active_profile.data.sequence),
+            );
+
+        if sequenceblocks.is_err() {
+            return Result::Err(format!(
+                "Error reading SFASTA sequence blocks: {:?}",
+                sequenceblocks.err()
+            ));
         }
 
-        if let Some(sequences_loc) = sfasta.directory.sequences_loc {
-            let sequenceblocks =
-                BytesBlockStore::from_buffer_with_compression_config(
-                    &mut in_buf,
-                    sequences_loc.get(),
-                    Some(&active_profile.data.sequence),
-                );
-
-            if sequenceblocks.is_err() {
-                return Result::Err(format!(
-                    "Error reading SFASTA sequence blocks: {:?}",
-                    sequenceblocks.err()
-                ));
-            }
-
-            sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
-        } else {
-            sfasta.sequenceblocks = None;
-        }
+        sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
 
         log::info!("Opening Headers");
         if sfasta.directory.headers_loc.is_some() {
