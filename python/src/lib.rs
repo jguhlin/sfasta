@@ -179,6 +179,41 @@ impl PySfasta
         })
     }
 
+    /// Return many sequence slices `(id, start, end)` using per-thread readers.
+    #[pyo3(signature = (requests, threads=4, async_mode=false))]
+    pub fn get_sequence_slices_parallel(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(String, usize, usize)>,
+        threads: usize,
+        async_mode: bool,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let mut normalized = Vec::with_capacity(requests.len());
+        for (id, start, end) in requests {
+            let range = normalize_range(start, end)?;
+            normalized.push((id, range.start, range.end));
+        }
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            let borrowed = normalized
+                .iter()
+                .map(|(id, start, end)| SequenceSliceRequest {
+                    id: id.as_str(),
+                    start: *start,
+                    end: *end,
+                })
+                .collect::<Vec<_>>();
+            libsfasta::prelude::SfastaParser::get_sequence_slices_by_ids_parallel(
+                path,
+                &borrowed,
+                threads,
+                async_mode,
+            )
+            .map_err(map_err)
+        })
+    }
+
     /// Return many sequence slices `(ordinal, start, end)` without ID lookups.
     pub fn get_sequence_slices_by_index(
         &self,

@@ -26,6 +26,7 @@ f.get_sequences(["chr1", "chr2"])  # list[bytes|None]
 f.get_sequences_parallel(["chr1", "chr2"], threads=8, async_mode=True)
 f.get_sequence_slice("chr1", 100, 200)  # bytes
 f.get_sequence_slices([("chr1", 100, 200), ("chr2", 0, 31)])  # list[bytes|None]
+f.get_sequence_slices_parallel([("chr1", 100, 200)], threads=8, async_mode=True)
 f.get_sequence_slices_by_index([(0, 100, 200)])  # list[bytes|None]
 f.get_sequence_slices_by_index_parallel([(0, 100, 200)], threads=8)
 f.get_sequence_record("chr1")  # (id, header, sequence, scores)

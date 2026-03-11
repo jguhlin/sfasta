@@ -2669,6 +2669,64 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    pub fn get_sequence_slices_by_ids_parallel<P>(
+        path: P,
+        requests: &[SequenceSliceRequest<'_>],
+        threads: usize,
+        async_mode: bool,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>
+    where
+        P: AsRef<std::path::Path>,
+    {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let requested_threads = if threads == 0 { 1 } else { threads };
+        let filename = path.as_ref().to_string_lossy().to_string();
+        let indexed = requests
+            .iter()
+            .map(|req| (req.id.to_string(), req.start, req.end))
+            .enumerate()
+            .collect::<Vec<_>>();
+
+        let all_results = if requested_threads == 1 {
+            sfasta_id_slice_worker(filename, indexed, async_mode)?
+        } else {
+            let mut chunks = vec![Vec::new(); requested_threads];
+            for (chunk_idx, item) in indexed.into_iter().enumerate() {
+                let target = chunk_idx % requested_threads;
+                chunks[target].push(item);
+            }
+
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+                let filename = filename.clone();
+                handles.push(std::thread::spawn(move || {
+                    sfasta_id_slice_worker(filename, chunk, async_mode)
+                }));
+            }
+
+            let mut ordered = Vec::new();
+            for handle in handles {
+                let mut batch = handle
+                    .join()
+                    .map_err(|_| "slice worker panicked".to_string())?
+                    .map_err(|why| why.to_string())?;
+                ordered.append(&mut batch);
+            }
+
+            ordered
+        };
+
+        let mut output = vec![None; requests.len()];
+        for (idx, seq) in all_results {
+            output[idx] = seq;
+        }
+
+        Ok(output)
+    }
+
     pub fn get_sequence_by_ids_parallel<P, I>(
         path: P,
         ids: &[I],
@@ -2942,6 +3000,116 @@ fn sfasta_ordinal_slice_worker(
     let sequences = sfasta
         .get_sequence_slices_by_ordinals(&slice_requests)
         .map_err(|why| why.to_string())?;
+
+    Ok(requests
+        .into_iter()
+        .zip(sequences.into_iter())
+        .map(|((idx, _), sequence)| (idx, sequence))
+        .collect())
+}
+
+fn sfasta_id_slice_worker(
+    filename: String,
+    requests: Vec<(usize, (String, u32, u32))>,
+    async_mode: bool,
+) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
+{
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let file = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    nix::fcntl::posix_fadvise(
+        &file,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+    )
+    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+
+    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
+        format!("Unable to duplicate file descriptor for {filename}: {why}")
+    })?);
+    let mut sfasta =
+        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+
+    let ids = requests
+        .iter()
+        .map(|(_, (id, _, _))| id.clone())
+        .collect::<Vec<_>>();
+    let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
+
+    let ordinals = if async_mode {
+        let page_map = sfasta.id_index_pages().ok_or_else(|| {
+            "ID index pages unavailable for async mode".to_string()
+        })?;
+        let mut index_pages = HashMap::with_capacity(page_map.len());
+        page_map.into_iter().for_each(|(page_id, offset, len)| {
+            index_pages.insert(page_id, (offset, len));
+        });
+
+        let mut fetch_page = {
+            let file = file.try_clone().map_err(|why| {
+                format!("Unable to duplicate file descriptor for async lookup: {why}")
+            })?;
+            let file = Arc::new(Mutex::new(file));
+            let index_pages = index_pages;
+
+            move |page_id| {
+                let file = Arc::clone(&file);
+                let page = index_pages.get(&page_id).copied();
+                async move {
+                    let Some((byte_offset, byte_len)) = page else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Unknown index page",
+                        ));
+                    };
+
+                    let mut file = file.lock().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::Other,
+                            "file lock poisoned",
+                        )
+                    })?;
+                    let mut buffer = vec![0u8; byte_len];
+                    file.seek(SeekFrom::Start(byte_offset))?;
+                    file.read_exact(&mut buffer)?;
+                    Ok(buffer)
+                }
+            }
+        };
+
+        futures::executor::block_on(
+            sfasta.lookup_ordinals_async(&borrowed, &mut fetch_page),
+        )
+        .map_err(|why| why.to_string())?
+    } else {
+        sfasta.lookup_ordinals(&borrowed).map_err(|why| why.to_string())?
+    };
+
+    let mut sequences = Vec::with_capacity(requests.len());
+    for ((_, (_, start, end)), maybe_ordinal) in requests.iter().zip(ordinals) {
+        match maybe_ordinal {
+            Some(ordinal) => {
+                let Some(seqloc) =
+                    sfasta.get_seqloc(ordinal as usize).map_err(|why| why.to_string())?
+                else {
+                    sequences.push(None);
+                    continue;
+                };
+                sequences.push(
+                    sfasta
+                        .sequence_slice_bytes_from_seqloc(&seqloc, *start, *end)
+                        .map_err(|why| why.to_string())?,
+                );
+            }
+            None => sequences.push(None),
+        }
+    }
 
     Ok(requests
         .into_iter()

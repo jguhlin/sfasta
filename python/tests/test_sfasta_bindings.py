@@ -101,6 +101,14 @@ class TestSfastaBindings(unittest.TestCase):
         self.assertEqual(windows[0], self.file.get_sequence("test")[0:4])
         self.assertEqual(windows[1], self.file.get_sequence("test2")[2:6])
         self.assertIsNone(windows[2])
+        self.assertEqual(
+            windows,
+            self.file.get_sequence_slices_parallel(
+                [("test", 0, 4), ("test2", 2, 6), ("definitely_missing", 0, 3)],
+                threads=2,
+                async_mode=True,
+            ),
+        )
 
         idx_windows = self.file.get_sequence_slices_by_index(
             [(0, 0, 4), (1, 2, 6), (999, 0, 3)]
