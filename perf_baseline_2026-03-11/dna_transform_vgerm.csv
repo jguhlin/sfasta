@@ -1,0 +1,4 @@
+profile,file,size_bytes,sequence_bytes,faidx_mean_s,convert_elapsed_s,notes
+archive,/tmp/sfasta_hdr_seq_exp/vgerm_archive.sfasta,45092184,43731920,6.0332168469600005,93.25,baseline zstd archive
+pack3bit_zstd,/tmp/sfasta_hdr_seq_exp/vgerm_pack3.sfasta,49236888,47876624,5.913071196919999,52.23,larger than baseline
+pack2bit_masked_zstd,/tmp/sfasta_hdr_seq_exp/vgerm_pack2_masked.sfasta,42569499,41209235,5.93911668688,60.68,hybrid transform

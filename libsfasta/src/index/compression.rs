@@ -80,6 +80,8 @@ pub enum CompressionTransform
     None,
     /// Pack A/C/G/T into 2 bits.
     Pack2Bit,
+    /// Pack A/C/G/T densely and store sparse ambiguous bases separately.
+    Pack2BitMasked,
     /// Pack A/C/G/T/N/U into 3 bits.
     Pack3Bit,
 }
@@ -100,6 +102,7 @@ impl CompressionTransform
             CompressionTransform::None => 0,
             CompressionTransform::Pack2Bit => 1,
             CompressionTransform::Pack3Bit => 2,
+            CompressionTransform::Pack2BitMasked => 3,
         }
     }
 
@@ -109,6 +112,7 @@ impl CompressionTransform
             0 => Self::None,
             1 => Self::Pack2Bit,
             2 => Self::Pack3Bit,
+            3 => Self::Pack2BitMasked,
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -123,6 +127,7 @@ impl CompressionTransform
         match self {
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => pack_nucleotides_2bit(input),
+            Self::Pack2BitMasked => pack_nucleotides_2bit_masked(input),
             Self::Pack3Bit => pack_nucleotides_3bit(input),
         }
     }
@@ -132,6 +137,7 @@ impl CompressionTransform
         match self {
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => unpack_nucleotides_2bit(input),
+            Self::Pack2BitMasked => unpack_nucleotides_2bit_masked(input),
             Self::Pack3Bit => unpack_nucleotides_3bit(input),
         }
     }
@@ -194,6 +200,16 @@ fn pack_nucleotide_2bit(value: u8) -> std::io::Result<u8>
             std::io::ErrorKind::InvalidData,
             "2-bit pack requires A/C/G/T/U input",
         )),
+    }
+}
+
+fn pack_nucleotide_2bit_lossy(value: u8) -> u8
+{
+    match value.to_ascii_uppercase() {
+        b'C' => 1,
+        b'G' => 2,
+        b'T' | b'U' => 3,
+        _ => 0,
     }
 }
 
@@ -324,6 +340,176 @@ fn unpack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
         bit_count -= 2;
         let code = ((bit_buffer >> bit_count) & 0x03) as u8;
         output.push(unpack_nucleotide_2bit(code));
+    }
+
+    Ok(output)
+}
+
+fn pack_nucleotides_2bit_masked(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    let mut output =
+        Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
+    output.extend_from_slice(
+        &(u32::try_from(input.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input too long for masked 2-bit packing",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut escapes = Vec::new();
+    let mut bit_buffer: u16 = 0;
+    let mut bit_count: u8 = 0;
+
+    for (idx, &value) in input.iter().enumerate() {
+        let upper = value.to_ascii_uppercase();
+        if !matches!(upper, b'A' | b'C' | b'G' | b'T' | b'U') {
+            escapes.push((
+                u32::try_from(idx).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "masked 2-bit escape index overflow",
+                    )
+                })?,
+                upper,
+            ));
+        }
+
+        let code = pack_nucleotide_2bit_lossy(upper);
+        bit_buffer = (bit_buffer << 2) | u16::from(code);
+        bit_count += 2;
+
+        if bit_count >= 8 {
+            let shift = bit_count - 8;
+            output.push(((bit_buffer >> shift) & 0xFF) as u8);
+            bit_count = 0;
+            bit_buffer = 0;
+        }
+    }
+
+    if bit_count > 0 {
+        output.push((bit_buffer << (8 - bit_count)) as u8);
+    }
+
+    output.extend_from_slice(
+        &(u32::try_from(escapes.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "too many masked 2-bit escapes",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut prev_index = 0u32;
+    for (idx, base) in escapes {
+        encode_varint_u64(u64::from(idx.saturating_sub(prev_index)), &mut output);
+        output.push(base);
+        prev_index = idx;
+    }
+
+    Ok(output)
+}
+
+fn unpack_nucleotides_2bit_masked(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    if input.len() < (std::mem::size_of::<u32>() * 2) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "masked 2-bit stream too small",
+        ));
+    }
+
+    let mut cursor = 0usize;
+    let len = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "masked 2-bit length does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let packed_len = len.div_ceil(4);
+    let packed_end = cursor
+        .checked_add(packed_len)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "masked 2-bit packed length overflow",
+            )
+        })?;
+    if packed_end + 4 > input.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "masked 2-bit stream truncated",
+        ));
+    }
+
+    let mut output = unpack_nucleotides_2bit(&input[..packed_end])?;
+    cursor = packed_end;
+
+    let escape_count = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "masked 2-bit escape count does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let mut absolute_index = 0u32;
+    for _ in 0..escape_count {
+        let delta = decode_varint_u64(input, &mut cursor)?;
+        absolute_index = absolute_index
+            .checked_add(u32::try_from(delta).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "masked 2-bit escape delta overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "masked 2-bit escape index overflow",
+                )
+            })?;
+        if cursor >= input.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "masked 2-bit escape base truncated",
+            ));
+        }
+        let idx = usize::try_from(absolute_index).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "masked 2-bit escape index does not fit usize",
+            )
+        })?;
+        if idx >= output.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "masked 2-bit escape index out of bounds",
+            ));
+        }
+        output[idx] = input[cursor];
+        cursor += 1;
     }
 
     Ok(output)
@@ -1448,6 +1634,17 @@ mod tests
 {
     use super::*;
 
+    fn normalize_transform_output(input: &[u8]) -> Vec<u8>
+    {
+        input
+            .iter()
+            .map(|b| match b.to_ascii_uppercase() {
+                b'U' => b'T',
+                other => other,
+            })
+            .collect()
+    }
+
     #[test]
     pub fn test_out_of_range()
     {
@@ -1564,5 +1761,65 @@ mod tests
         }
 
         assert!(CompressionType::from_code(255).is_err());
+    }
+
+    #[test]
+    fn compression_transform_code_roundtrip()
+    {
+        let transforms = [
+            CompressionTransform::None,
+            CompressionTransform::Pack2Bit,
+            CompressionTransform::Pack2BitMasked,
+            CompressionTransform::Pack3Bit,
+        ];
+
+        for transform in transforms {
+            let code = transform.code();
+            let roundtrip = CompressionTransform::from_code(code)
+                .expect("invalid transform code");
+            assert_eq!(transform, roundtrip);
+        }
+    }
+
+    #[test]
+    fn compression_transform_yaml_name_parse()
+    {
+        let parsed: CompressionConfig = serde_yml::from_str(
+            "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_masked\n",
+        )
+        .expect("yaml parse");
+        assert_eq!(
+            parsed.pre_compression_transform,
+            CompressionTransform::Pack2BitMasked
+        );
+    }
+
+    #[test]
+    fn roundtrip_pack2bit_masked_with_ambiguity()
+    {
+        let input = b"ACGTNNRYMKSWBDHVUacgtn".to_vec();
+        let encoded =
+            pack_nucleotides_2bit_masked(&input).expect("masked 2-bit encode");
+        let decoded = unpack_nucleotides_2bit_masked(&encoded)
+            .expect("masked 2-bit decode");
+        let expected = normalize_transform_output(&input);
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn compression_config_roundtrip_pack2bit_masked()
+    {
+        let input = b"ACGTNNNNACGTYRWSKMBDHV".to_vec();
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::ZSTD)
+            .with_compression_level(3)
+            .with_pre_compression_transform(
+                CompressionTransform::Pack2BitMasked,
+            );
+        let roundtrip = config
+            .decompress(&config.compress(&input).expect("compress"))
+            .expect("decompress");
+        let expected = normalize_transform_output(&input);
+        assert_eq!(roundtrip, expected);
     }
 }
