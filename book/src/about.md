@@ -1,6 +1,6 @@
 # About
 
-SFASTA is a WORM-oriented container format for FASTA/Q style sequence data.
+SFASTA is an immutable container format for FASTA/Q style sequence data.
 
 The core goals are:
 

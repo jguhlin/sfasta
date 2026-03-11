@@ -7,7 +7,7 @@ This file captures the same structure with crate-path-level pointers.
 At file start:
 
 1. `b"sfasta"` (6 bytes)
-2. `u64` format version (`1` for current code)
+2. `u64` format version (`1` for v1/current code)
 3. `u8` compression-profile kind
 4. `DirectoryOnDisk` (10 × `u64`)
 5. `Parameters` (`block_size`)

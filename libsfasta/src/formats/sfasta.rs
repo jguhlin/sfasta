@@ -395,30 +395,6 @@ where
     ))
 }
 
-fn parse_header_without_profile<R>(
-    input: &mut R,
-) -> io::Result<(
-    CompressionProfileKind,
-    DirectoryOnDisk,
-    Parameters,
-    Metadata,
-)>
-where
-    R: Read + Seek,
-{
-    let directory = read_directory_on_disk(input)?;
-    let parameters = read_parameters(input)?;
-
-    let metadata = read_metadata(input).unwrap_or_else(|_| Metadata::default());
-
-    Ok((
-        CompressionProfileKind::Default,
-        directory,
-        parameters,
-        metadata,
-    ))
-}
-
 fn inspect_block_store<R>(
     input: &mut R,
     offset: u64,
@@ -560,22 +536,9 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         parameters,
         _metadata,
         compression_profiles,
-    ) = match parse_header_with_profile(&mut input) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            input.seek(SeekFrom::Start(14)).map_err(|e| e.to_string())?;
-            let (compression_profile, directory, parameters, metadata) =
-                parse_header_without_profile(&mut input)
-                    .map_err(|e| e.to_string())?;
-            (
-                compression_profile,
-                directory,
-                parameters,
-                metadata,
-                vec![CompressionProfile::preset_default()],
-            )
-        }
-    };
+    ) = parse_header_with_profile(&mut input).map_err(|e| {
+        format!("Unsupported SFASTA header layout for version 1: {e}")
+    })?;
 
     directory.sanity_check(file_bytes)?;
     let header_bytes = input.stream_position().map_err(|e| e.to_string())?;
@@ -803,42 +766,18 @@ where
     };
 
     let first_byte = read_u8_le(input)?;
-    if first_byte == SFASTA_METADATA_FORMAT_VERSION {
-        input.seek(SeekFrom::Start(metadata_start + 1))?;
-        return read_manual_metadata(input);
-    }
-
-    input.seek(SeekFrom::Start(metadata_start))?;
-    if let Ok(metadata) = bincode::decode_from_std_read::<Metadata, _, _>(
-        input,
-        bincode::config::standard().with_fixed_int_encoding(),
-    ) {
-        return Ok(metadata);
-    }
-    input.seek(SeekFrom::Start(metadata_start))?;
-    if let Ok(metadata) = bincode::decode_from_std_read::<Metadata, _, _>(
-        input,
-        bincode::config::standard(),
-    ) {
-        return Ok(metadata);
-    }
-
-    input.seek(SeekFrom::Start(metadata_start))?;
-    if let Ok(metadata) = read_manual_metadata(input) {
-        return Ok(metadata);
+    if first_byte != SFASTA_METADATA_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Unsupported metadata format marker: {first_byte}; expected {}",
+                SFASTA_METADATA_FORMAT_VERSION
+            ),
+        ));
     }
 
     input.seek(SeekFrom::Start(metadata_start + 1))?;
-    match read_u8_le(input) {
-        Ok(0) | Ok(1) => {
-            input.seek(SeekFrom::Start(metadata_start + 1))?;
-            read_manual_metadata(input)
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Unsupported metadata format marker: {first_byte}"),
-        )),
-    }
+    read_manual_metadata(input)
 }
 
 #[derive(Debug, Clone)]
@@ -2697,10 +2636,6 @@ impl<'sfa> SfastaParser<'sfa>
                 return Err(format!("Error reading SFASTA version: {y}"));
             }
         };
-        let header_position = in_buf.stream_position().map_err(|x| {
-            format!("Error reading SFASTA header position: {x}")
-        })?;
-
         if version != SFASTA_FORMAT_VERSION {
             return Result::Err(format!(
                 "Invalid SFASTA Format. File is version {} but this library only supports version 1",
@@ -2714,31 +2649,9 @@ impl<'sfa> SfastaParser<'sfa>
             parameters,
             metadata,
             compression_profiles,
-        ) = match parse_header_with_profile(&mut in_buf) {
-            Ok(result) => result,
-            Err(_) => {
-                in_buf.seek(SeekFrom::Start(header_position)).map_err(|x| {
-                    format!(
-                        "Error resetting buffer for legacy header parse: {x}"
-                    )
-                })?;
-
-                let (compression_profile, directory, parameters, metadata) =
-                    parse_header_without_profile(&mut in_buf).map_err(|x| {
-                        format!(
-                            "Error reading SFASTA legacy header (without profile): {x}"
-                        )
-                    })?;
-
-                (
-                    compression_profile,
-                    directory,
-                    parameters,
-                    metadata,
-                    vec![CompressionProfile::preset_default()],
-                )
-            }
-        };
+        ) = parse_header_with_profile(&mut in_buf).map_err(|x| {
+            format!("Unsupported SFASTA header layout for version 1: {x}")
+        })?;
         let default_profile = CompressionProfile::preset_default();
         let active_profile = compression_profiles
             .get(usize::from(compression_profile.to_u8()))
@@ -4613,28 +4526,11 @@ mod tests
     }
 
     #[test]
-    pub fn test_read_metadata_legacy_format_version_0()
+    pub fn test_read_metadata_rejects_legacy_marker()
     {
-        let metadata = Metadata::default();
-        let mut bytes = Vec::new();
-
-        write_u8_le(&mut bytes, 0).unwrap();
-        write_optional_string(&mut bytes, &metadata.created_by).unwrap();
-        write_optional_string(&mut bytes, &metadata.citation_doi).unwrap();
-        write_optional_string(&mut bytes, &metadata.citation_url).unwrap();
-        write_optional_string(&mut bytes, &metadata.citation_authors).unwrap();
-        write_u64_le(&mut bytes, metadata.date_created).unwrap();
-        write_optional_string(&mut bytes, &metadata.title).unwrap();
-        write_optional_string(&mut bytes, &metadata.description).unwrap();
-        write_optional_string(&mut bytes, &metadata.notes).unwrap();
-        write_optional_string(&mut bytes, &metadata.download_url).unwrap();
-        write_optional_string(&mut bytes, &metadata.homepage_url).unwrap();
-        write_u8_le(&mut bytes, 0).unwrap();
-
-        let mut input = Cursor::new(bytes);
-        let decoded = read_metadata(&mut input).unwrap();
-
-        assert_eq!(decoded, metadata);
+        let mut input = Cursor::new(vec![0]);
+        let err = read_metadata(&mut input).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # File Format
 
-SFASTA is a compact WORM-oriented container for FASTA/Q data and random lookup
+SFASTA is a compact immutable container for FASTA/Q data and random lookup
 metadata.
 
 ## File Header
