@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+python /tmp/bench_ml_sampling.py --file /tmp/reads_100k_current.sfasta --mode serial_windows --count 2000 --window-len 64 --min-len 64 --seed 7 --threads 8,1.35711101566,0.006239250981991123,1.35764046986,1.28898276,0.06790291999999999,1.3502723788600002,1.36461526486
+python /tmp/bench_ml_sampling.py --file /tmp/reads_100k_current.sfasta --mode parallel_windows --count 2000 --window-len 64 --min-len 64 --seed 7 --threads 8,0.26597147926,0.00372642706742589,0.26402273886000005,0.37464095999999997,0.25285611999999996,0.26280557086000006,0.27069144186000005

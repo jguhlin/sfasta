@@ -1544,6 +1544,27 @@ impl<'sfa> Sfasta<'sfa>
         let mut remaining_start = start;
         let mut remaining_len = end.saturating_sub(start);
 
+        if seqloc.has_fixed_sequence() {
+            let mut logical_offset = seqloc.fixed_sequence_base_offset
+                + (u64::from(seqloc.fixed_record_index)
+                    * u64::from(seqloc.fixed_sequence_len))
+                + u64::from(start);
+            let block_size_u64 = u64::from(block_size);
+            while remaining_len > 0 {
+                let block = u32::try_from(logical_offset / block_size_u64)
+                    .map_err(|_| "fixed sequence block overflow")?;
+                let block_start = u32::try_from(logical_offset % block_size_u64)
+                    .map_err(|_| "fixed sequence start overflow")?;
+                let available = block_size.saturating_sub(block_start);
+                let take = remaining_len.min(available);
+                let slice = Loc::new(block, block_start, take);
+                store.append_loc(&mut *buf, &slice, &mut out);
+                logical_offset = logical_offset.saturating_add(u64::from(take));
+                remaining_len = remaining_len.saturating_sub(take);
+            }
+            return Ok(out);
+        }
+
         let sequence_locs = seqloc.sequence_locs(block_size);
         if sequence_locs.len() == 1 {
             let loc = &sequence_locs[0];
