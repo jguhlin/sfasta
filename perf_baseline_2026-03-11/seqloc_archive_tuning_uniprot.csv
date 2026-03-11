@@ -1,0 +1,2 @@
+corpus,baseline_file,candidate_file,baseline_size_bytes,candidate_size_bytes,delta_bytes,delta_percent,baseline_seqlocs_bytes,candidate_seqlocs_bytes,seqlocs_delta_bytes,seqlocs_delta_percent,faidx_id_count,baseline_faidx_mean_s,candidate_faidx_mean_s,faidx_delta_percent,recommend_default_change
+uniprot_sprot,/tmp/uniprot_headers_current.sfasta,/tmp/sfasta_exp/uniprot_seqloc_4096_128.sfasta,65975589,65677950,-297639,-0.4511,4354614,4056975,-297639,-6.8340,200,19.80868844634,20.061970158780002,1.2787,no
