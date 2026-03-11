@@ -18,7 +18,7 @@ Focus: random retrieval through `libsfasta` and the Python bindings, while prese
 - [ ] Add `faidx` subsequence CLI syntax and batch-range input mode.
 - [x] Add `get_sequence_slices_by_ordinals_parallel(...)` for ML samplers.
 - [x] Add `get_sequence_slices_by_ids_parallel(...)` for ML samplers when ordinal lookup cannot be cached upstream.
-- [ ] Add `kmer` / fixed-window sampling helpers that avoid redoing ID lookup when sampling many windows from the same sequence.
+- [x] Add `kmer` / fixed-window sampling helpers that avoid redoing ID lookup when sampling many windows from the same sequence.
 - [ ] Investigate block-prefetch / grouped-by-block scheduling for large random batches.
 - [ ] Benchmark Python multithreaded callers now that the GIL is detached.
 - [ ] Add criterion benches for sequence-only batch retrieval and slice extraction in `libsfasta/benches/`.

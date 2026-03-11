@@ -5,8 +5,8 @@ use std::{
 };
 
 use libsfasta::prelude::{
-    OrdinalSequenceSliceRequest, Sequence, SequenceSliceRequest, Sfasta,
-    SfastaParser,
+    OrdinalKmerGroupRequest, OrdinalSequenceSliceRequest, Sequence,
+    SequenceSliceRequest, Sfasta, SfastaParser,
 };
 use pyo3::prelude::*;
 
@@ -269,6 +269,88 @@ impl PySfasta
         let path = self.inner.path.clone();
         py.detach(|| {
             libsfasta::prelude::SfastaParser::get_sequence_slices_by_ordinals_parallel(
+                path,
+                &normalized,
+                threads,
+            )
+            .map_err(map_err)
+        })
+    }
+
+    /// Return many fixed-width windows from one ordinal using one SeqLoc lookup.
+    pub fn get_kmers_by_index(
+        &self,
+        py: Python<'_>,
+        ordinal: usize,
+        starts: Vec<usize>,
+        k: usize,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let ordinal = u32::try_from(ordinal).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
+        })?;
+        let starts = starts
+            .into_iter()
+            .map(|start| {
+                u32::try_from(start).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "start exceeds u32",
+                    )
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let k = u32::try_from(k)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("k exceeds u32"))?;
+
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            Ok(sfasta
+                .get_kmers_by_ordinals_grouped(&[OrdinalKmerGroupRequest {
+                    ordinal,
+                    starts,
+                    k,
+                }])
+                .map_err(map_err)?
+                .into_iter()
+                .next()
+                .unwrap_or_default())
+        })
+    }
+
+    /// Return grouped fixed-width windows using per-thread readers.
+    #[pyo3(signature = (requests, threads=4))]
+    pub fn get_kmers_by_index_parallel(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(usize, Vec<usize>, usize)>,
+        threads: usize,
+    ) -> PyResult<Vec<Vec<Option<Vec<u8>>>>>
+    {
+        let mut normalized = Vec::with_capacity(requests.len());
+        for (ordinal, starts, k) in requests {
+            let ordinal = u32::try_from(ordinal).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "ordinal exceeds u32",
+                )
+            })?;
+            let starts = starts
+                .into_iter()
+                .map(|start| {
+                    u32::try_from(start).map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "start exceeds u32",
+                        )
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let k = u32::try_from(k).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err("k exceeds u32")
+            })?;
+            normalized.push(OrdinalKmerGroupRequest { ordinal, starts, k });
+        }
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            libsfasta::prelude::SfastaParser::get_kmers_by_ordinals_grouped_parallel(
                 path,
                 &normalized,
                 threads,

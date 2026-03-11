@@ -123,6 +123,14 @@ class TestSfastaBindings(unittest.TestCase):
             ),
         )
 
+        seq0 = self.file.get_sequence_record_by_index(0)[2]
+        kmers = self.file.get_kmers_by_index(0, [0, 1, 2], 3)
+        self.assertEqual(kmers, [seq0[0:3], seq0[1:4], seq0[2:5]])
+        self.assertEqual(
+            self.file.get_kmers_by_index_parallel([(0, [0, 1, 2], 3)], threads=2),
+            [kmers],
+        )
+
     def test_multiple_list_ids_after_other_calls(self):
         # Ensure preloaded seqloc state is idempotent and repeated calls are safe.
         _ = self.file.get_sequence_record("test")

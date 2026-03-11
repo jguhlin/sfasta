@@ -116,6 +116,14 @@ pub struct OrdinalSequenceSliceRequest
     pub end: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdinalKmerGroupRequest
+{
+    pub ordinal: u32,
+    pub starts: Vec<u32>,
+    pub k: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SfastaFileStats
 {
@@ -1470,6 +1478,42 @@ impl<'sfa> Sfasta<'sfa>
         Ok(Some(self.get_sequence_by_locs(&sequence_locs).unwrap()))
     }
 
+    #[inline]
+    fn sequence_kmers_from_seqloc(
+        &mut self,
+        seqloc: &SeqLoc,
+        starts: &[u32],
+        k: u32,
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    {
+        if !seqloc.has_sequence() {
+            return Ok(vec![None; starts.len()]);
+        }
+        if k == 0 {
+            return Ok(vec![Some(Vec::new()); starts.len()]);
+        }
+
+        let sequence = self
+            .sequence_bytes_from_seqloc(seqloc)?
+            .unwrap_or_default();
+        let seq_len = sequence.len() as u32;
+        let mut out = Vec::with_capacity(starts.len());
+        for &start in starts {
+            let Some(end) = start.checked_add(k) else {
+                out.push(None);
+                continue;
+            };
+            if end > seq_len {
+                out.push(None);
+                continue;
+            }
+            out.push(Some(
+                sequence[start as usize..end as usize].to_vec(),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Get a Sequence object by ID.
     /// Convenience function. Not optimized for speed. If you don't
     /// need the header, scores, or masking, it's better to call
@@ -1660,6 +1704,26 @@ impl<'sfa> Sfasta<'sfa>
                 &seqloc,
                 request.start,
                 request.end,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_kmers_by_ordinals_grouped(
+        &mut self,
+        requests: &[OrdinalKmerGroupRequest],
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>, &'static str>
+    {
+        let mut out = Vec::with_capacity(requests.len());
+        for request in requests {
+            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)? else {
+                out.push(vec![None; request.starts.len()]);
+                continue;
+            };
+            out.push(self.sequence_kmers_from_seqloc(
+                &seqloc,
+                &request.starts,
+                request.k,
             )?);
         }
         Ok(out)
@@ -2727,6 +2791,63 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    pub fn get_kmers_by_ordinals_grouped_parallel<P>(
+        path: P,
+        requests: &[OrdinalKmerGroupRequest],
+        threads: usize,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>, String>
+    where
+        P: AsRef<std::path::Path>,
+    {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let requested_threads = if threads == 0 { 1 } else { threads };
+        let filename = path.as_ref().to_string_lossy().to_string();
+        let indexed = requests
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect::<Vec<_>>();
+
+        let all_results = if requested_threads == 1 {
+            sfasta_ordinal_kmer_group_worker(filename, indexed)?
+        } else {
+            let mut chunks = vec![Vec::new(); requested_threads];
+            for (chunk_idx, item) in indexed.into_iter().enumerate() {
+                let target = chunk_idx % requested_threads;
+                chunks[target].push(item);
+            }
+
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+                let filename = filename.clone();
+                handles.push(std::thread::spawn(move || {
+                    sfasta_ordinal_kmer_group_worker(filename, chunk)
+                }));
+            }
+
+            let mut ordered = Vec::new();
+            for handle in handles {
+                let mut batch = handle
+                    .join()
+                    .map_err(|_| "kmer worker panicked".to_string())?
+                    .map_err(|why| why.to_string())?;
+                ordered.append(&mut batch);
+            }
+
+            ordered
+        };
+
+        let mut output = vec![Vec::new(); requests.len()];
+        for (idx, seqs) in all_results {
+            output[idx] = seqs;
+        }
+
+        Ok(output)
+    }
+
     pub fn get_sequence_by_ids_parallel<P, I>(
         path: P,
         ids: &[I],
@@ -3116,6 +3237,44 @@ fn sfasta_id_slice_worker(
         .zip(sequences.into_iter())
         .map(|((idx, _), sequence)| (idx, sequence))
         .collect())
+}
+
+fn sfasta_ordinal_kmer_group_worker(
+    filename: String,
+    requests: Vec<(usize, OrdinalKmerGroupRequest)>,
+) -> Result<Vec<(usize, Vec<Option<Vec<u8>>>)>, String>
+{
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let file = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    nix::fcntl::posix_fadvise(
+        &file,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+    )
+    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+
+    let in_buf = std::io::BufReader::new(file);
+    let mut sfasta =
+        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+
+    let mut out = Vec::with_capacity(requests.len());
+    for (idx, request) in requests {
+        let kmers = sfasta
+            .get_kmers_by_ordinals_grouped(std::slice::from_ref(&request))
+            .map_err(|why| why.to_string())?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        out.push((idx, kmers));
+    }
+    Ok(out)
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]

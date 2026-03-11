@@ -29,6 +29,8 @@ f.get_sequence_slices([("chr1", 100, 200), ("chr2", 0, 31)])  # list[bytes|None]
 f.get_sequence_slices_parallel([("chr1", 100, 200)], threads=8, async_mode=True)
 f.get_sequence_slices_by_index([(0, 100, 200)])  # list[bytes|None]
 f.get_sequence_slices_by_index_parallel([(0, 100, 200)], threads=8)
+f.get_kmers_by_index(0, [0, 4, 8], 31)  # list[bytes|None]
+f.get_kmers_by_index_parallel([(0, [0, 4, 8], 31)], threads=8)
 f.get_sequence_record("chr1")  # (id, header, sequence, scores)
 f.get_sequence_record_by_index(0)  # (id, header, sequence, scores)
 f.list_ids()         # list of string IDs
@@ -38,7 +40,9 @@ The bindings release the Python GIL while Rust performs lookup and decode work.
 Use the batch and slice APIs for ML/random-window workloads; they avoid repeated
 Python/Rust crossings and avoid fetching whole sequences when only a window is
 needed. Use the `*_parallel(...)` variants when one Python process needs to
-drive multi-reader random retrieval directly.
+drive multi-reader random retrieval directly. The grouped k-mer/window helpers
+avoid re-fetching the same sequence metadata when sampling many fixed-width
+windows from one record.
 
 ## Run binding smoke tests
 
