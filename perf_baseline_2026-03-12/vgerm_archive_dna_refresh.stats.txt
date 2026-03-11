@@ -1,0 +1,31 @@
+file: /tmp/readme_refresh/Vgerm.assembly.sfasta
+version: 1
+compression profile: archive-dna
+size: 40.35 MiB (42310527)
+
+        header       272 B           272    0.00%
+Accounted bytes
+      sequence   39.30 MiB      41209185   97.40%  blocks=8 block_size=33554432 compression=ZSTD
+        header        13 B            13    0.00%
+       payload   39.30 MiB      41209047  100.00%
+     blk_index       125 B           125    0.00%
+       headers       242 B           242    0.00%  blocks=3 block_size=33554432 compression=ZSTD
+        header        13 B            13    5.37%
+       payload       144 B           144   59.50%
+     blk_index        85 B            85   35.12%
+       masking    1.05 MiB       1098644    2.60%  blocks=3 block_size=33554432 compression=ZSTD
+        header        13 B            13    0.00%
+       payload    1.05 MiB       1098546   99.99%
+     blk_index        85 B            85    0.01%
+           ids       256 B           256    0.00%  entries=138 pages=1 page_target=1024 restart=64
+       seqlocs    1.32 KiB          1351    0.00%  entries=138 pages=1 page_target=1024 restart=64 compression=ZSTD fixed_layouts=0 covered=0
+    len_prefix         8 B             8    0.59%
+     comp_meta         6 B             6    0.44%
+     fixed_tbl         8 B             8    0.59%
+       payload    1.26 KiB          1289   95.41%
+         index        40 B            40    2.96%
+      id_index       569 B           569    0.00%  entries=138 pages=1
+         pages       449 B           449   78.91%
+      metadata       120 B           120   21.09%
+     accounted   40.35 MiB      42310519  100.00%
+      residual         8 B             8    0.00%

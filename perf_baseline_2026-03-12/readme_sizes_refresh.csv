@@ -1,0 +1,8 @@
+name,bytes
+uniprot_raw_fasta,284812502
+uniprot_sfasta_default,81704845
+uniprot_sfasta_archive,69663360
+uniprot_bgzip,95854091
+uniprot_bgzip_fai,23216814
+uniprot_zstd,78660457
+vgerm_archive_dna_sfasta,42310527

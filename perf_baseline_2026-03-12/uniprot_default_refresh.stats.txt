@@ -1,0 +1,29 @@
+file: /tmp/readme_refresh/uniprot_default.sfasta
+version: 1
+compression profile: default
+size: 77.92 MiB (81704845)
+
+        header       272 B           272    0.00%
+Accounted bytes
+      sequence   55.69 MiB      58392287   71.47%  blocks=397 block_size=524288 compression=ZSTD
+        header        13 B            13    0.00%
+       payload   55.68 MiB      58389037   99.99%
+     blk_index    3.16 KiB          3237    0.01%
+       headers    6.54 MiB       6858515    8.39%  blocks=119 block_size=524288 compression=ZSTD
+        header        13 B            13    0.00%
+       payload    6.54 MiB       6857489   99.99%
+     blk_index      1013 B          1013    0.01%
+           ids    4.65 MiB       4871593    5.96%  entries=571282 pages=2232 page_target=256 restart=16
+       seqlocs    5.03 MiB       5270192    6.45%  entries=571282 pages=2232 page_target=256 restart=16 compression=ZSTD fixed_layouts=152 covered=6491
+    len_prefix         8 B             8    0.00%
+     comp_meta         6 B             6    0.00%
+     fixed_tbl    4.16 KiB          4264    0.08%
+       payload    4.98 MiB       5221254   99.07%
+         index   43.61 KiB         44660    0.85%
+     fixed_ref   50.71 KiB         51928    0.99%  stored in payload
+  avoided_locs  108.64 KiB        111252    2.11%  explicit seq/score loc bytes avoided
+      id_index    6.02 MiB       6311978    7.73%  entries=571282 pages=2242
+         pages    5.93 MiB       6213254   98.44%
+      metadata   96.41 KiB         98724    1.56%
+     accounted   77.92 MiB      81704837  100.00%
+      residual         8 B             8    0.00%

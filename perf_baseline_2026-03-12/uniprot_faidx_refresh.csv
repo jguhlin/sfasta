@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+./target/release/sfa faidx /tmp/readme_refresh/uniprot_sprot.sfasta --ids-file /tmp/readme_refresh/uniprot_ids_200.txt >/dev/null,0.35522277927999996,0.005169126095887359,0.35201644948,0.21872496000000002,0.13607867999999998,0.35077819148,0.36192737648
+"samtools faidx /tmp/readme_refresh/uniprot_sprot.fasta.gz $(tr ""\n"" "" "" </tmp/readme_refresh/uniprot_ids_200.txt) >/dev/null",0.44651158007999997,0.002343533443011489,0.44555695048000005,0.39806716,0.048263879999999995,0.44450683948,0.45039194648
