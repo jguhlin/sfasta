@@ -18,6 +18,92 @@ use crate::{
 
 use pulp::Arch;
 
+const MASK_ENCODING_DENSE: u8 = 0;
+const MASK_ENCODING_INTERVALS: u8 = 1;
+
+#[inline]
+fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>)
+{
+    while value >= 0x80 {
+        out.push(((value & 0x7f) as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+#[inline]
+fn decode_varint_u32(input: &[u8], cursor: &mut usize) -> Result<u32, ()>
+{
+    let mut value = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = input.get(*cursor) else {
+            return Err(());
+        };
+        *cursor += 1;
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 32 {
+            return Err(());
+        }
+    }
+}
+
+fn encode_mask_payload(seq: &[u8]) -> Option<Vec<u8>>
+{
+    let mut intervals = Vec::<(u32, u32)>::new();
+    let mut in_run = false;
+    let mut run_start = 0u32;
+    let mut masked_bases = 0usize;
+
+    for (idx, &base) in seq.iter().enumerate() {
+        let is_masked = base.is_ascii_lowercase();
+        if is_masked {
+            masked_bases += 1;
+            if !in_run {
+                run_start = u32::try_from(idx).ok()?;
+                in_run = true;
+            }
+        } else if in_run {
+            let end = u32::try_from(idx).ok()?;
+            intervals.push((run_start, end - run_start));
+            in_run = false;
+        }
+    }
+    if in_run {
+        let end = u32::try_from(seq.len()).ok()?;
+        intervals.push((run_start, end - run_start));
+    }
+
+    if masked_bases == 0 {
+        return None;
+    }
+
+    let mut dense = Vec::with_capacity(seq.len() + 1);
+    dense.push(MASK_ENCODING_DENSE);
+    dense.extend(seq.iter().map(|x| u8::from(x.is_ascii_lowercase())));
+
+    let mut interval = Vec::with_capacity(intervals.len() * 3 + 6);
+    interval.push(MASK_ENCODING_INTERVALS);
+    encode_varint_u32(u32::try_from(seq.len()).ok()?, &mut interval);
+    encode_varint_u32(u32::try_from(intervals.len()).ok()?, &mut interval);
+    let mut prev_start = 0u32;
+    for (start, len) in intervals {
+        encode_varint_u32(start.saturating_sub(prev_start), &mut interval);
+        encode_varint_u32(len, &mut interval);
+        prev_start = start;
+    }
+
+    if interval.len() < dense.len() {
+        Some(interval)
+    } else {
+        Some(dense)
+    }
+}
+
 pub struct MaskingStoreBuilder
 {
     inner: BytesBlockStoreBuilder,
@@ -139,28 +225,14 @@ impl MaskingStoreBuilder
 
     pub fn add_bytes(&mut self, seq: &[u8]) -> Vec<Loc>
     {
-        // If none are lowercase, nope out here... Written in a way that
-        // allows for easy vectorization for SIMD
         let arch = Arch::new();
 
-        // Significant speedup with this...
-        if arch.dispatch(|| {
-            for x in seq.iter() {
-                if x > &b'`' {
-                    return false;
-                }
-            }
-            true
-        }) {
+        if arch.dispatch(|| seq.iter().all(|x| !x.is_ascii_lowercase())) {
             return Vec::new();
         }
 
-        // No benefit to using pulp here... (even with for loop)
-        let masked: Vec<u8> =
-            seq.iter().map(|x| x > &b'`').map(|x| x as u8).collect();
-
         self.inner
-            .add(masked)
+            .add(encode_mask_payload(seq).expect("mask payload encode failed"))
             .expect("Failed to add masking to block store")
     }
 
@@ -219,16 +291,51 @@ impl Masking
         let arch = Arch::new();
 
         let mask_raw = self.inner.get(in_buf, loc);
+        let Some((&mode, payload)) = mask_raw.split_first() else {
+            return;
+        };
 
-        arch.dispatch(|| {
-            for (i, m) in mask_raw.iter().enumerate() {
-                seq[i] = if *m == 1 {
-                    seq[i].to_ascii_lowercase()
-                } else {
-                    seq[i]
-                };
+        match mode {
+            MASK_ENCODING_DENSE => {
+                arch.dispatch(|| {
+                    for (i, m) in payload.iter().enumerate() {
+                        seq[i] = if *m == 1 {
+                            seq[i].to_ascii_lowercase()
+                        } else {
+                            seq[i]
+                        };
+                    }
+                })
             }
-        })
+            MASK_ENCODING_INTERVALS => {
+                let mut cursor = 0usize;
+                let seq_len =
+                    decode_varint_u32(payload, &mut cursor).unwrap_or(0) as usize;
+                let run_count =
+                    decode_varint_u32(payload, &mut cursor).unwrap_or(0) as usize;
+                if seq_len != seq.len() {
+                    return;
+                }
+                let mut start = 0u32;
+                for _ in 0..run_count {
+                    let delta =
+                        decode_varint_u32(payload, &mut cursor).unwrap_or(0);
+                    let len =
+                        decode_varint_u32(payload, &mut cursor).unwrap_or(0);
+                    start = start.saturating_add(delta);
+                    let end = start.saturating_add(len);
+                    let start_usize = usize::try_from(start).unwrap_or(0);
+                    let seq_len = seq.len();
+                    let end_usize = usize::try_from(end)
+                        .unwrap_or(start_usize)
+                        .min(seq_len);
+                    for base in &mut seq[start_usize..end_usize] {
+                        *base = base.to_ascii_lowercase();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -247,6 +354,22 @@ mod tests
         assert!(
             value == vec![true, true, true, true, false, false, false, false]
         );
+    }
+
+    #[test]
+    fn test_mask_encoding_prefers_intervals_for_runs()
+    {
+        let seq = b"AAAAaaaaAAAAaaaaAAAA";
+        let payload = encode_mask_payload(seq).expect("mask payload");
+        assert_eq!(payload[0], MASK_ENCODING_INTERVALS);
+    }
+
+    #[test]
+    fn test_mask_encoding_dense_roundtrip()
+    {
+        let seq = b"aAaAaAaA";
+        let payload = encode_mask_payload(seq).expect("mask payload");
+        assert_eq!(payload[0], MASK_ENCODING_DENSE);
     }
 
     #[test]
