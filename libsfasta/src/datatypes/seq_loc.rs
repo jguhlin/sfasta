@@ -53,7 +53,27 @@ pub struct SeqLoc
     pub headers: u16,
     pub ids: u16,
     pub mods: u16, // FUTURE: Add mods
+    pub flags: u16,
+    pub fixed_layout_id: Option<u32>,
+    pub fixed_record_index: u32,
+    pub fixed_sequence_base_offset: u64,
+    pub fixed_sequence_len: u32,
+    pub fixed_scores_base_offset: u64,
+    pub fixed_scores_len: u32,
     pub locs: Vec<Loc>,
+}
+
+const SEQLOC_FIXED_SEQUENCE: u16 = 1 << 0;
+const SEQLOC_FIXED_SCORES: u16 = 1 << 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FixedRecordLayout
+{
+    pub sequence_len: u32,
+    pub scores_len: u32,
+    pub sequence_base_offset: u64,
+    pub scores_base_offset: u64,
+    pub record_count: u32,
 }
 
 impl SeqLoc
@@ -68,6 +88,13 @@ impl SeqLoc
             signal: 0,
             headers: 0,
             mods: 0,
+            flags: 0,
+            fixed_layout_id: None,
+            fixed_record_index: 0,
+            fixed_sequence_base_offset: 0,
+            fixed_sequence_len: 0,
+            fixed_scores_base_offset: 0,
+            fixed_scores_len: 0,
             locs: Vec::new(),
         }
     }
@@ -208,7 +235,7 @@ impl SeqLoc
 
     pub fn has_scores(&self) -> bool
     {
-        self.scores > 0
+        self.scores > 0 || (self.flags & SEQLOC_FIXED_SCORES) != 0
     }
 
     pub fn has_signal(&self) -> bool
@@ -218,13 +245,137 @@ impl SeqLoc
 
     pub fn has_sequence(&self) -> bool
     {
-        self.sequence > 0
+        self.sequence > 0 || (self.flags & SEQLOC_FIXED_SEQUENCE) != 0
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize
     {
-        self.locs.iter().map(|loc| loc.len as usize).sum()
+        if self.has_fixed_sequence() {
+            self.fixed_sequence_len as usize
+        } else {
+            self.locs.iter().map(|loc| loc.len as usize).sum()
+        }
+    }
+
+    pub fn has_fixed_sequence(&self) -> bool
+    {
+        (self.flags & SEQLOC_FIXED_SEQUENCE) != 0
+    }
+
+    pub fn has_fixed_scores(&self) -> bool
+    {
+        (self.flags & SEQLOC_FIXED_SCORES) != 0
+    }
+
+    pub fn set_fixed_layout(
+        &mut self,
+        layout_id: u32,
+        record_index: u32,
+        sequence_base_offset: u64,
+        sequence_len: u32,
+        scores_base_offset: u64,
+        scores_len: u32,
+    )
+    {
+        let ids = self.get_ids().to_vec();
+        let masking = self.get_masking().to_vec();
+        let headers = self.get_headers().to_vec();
+        let mods = self.locs[self.mods_pos()].to_vec();
+        let signal = self.get_signal().to_vec();
+
+        self.locs.clear();
+        self.add_locs(&ids, &[], &masking, &[], &headers, &mods, &signal);
+
+        self.flags |= SEQLOC_FIXED_SEQUENCE;
+        if scores_len > 0 {
+            self.flags |= SEQLOC_FIXED_SCORES;
+        } else {
+            self.flags &= !SEQLOC_FIXED_SCORES;
+        }
+        self.fixed_layout_id = Some(layout_id);
+        self.fixed_record_index = record_index;
+        self.fixed_sequence_base_offset = sequence_base_offset;
+        self.fixed_sequence_len = sequence_len;
+        self.fixed_scores_base_offset = scores_base_offset;
+        self.fixed_scores_len = scores_len;
+    }
+
+    pub fn resolve_fixed_layout(
+        &mut self,
+        layout_id: u32,
+        record_index: u32,
+        layout: &FixedRecordLayout,
+    )
+    {
+        self.fixed_layout_id = Some(layout_id);
+        self.fixed_record_index = record_index;
+        self.fixed_sequence_base_offset = layout.sequence_base_offset;
+        self.fixed_sequence_len = layout.sequence_len;
+        self.fixed_scores_base_offset = layout.scores_base_offset;
+        self.fixed_scores_len = layout.scores_len;
+    }
+
+    fn materialize_fixed_locs(
+        logical_offset: u64,
+        len: u32,
+        block_size: u32,
+    ) -> Vec<Loc>
+    {
+        if len == 0 {
+            return Vec::new();
+        }
+
+        let mut remaining = len;
+        let mut offset = logical_offset;
+        let block_size_u64 = u64::from(block_size);
+        let mut out = Vec::with_capacity(
+            usize::try_from((u64::from(len) / block_size_u64) + 1).unwrap_or(1),
+        );
+
+        while remaining > 0 {
+            let block = u32::try_from(offset / block_size_u64)
+                .expect("fixed layout block overflow");
+            let start = u32::try_from(offset % block_size_u64)
+                .expect("fixed layout start overflow");
+            let available = block_size.saturating_sub(start);
+            let take = remaining.min(available);
+            out.push(Loc::new(block, start, take));
+            remaining -= take;
+            offset = offset.saturating_add(u64::from(take));
+        }
+
+        out
+    }
+
+    pub fn sequence_locs(&self, block_size: u32) -> Vec<Loc>
+    {
+        if self.has_fixed_sequence() {
+            Self::materialize_fixed_locs(
+                self.fixed_sequence_base_offset
+                    + (u64::from(self.fixed_record_index)
+                        * u64::from(self.fixed_sequence_len)),
+                self.fixed_sequence_len,
+                block_size,
+            )
+        } else {
+            self.get_sequence().to_vec()
+        }
+    }
+
+    pub fn score_locs(&self, block_size: u32) -> Vec<Loc>
+    {
+        if self.has_fixed_scores() {
+            Self::materialize_fixed_locs(
+                self.fixed_scores_base_offset
+                    + (u64::from(self.fixed_record_index)
+                        * u64::from(self.fixed_scores_len)),
+                self.fixed_scores_len,
+                block_size,
+            )
+        } else {
+            self.get_scores().to_vec()
+        }
     }
 
     // Convert Vec of Locs to the ranges of the sequence...
@@ -259,7 +410,7 @@ impl SeqLoc
     {
         let mut new_locs = Vec::new();
 
-        let locs = self.get_sequence();
+        let locs = self.sequence_locs(block_size);
 
         let splits = SeqLoc::seq_location_splits(&locs);
 
@@ -313,10 +464,15 @@ impl SeqLoc
 
 const SEQLOC_PAGE_ITEMS: usize = 1024;
 const LENGTH_PREFIX_BYTES: usize = 8;
-const SEQLOC_HEADER_BYTES: usize = 14;
+const SEQLOC_HEADER_V1_BYTES: usize = 14;
+const SEQLOC_HEADER_V2_BYTES: usize = 16;
 const LOC_BYTES: usize = 12;
+const FIXED_LAYOUT_REF_BYTES: usize = 8;
 const SEQLOC_COMPRESSION_MAGIC: u32 = 0x534f_4c43; // "SLOC"
 const SEQLOC_COMPRESSION_METADATA_BYTES: usize = 6;
+const FIXED_LAYOUTS_MAGIC: u32 = 0x5346_4c59; // "SFLY"
+const FIXED_LAYOUT_HEADER_BYTES: usize = 8;
+const FIXED_LAYOUT_ENTRY_BYTES: usize = 28;
 
 #[inline]
 fn encode_u16_le(out: &mut Vec<u8>, value: u16)
@@ -347,6 +503,22 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
 }
 
 #[inline]
+fn read_u32_le<R: Read>(input: &mut R) -> std::io::Result<u32>
+{
+    let mut value = [0u8; 4];
+    input.read_exact(&mut value)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+#[inline]
+fn read_u64_le<R: Read>(input: &mut R) -> std::io::Result<u64>
+{
+    let mut value = [0u8; 8];
+    input.read_exact(&mut value)?;
+    Ok(u64::from_le_bytes(value))
+}
+
+#[inline]
 fn compression_type_to_code(compression_type: CompressionType) -> u8
 {
     compression_type.code()
@@ -366,8 +538,15 @@ fn encode_seqloc(
     compression: &CompressionConfig,
 ) -> Result<Vec<u8>, &'static str>
 {
-    let mut encoded =
-        Vec::with_capacity(SEQLOC_HEADER_BYTES + seqloc.locs.len() * LOC_BYTES);
+    let mut encoded = Vec::with_capacity(
+        SEQLOC_HEADER_V2_BYTES
+            + if seqloc.fixed_layout_id.is_some() {
+                FIXED_LAYOUT_REF_BYTES
+            } else {
+                0
+            }
+            + seqloc.locs.len() * LOC_BYTES,
+    );
 
     encode_u16_le(&mut encoded, seqloc.ids);
     encode_u16_le(&mut encoded, seqloc.sequence);
@@ -376,6 +555,12 @@ fn encode_seqloc(
     encode_u16_le(&mut encoded, seqloc.signal);
     encode_u16_le(&mut encoded, seqloc.headers);
     encode_u16_le(&mut encoded, seqloc.mods);
+    encode_u16_le(&mut encoded, seqloc.flags);
+
+    if let Some(layout_id) = seqloc.fixed_layout_id {
+        encode_u32_le(&mut encoded, layout_id);
+        encode_u32_le(&mut encoded, seqloc.fixed_record_index);
+    }
 
     for loc in &seqloc.locs {
         encode_u32_le(&mut encoded, loc.block);
@@ -397,25 +582,79 @@ fn decode_seqloc(
         .decompress(bytes)
         .map_err(|_| "Unable to decompress SeqLoc")?;
 
-    if bytes.len() < SEQLOC_HEADER_BYTES {
+    if bytes.len() < SEQLOC_HEADER_V1_BYTES {
         return Err("Unable to decode SeqLoc");
     }
 
-    if (bytes.len() - SEQLOC_HEADER_BYTES) % LOC_BYTES != 0 {
+    let (
+        ids,
+        sequence,
+        masking,
+        scores,
+        signal,
+        headers,
+        mods,
+        flags,
+        fixed_layout_id,
+        fixed_record_index,
+        mut offset,
+    ) = if bytes.len() >= SEQLOC_HEADER_V2_BYTES {
+        let flags = decode_u16_le(&bytes, 14);
+        let has_fixed_ref =
+            (flags & (SEQLOC_FIXED_SEQUENCE | SEQLOC_FIXED_SCORES)) != 0;
+        let expected_header = if has_fixed_ref {
+            SEQLOC_HEADER_V2_BYTES + FIXED_LAYOUT_REF_BYTES
+        } else {
+            SEQLOC_HEADER_V2_BYTES
+        };
+
+        if bytes.len() >= expected_header
+            && (bytes.len() - expected_header) % LOC_BYTES == 0
+        {
+            (
+                decode_u16_le(&bytes, 0),
+                decode_u16_le(&bytes, 2),
+                decode_u16_le(&bytes, 4),
+                decode_u16_le(&bytes, 6),
+                decode_u16_le(&bytes, 8),
+                decode_u16_le(&bytes, 10),
+                decode_u16_le(&bytes, 12),
+                flags,
+                if has_fixed_ref {
+                    Some(decode_u32_le(&bytes, 16))
+                } else {
+                    None
+                },
+                if has_fixed_ref {
+                    decode_u32_le(&bytes, 20)
+                } else {
+                    0
+                },
+                expected_header,
+            )
+        } else {
+            return Err("Unable to decode SeqLoc");
+        }
+    } else if (bytes.len() - SEQLOC_HEADER_V1_BYTES) % LOC_BYTES == 0 {
+        (
+            decode_u16_le(&bytes, 0),
+            decode_u16_le(&bytes, 2),
+            decode_u16_le(&bytes, 4),
+            decode_u16_le(&bytes, 6),
+            decode_u16_le(&bytes, 8),
+            decode_u16_le(&bytes, 10),
+            decode_u16_le(&bytes, 12),
+            0,
+            None,
+            0,
+            SEQLOC_HEADER_V1_BYTES,
+        )
+    } else {
         return Err("Unable to decode SeqLoc");
-    }
+    };
 
-    let ids = decode_u16_le(&bytes, 0);
-    let sequence = decode_u16_le(&bytes, 2);
-    let masking = decode_u16_le(&bytes, 4);
-    let scores = decode_u16_le(&bytes, 6);
-    let signal = decode_u16_le(&bytes, 8);
-    let headers = decode_u16_le(&bytes, 10);
-    let mods = decode_u16_le(&bytes, 12);
-
-    let mut offset = SEQLOC_HEADER_BYTES;
     let mut locs =
-        Vec::with_capacity((bytes.len() - SEQLOC_HEADER_BYTES) / LOC_BYTES);
+        Vec::with_capacity((bytes.len().saturating_sub(offset)) / LOC_BYTES);
     while offset < bytes.len() {
         let block = decode_u32_le(&bytes, offset);
         offset += 4;
@@ -434,6 +673,13 @@ fn decode_seqloc(
         signal,
         headers,
         mods,
+        flags,
+        fixed_layout_id,
+        fixed_record_index,
+        fixed_sequence_base_offset: 0,
+        fixed_sequence_len: 0,
+        fixed_scores_base_offset: 0,
+        fixed_scores_len: 0,
         locs,
     })
 }
@@ -449,6 +695,7 @@ pub struct SeqLocsStoreBuilder
     pub index: Vec<u64>,
     pub seqloc_data: Vec<u8>,
     pub compression: CompressionConfig,
+    pub fixed_layouts: Vec<FixedRecordLayout>,
     count: usize,
 }
 
@@ -466,6 +713,7 @@ impl Default for SeqLocsStoreBuilder
                 pre_compression_transform: CompressionTransform::None,
                 compression_dict: None,
             },
+            fixed_layouts: Vec::new(),
             count: 0,
         }
     }
@@ -483,6 +731,13 @@ impl SeqLocsStoreBuilder
     {
         self.compression = compression;
         self
+    }
+
+    pub fn add_fixed_layout(&mut self, layout: FixedRecordLayout) -> u32
+    {
+        self.fixed_layouts.push(layout);
+        u32::try_from(self.fixed_layouts.len().saturating_sub(1))
+            .expect("Too many fixed layouts")
     }
 
     /// Add a SeqLoc to the store
@@ -518,8 +773,15 @@ impl SeqLocsStoreBuilder
         self.location = out_buf.stream_position().unwrap();
 
         let payload_len = self.seqloc_data.len() as u64;
+        let layouts_len = FIXED_LAYOUT_HEADER_BYTES
+            + (self.fixed_layouts.len() * FIXED_LAYOUT_ENTRY_BYTES);
+        let total_payload_len = payload_len
+            .checked_add(u64::try_from(SEQLOC_COMPRESSION_METADATA_BYTES).unwrap())
+            .expect("compression metadata overflow payload length")
+            .checked_add(u64::try_from(layouts_len).unwrap())
+            .expect("fixed layouts overflow payload length");
         out_buf
-            .write_all(&payload_len.to_le_bytes())
+            .write_all(&total_payload_len.to_le_bytes())
             .map_err(|_| "Unable to write payload length")?;
         out_buf
             .write_all(&SEQLOC_COMPRESSION_MAGIC.to_le_bytes())
@@ -532,6 +794,33 @@ impl SeqLocsStoreBuilder
         out_buf
             .write_all(&[self.compression.compression_level.to_le_bytes()[0]])
             .map_err(|_| "Unable to write seqloc compression level")?;
+        out_buf
+            .write_all(&FIXED_LAYOUTS_MAGIC.to_le_bytes())
+            .map_err(|_| "Unable to write fixed layout marker")?;
+        out_buf
+            .write_all(
+                &u32::try_from(self.fixed_layouts.len())
+                    .map_err(|_| "Too many fixed layouts")?
+                    .to_le_bytes(),
+            )
+            .map_err(|_| "Unable to write fixed layout count")?;
+        for layout in &self.fixed_layouts {
+            out_buf
+                .write_all(&layout.sequence_len.to_le_bytes())
+                .map_err(|_| "Unable to write fixed sequence len")?;
+            out_buf
+                .write_all(&layout.scores_len.to_le_bytes())
+                .map_err(|_| "Unable to write fixed score len")?;
+            out_buf
+                .write_all(&layout.sequence_base_offset.to_le_bytes())
+                .map_err(|_| "Unable to write fixed sequence offset")?;
+            out_buf
+                .write_all(&layout.scores_base_offset.to_le_bytes())
+                .map_err(|_| "Unable to write fixed score offset")?;
+            out_buf
+                .write_all(&layout.record_count.to_le_bytes())
+                .map_err(|_| "Unable to write fixed layout count")?;
+        }
         out_buf
             .write_all(&self.seqloc_data)
             .map_err(|_| "Unable to write seqloc payload")?;
@@ -631,13 +920,38 @@ pub struct SeqLocsStore
     preloaded: bool,
     location: u64,
     payload_start: u64,
+    payload_len: u64,
+    compression_metadata_len: u64,
+    fixed_layouts_len: u64,
+    fixed_layouts: Vec<FixedRecordLayout>,
     index: PagedArray<OffsetOnly>,
     pub preloaded_data: Vec<SeqLoc>,
     compression: CompressionConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FixedLayoutStats
+{
+    pub layout_count: usize,
+    pub records_covered: usize,
+    pub table_bytes: u64,
+    pub ref_bytes: u64,
+    pub avoided_loc_bytes: u64,
+}
+
 impl SeqLocsStore
 {
+    fn spans_for_range(base_offset: u64, len: u32, block_size: u32) -> u64
+    {
+        if len == 0 {
+            return 0;
+        }
+
+        let block_size = u64::from(block_size);
+        let start_in_block = base_offset % block_size;
+        1 + ((start_in_block + u64::from(len) - 1) / block_size)
+    }
+
     /// Prefetch the SeqLocs index into memory. Speeds up successive
     /// access, but can be a hefty one-time cost for large files.
     pub fn prefetch<R>(&mut self, in_buf: &mut R)
@@ -677,6 +991,7 @@ impl SeqLocsStore
             pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         };
+        let raw_payload_start = payload_start;
         let mut actual_payload_start = payload_start;
 
         if payload_len >= SEQLOC_COMPRESSION_METADATA_BYTES as u64 {
@@ -712,7 +1027,67 @@ impl SeqLocsStore
             }
         }
 
-        let index_pos = actual_payload_start.saturating_add(payload_len);
+        in_buf
+            .seek(SeekFrom::Start(actual_payload_start))
+            .map_err(|e| e.to_string())?;
+        let fixed_layouts_magic = decode_u32_le(
+            &{
+                let mut header = [0u8; 8];
+                in_buf.read_exact(&mut header).map_err(|e| e.to_string())?;
+                header
+            },
+            0,
+        );
+        let fixed_layout_count = if fixed_layouts_magic == FIXED_LAYOUTS_MAGIC {
+            in_buf
+                .seek(SeekFrom::Start(actual_payload_start + 4))
+                .map_err(|e| e.to_string())?;
+            let mut count = [0u8; 4];
+            in_buf.read_exact(&mut count).map_err(|e| e.to_string())?;
+            u32::from_le_bytes(count)
+        } else {
+            0
+        };
+        let mut fixed_layouts = Vec::with_capacity(fixed_layout_count as usize);
+        let fixed_layouts_len = if fixed_layouts_magic == FIXED_LAYOUTS_MAGIC {
+            in_buf
+                .seek(SeekFrom::Start(actual_payload_start + 8))
+                .map_err(|e| e.to_string())?;
+            for _ in 0..fixed_layout_count {
+                let sequence_len =
+                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
+                let scores_len =
+                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
+                let sequence_base_offset =
+                    read_u64_le(in_buf).map_err(|e| e.to_string())?;
+                let scores_base_offset =
+                    read_u64_le(in_buf).map_err(|e| e.to_string())?;
+                let record_count =
+                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
+                fixed_layouts.push(FixedRecordLayout {
+                    sequence_len,
+                    scores_len,
+                    sequence_base_offset,
+                    scores_base_offset,
+                    record_count,
+                });
+            }
+            u64::try_from(FIXED_LAYOUT_HEADER_BYTES).unwrap()
+                + (u64::from(fixed_layout_count)
+                    * u64::try_from(FIXED_LAYOUT_ENTRY_BYTES).unwrap())
+        } else {
+            0
+        };
+
+        actual_payload_start = actual_payload_start.saturating_add(fixed_layouts_len);
+
+        let compression_metadata_len = actual_payload_start
+            .saturating_sub(raw_payload_start)
+            .saturating_sub(fixed_layouts_len);
+        let payload_data_len = payload_len
+            .saturating_sub(compression_metadata_len)
+            .saturating_sub(fixed_layouts_len);
+        let index_pos = actual_payload_start.saturating_add(payload_data_len);
 
         let index = PagedArray::<OffsetOnly>::from_buffer(in_buf, index_pos)
             .map_err(|e| e.to_string())?;
@@ -720,6 +1095,10 @@ impl SeqLocsStore
         let store = SeqLocsStore {
             location: pos,
             payload_start: actual_payload_start,
+            payload_len: payload_data_len,
+            compression_metadata_len,
+            fixed_layouts_len,
+            fixed_layouts,
             preloaded: false,
             index,
             preloaded_data: Vec::new(),
@@ -796,9 +1175,111 @@ impl SeqLocsStore
             .map_err(|_| "Unable to read seqloc payload")?;
 
         Ok(Some(
-            decode_seqloc(&data, &self.compression)
-                .map_err(|_| "Unable to decode seqloc")?,
+            {
+                let mut seqloc =
+                    decode_seqloc(&data, &self.compression)
+                        .map_err(|_| "Unable to decode seqloc")?;
+                if let Some(layout_id) = seqloc.fixed_layout_id {
+                    let layout = self
+                        .fixed_layouts
+                        .get(layout_id as usize)
+                        .ok_or("Invalid fixed layout id")?;
+                    seqloc.resolve_fixed_layout(
+                        layout_id,
+                        seqloc.fixed_record_index,
+                        layout,
+                    );
+                }
+                seqloc
+            },
         ))
+    }
+
+    pub fn payload_len_bytes(&self) -> u64
+    {
+        self.payload_len
+    }
+
+    pub fn compression_metadata_len(&self) -> u64
+    {
+        self.compression_metadata_len
+    }
+
+    pub fn fixed_layouts_len(&self) -> u64
+    {
+        self.fixed_layouts_len
+    }
+
+    pub fn fixed_layout_stats(&self, block_size: u32) -> FixedLayoutStats
+    {
+        if self.fixed_layouts.is_empty() {
+            return FixedLayoutStats::default();
+        }
+
+        let mut records_covered = 0usize;
+        let mut avoided_loc_bytes = 0u64;
+
+        for layout in &self.fixed_layouts {
+            let record_count = usize::try_from(layout.record_count).unwrap_or(0);
+            records_covered = records_covered.saturating_add(record_count);
+
+            for record_index in 0..layout.record_count {
+                let seq_offset = layout.sequence_base_offset.saturating_add(
+                    u64::from(record_index) * u64::from(layout.sequence_len),
+                );
+                let score_offset = layout.scores_base_offset.saturating_add(
+                    u64::from(record_index) * u64::from(layout.scores_len),
+                );
+                let seq_spans = Self::spans_for_range(
+                    seq_offset,
+                    layout.sequence_len,
+                    block_size,
+                );
+                let score_spans = Self::spans_for_range(
+                    score_offset,
+                    layout.scores_len,
+                    block_size,
+                );
+                avoided_loc_bytes = avoided_loc_bytes.saturating_add(
+                    (seq_spans + score_spans)
+                        .saturating_mul(u64::try_from(LOC_BYTES).unwrap()),
+                );
+            }
+        }
+
+        FixedLayoutStats {
+            layout_count: self.fixed_layouts.len(),
+            records_covered,
+            table_bytes: self.fixed_layouts_len,
+            ref_bytes: u64::try_from(records_covered)
+                .unwrap_or(0)
+                .saturating_mul(u64::try_from(FIXED_LAYOUT_REF_BYTES).unwrap()),
+            avoided_loc_bytes,
+        }
+    }
+
+    pub fn encoded_index_len(&self) -> u64
+    {
+        self.index.encoded_total_len()
+    }
+
+    pub fn encoded_total_len(&self) -> u64
+    {
+        (LENGTH_PREFIX_BYTES as u64)
+            .saturating_add(self.compression_metadata_len)
+            .saturating_add(self.fixed_layouts_len)
+            .saturating_add(self.payload_len)
+            .saturating_add(self.index.encoded_total_len())
+    }
+
+    pub fn location(&self) -> u64
+    {
+        self.location
+    }
+
+    pub fn compression_config(&self) -> &CompressionConfig
+    {
+        &self.compression
     }
 }
 
@@ -964,7 +1445,7 @@ mod tests
         seqloc.locs = vec![Loc::new(1, 2, 3), Loc::new(257, 512, 1024)];
 
         let expected = vec![
-            2, 0, 1, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, // header
+            2, 0, 1, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 0, 0, // header + flags
             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, // loc0
             1, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, // loc1
         ];
@@ -994,6 +1475,13 @@ mod tests
             signal: u16::MAX,
             headers: u16::MAX,
             mods: u16::MAX,
+            flags: 0,
+            fixed_layout_id: None,
+            fixed_record_index: 0,
+            fixed_sequence_base_offset: 0,
+            fixed_sequence_len: 0,
+            fixed_scores_base_offset: 0,
+            fixed_scores_len: 0,
             locs: vec![
                 Loc::new(u32::MAX, 1, u32::MAX),
                 Loc::new(u32::MAX - 1, u32::MAX - 2, u32::MAX - 3),
@@ -1009,6 +1497,7 @@ mod tests
             out.extend_from_slice(&u16::MAX.to_le_bytes());
             out.extend_from_slice(&u16::MAX.to_le_bytes());
             out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&u32::MAX.to_le_bytes());
             out.extend_from_slice(&1u32.to_le_bytes());
             out.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -1028,7 +1517,7 @@ mod tests
         let encoded = encode_seqloc(seqloc.clone(), &compression).unwrap();
         let decoded = decode_seqloc(&encoded, &compression).unwrap();
 
-        assert_eq!(encoded.len(), SEQLOC_HEADER_BYTES + 2 * LOC_BYTES);
+        assert_eq!(encoded.len(), SEQLOC_HEADER_V2_BYTES + 2 * LOC_BYTES);
         assert_eq!(encoded, expected);
         assert_eq!(seqloc, decoded);
     }
@@ -1080,6 +1569,13 @@ mod tests
                 headers: 0,
                 ids: 5,
                 mods: 0,
+                flags: 0,
+                fixed_layout_id: None,
+                fixed_record_index: 0,
+                fixed_sequence_base_offset: 0,
+                fixed_sequence_len: 0,
+                fixed_scores_base_offset: 0,
+                fixed_scores_len: 0,
                 locs: vec![
                     Loc {
                         block: 0,

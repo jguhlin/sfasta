@@ -226,6 +226,11 @@ where
 
 impl<T: FixedWidthValue> PagedArray<T>
 {
+    const HEADER_LEN_NO_COMPRESSION: u64 = 4 + 8 + 8 + 8 + 1;
+    const HEADER_LEN_WITH_COMPRESSION: u64 =
+        Self::HEADER_LEN_NO_COMPRESSION + 1 + 1;
+    const PAGE_META_ENCODED_LEN: u64 = 8 + 8 + 4 + 8 + 4;
+
     pub fn len(&self) -> usize
     {
         self.len
@@ -239,6 +244,33 @@ impl<T: FixedWidthValue> PagedArray<T>
     pub fn page_count(&self) -> usize
     {
         self.page_meta.len()
+    }
+
+    pub fn encoded_header_len(&self) -> u64
+    {
+        if self.page_compression.is_some() {
+            Self::HEADER_LEN_WITH_COMPRESSION
+        } else {
+            Self::HEADER_LEN_NO_COMPRESSION
+        }
+    }
+
+    pub fn encoded_page_meta_len(&self) -> u64
+    {
+        u64::try_from(self.page_meta.len()).unwrap_or(u64::MAX)
+            * Self::PAGE_META_ENCODED_LEN
+    }
+
+    pub fn encoded_page_bytes_len(&self) -> u64
+    {
+        self.page_meta.iter().map(|meta| u64::from(meta.byte_len)).sum()
+    }
+
+    pub fn encoded_total_len(&self) -> u64
+    {
+        self.encoded_header_len()
+            .saturating_add(self.encoded_page_meta_len())
+            .saturating_add(self.encoded_page_bytes_len())
     }
 
     pub fn is_empty(&self) -> bool

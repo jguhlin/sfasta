@@ -42,6 +42,7 @@ pub struct Converter
     parse_reader_buffer_bytes: usize,
     id_index_chunk_records: usize,
     id_index_chunk_records_was_set: bool,
+    fixed_layout_min_run_len: usize,
     metadata: Option<Metadata>,
 }
 
@@ -49,6 +50,59 @@ const DEFAULT_ID_INDEX_CHUNK_RECORDS: usize = 1_000_000;
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const SMALL_FILE_ID_INDEX_CHUNK_RECORDS: usize = 10_000_000;
 const DEFAULT_PARSE_READER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_FIXED_LAYOUT_MIN_RUN_LEN: usize = 32;
+const FIXED_LAYOUT_HEADER_BYTES_U64: u64 = 8;
+const FIXED_LAYOUT_ENTRY_BYTES_U64: u64 = 28;
+const FIXED_LAYOUT_REF_BYTES_U64: u64 = 8;
+const LOC_BYTES_U64: u64 = 12;
+
+#[derive(Debug)]
+struct PendingFixedLayoutRecord
+{
+    seqid: Vec<u8>,
+    seqloc: SeqLoc,
+}
+
+#[derive(Debug)]
+struct PendingFixedLayoutRun
+{
+    sequence_len: u32,
+    scores_len: u32,
+    sequence_base_offset: u64,
+    scores_base_offset: u64,
+    records: Vec<PendingFixedLayoutRecord>,
+}
+
+#[derive(Debug, Default)]
+struct FixedLayoutConversionStats
+{
+    run_count: usize,
+    records_covered: usize,
+    table_bytes: u64,
+    ref_bytes: u64,
+    avoided_loc_bytes: u64,
+}
+
+fn logical_offset_from_locs(locs: &[Loc], block_size: u32) -> u64
+{
+    if locs.is_empty() {
+        return 0;
+    }
+
+    (u64::from(locs[0].block) * u64::from(block_size))
+        .saturating_add(u64::from(locs[0].start))
+}
+
+fn count_loc_spans(base_offset: u64, len: u32, block_size: u32) -> u64
+{
+    if len == 0 {
+        return 0;
+    }
+
+    let block_size = u64::from(block_size);
+    let start_in_block = base_offset % block_size;
+    1 + ((start_in_block + u64::from(len) - 1) / block_size)
+}
 
 /// Default settings for Converter
 ///
@@ -75,6 +129,7 @@ impl Default for Converter
             parse_reader_buffer_bytes: DEFAULT_PARSE_READER_BUFFER_BYTES,
             id_index_chunk_records: DEFAULT_ID_INDEX_CHUNK_RECORDS,
             id_index_chunk_records_was_set: false,
+            fixed_layout_min_run_len: DEFAULT_FIXED_LAYOUT_MIN_RUN_LEN,
             metadata: None,
         }
     }
@@ -588,6 +643,15 @@ impl Converter
         self
     }
 
+    pub fn with_fixed_layout_min_run_len(
+        &mut self,
+        min_records: usize,
+    ) -> &mut Self
+    {
+        self.fixed_layout_min_run_len = min_records;
+        self
+    }
+
     /// Configure the parse reader buffer size in bytes.
     pub fn with_parse_reader_buffer_bytes(
         &mut self,
@@ -967,6 +1031,94 @@ impl Converter
         ))
         .unwrap();
 
+        let mut pending_fixed_run: Option<PendingFixedLayoutRun> = None;
+        let mut fixed_layout_stats = FixedLayoutConversionStats::default();
+        let flush_pending_run = |
+            pending: &mut Option<PendingFixedLayoutRun>,
+            seqlocs: &mut SeqLocsStoreBuilder,
+            ids_to_locs: &mut IdIndexBuildInputWriter,
+            fixed_layout_stats: &mut FixedLayoutConversionStats,
+        | {
+            let Some(mut run) = pending.take() else {
+                return;
+            };
+
+            if self.fixed_layout_min_run_len > 0
+                && run.records.len() >= self.fixed_layout_min_run_len
+            {
+                fixed_layout_stats.run_count =
+                    fixed_layout_stats.run_count.saturating_add(1);
+                fixed_layout_stats.records_covered = fixed_layout_stats
+                    .records_covered
+                    .saturating_add(run.records.len());
+                if fixed_layout_stats.run_count == 1 {
+                    fixed_layout_stats.table_bytes = FIXED_LAYOUT_HEADER_BYTES_U64;
+                }
+                fixed_layout_stats.table_bytes = fixed_layout_stats
+                    .table_bytes
+                    .saturating_add(FIXED_LAYOUT_ENTRY_BYTES_U64);
+                fixed_layout_stats.ref_bytes = fixed_layout_stats
+                    .ref_bytes
+                    .saturating_add(
+                        u64::try_from(run.records.len()).unwrap()
+                            * FIXED_LAYOUT_REF_BYTES_U64,
+                    );
+                for record_index in 0..u32::try_from(run.records.len()).unwrap() {
+                    let seq_offset = run.sequence_base_offset.saturating_add(
+                        u64::from(record_index) * u64::from(run.sequence_len),
+                    );
+                    let score_offset = run.scores_base_offset.saturating_add(
+                        u64::from(record_index) * u64::from(run.scores_len),
+                    );
+                    fixed_layout_stats.avoided_loc_bytes = fixed_layout_stats
+                        .avoided_loc_bytes
+                        .saturating_add(
+                            (count_loc_spans(seq_offset, run.sequence_len, block_size)
+                                + count_loc_spans(
+                                    score_offset,
+                                    run.scores_len,
+                                    block_size,
+                                ))
+                                * LOC_BYTES_U64,
+                        );
+                }
+
+                let layout_id = seqlocs.add_fixed_layout(FixedRecordLayout {
+                    sequence_len: run.sequence_len,
+                    scores_len: run.scores_len,
+                    sequence_base_offset: run.sequence_base_offset,
+                    scores_base_offset: run.scores_base_offset,
+                    record_count: u32::try_from(run.records.len())
+                        .expect("Too many records in fixed layout run"),
+                });
+
+                for (record_index, mut record) in
+                    run.records.drain(..).enumerate()
+                {
+                    record.seqloc.set_fixed_layout(
+                        layout_id,
+                        u32::try_from(record_index)
+                            .expect("fixed layout record index overflow"),
+                        run.sequence_base_offset,
+                        run.sequence_len,
+                        run.scores_base_offset,
+                        run.scores_len,
+                    );
+                    let loc = seqlocs.add_to_index(record.seqloc);
+                    ids_to_locs
+                        .push(record.seqid, loc)
+                        .expect("Unable to buffer id index pair");
+                }
+            } else {
+                for record in run.records.drain(..) {
+                    let loc = seqlocs.add_to_index(record.seqloc);
+                    ids_to_locs
+                        .push(record.seqid, loc)
+                        .expect("Unable to buffer id index pair");
+                }
+            }
+        };
+
         while let Some(x) = reader.next() {
             match x {
                 Ok(x) => {
@@ -975,9 +1127,10 @@ impl Converter
                     // Split at first space
                     let seqid = id.next().unwrap();
                     let seqheader = id.next();
+                    let quals = x.qual();
 
                     // Scores
-                    let score_locs = if let Some(quals) = x.qual() {
+                    let score_locs = if let Some(quals) = quals {
                         // NOTE: evaluate lightweight precompression transforms
                         // for quals if needed
                         let loc = scores.add_bytes(quals);
@@ -1010,11 +1163,63 @@ impl Converter
                         &vec![],
                         &vec![],
                     );
+                    let sequence_len =
+                        u32::try_from(seq.len()).expect("sequence too long");
+                    let scores_len = quals
+                        .map(|q| u32::try_from(q.len()).expect("score too long"))
+                        .unwrap_or(0);
+                    let sequence_base_offset =
+                        logical_offset_from_locs(&sequence_locs, block_size);
+                    let scores_base_offset =
+                        logical_offset_from_locs(&score_locs, block_size);
 
-                    let loc = seqlocs.add_to_index(seqloc);
-                    ids_to_locs
-                        .push(seqid.to_vec(), loc)
-                        .expect("Unable to buffer id index pair");
+                    let record = PendingFixedLayoutRecord {
+                        seqid: seqid.to_vec(),
+                        seqloc,
+                    };
+
+                    match pending_fixed_run.as_mut() {
+                        Some(run)
+                            if run.sequence_len == sequence_len
+                                && run.scores_len == scores_len
+                                && run.sequence_base_offset
+                                    + (u64::try_from(run.records.len()).unwrap()
+                                        * u64::from(run.sequence_len))
+                                    == sequence_base_offset
+                                && (run.scores_len == 0
+                                    || run.scores_base_offset
+                                        + (u64::try_from(run.records.len())
+                                            .unwrap()
+                                            * u64::from(run.scores_len))
+                                        == scores_base_offset) =>
+                        {
+                            run.records.push(record);
+                        }
+                        Some(_) => {
+                            flush_pending_run(
+                                &mut pending_fixed_run,
+                                &mut seqlocs,
+                                &mut ids_to_locs,
+                                &mut fixed_layout_stats,
+                            );
+                            pending_fixed_run = Some(PendingFixedLayoutRun {
+                                sequence_len,
+                                scores_len,
+                                sequence_base_offset,
+                                scores_base_offset,
+                                records: vec![record],
+                            });
+                        }
+                        None => {
+                            pending_fixed_run = Some(PendingFixedLayoutRun {
+                                sequence_len,
+                                scores_len,
+                                sequence_base_offset,
+                                scores_base_offset,
+                                records: vec![record],
+                            });
+                        }
+                    }
                 }
                 Err(x) => {
                     log::error!("Error parsing sequence: {:?}", x);
@@ -1022,7 +1227,30 @@ impl Converter
             }
         }
 
+        flush_pending_run(
+            &mut pending_fixed_run,
+            &mut seqlocs,
+            &mut ids_to_locs,
+            &mut fixed_layout_stats,
+        );
+
         log::info!("Finished reading sequences");
+        if fixed_layout_stats.run_count > 0 {
+            log::debug!(
+                "Fixed-layout SeqLoc compaction: runs={} covered_records={} table_bytes={} ref_bytes={} avoided_loc_bytes={} min_run={}",
+                fixed_layout_stats.run_count,
+                fixed_layout_stats.records_covered,
+                fixed_layout_stats.table_bytes,
+                fixed_layout_stats.ref_bytes,
+                fixed_layout_stats.avoided_loc_bytes,
+                self.fixed_layout_min_run_len,
+            );
+        } else {
+            log::debug!(
+                "Fixed-layout SeqLoc compaction: disabled_or_unused min_run={}",
+                self.fixed_layout_min_run_len
+            );
+        }
 
         // let mut headers = headers.join().unwrap();
         // let mut ids = ids.join().unwrap();
@@ -1379,6 +1607,89 @@ mod tests
         let _metadata: Metadata = read_metadata(&mut out_buf).unwrap();
 
         // NOTE: add more tests for conversion edge cases
+    }
+
+    #[test]
+    fn test_fixed_layout_run_is_used_for_uniform_fastq_reads()
+    {
+        init();
+
+        let mut fastq = Vec::new();
+        for i in 0..40u32 {
+            fastq.extend_from_slice(format!("@read{i}\n").as_bytes());
+            fastq.extend_from_slice(b"ACGTACGTACGTACGT\n+\nFFFFFFFFFFFFFFFF\n");
+        }
+
+        let mut in_buf = BufReader::new(Cursor::new(fastq));
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_block_size(8).with_index();
+
+        let mut out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        out_buf
+            .seek(SeekFrom::Start(0))
+            .expect("Unable to seek converted sfasta");
+
+        let mut sfasta = SfastaParser::open_from_buffer(out_buf)
+            .expect("Unable to open converted sfasta");
+        sfasta.index_load().expect("Unable to load id index");
+
+        let first = sfasta
+            .get_seqloc(0)
+            .expect("Unable to load first seqloc")
+            .expect("Missing first seqloc");
+        assert!(first.has_fixed_sequence());
+        assert!(first.has_fixed_scores());
+
+        let last = sfasta
+            .find("read39")
+            .expect("Unable to find final read")
+            .expect("Missing final read");
+        assert!(last.has_fixed_sequence());
+        assert!(last.has_fixed_scores());
+
+        let sequence_locs = last.sequence_locs(sfasta.get_block_size());
+        let sequence = sfasta
+            .get_sequence(&sequence_locs, last.get_masking())
+            .expect("Unable to retrieve fixed-layout sequence");
+        assert_eq!(sequence, b"ACGTACGTACGTACGT");
+    }
+
+    #[test]
+    fn test_fixed_layout_can_be_disabled()
+    {
+        init();
+
+        let mut fastq = Vec::new();
+        for i in 0..40u32 {
+            fastq.extend_from_slice(format!("@read{i}\n").as_bytes());
+            fastq.extend_from_slice(b"ACGTACGTACGTACGT\n+\nFFFFFFFFFFFFFFFF\n");
+        }
+
+        let mut in_buf = BufReader::new(Cursor::new(fastq));
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_block_size(8)
+            .with_index()
+            .with_fixed_layout_min_run_len(0);
+
+        let mut out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        out_buf
+            .seek(SeekFrom::Start(0))
+            .expect("Unable to seek converted sfasta");
+
+        let mut sfasta = SfastaParser::open_from_buffer(out_buf)
+            .expect("Unable to open converted sfasta");
+        sfasta.index_load().expect("Unable to load id index");
+
+        let first = sfasta
+            .get_seqloc(0)
+            .expect("Unable to load first seqloc")
+            .expect("Missing first seqloc");
+        assert!(!first.has_fixed_sequence());
+        assert!(!first.has_fixed_scores());
     }
 
     fn compression_profiles_for_regression()

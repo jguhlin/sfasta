@@ -76,6 +76,28 @@ You can also change the block size. Smaller blocks will speed up random access, 
 sfa convert --block-size 8192 MyFile.fasta
 ```
 
+For uniform-read FASTQ data, conversion can compact repeated fixed-length
+sequence/quality locator runs:
+
+```bash
+# default threshold is 32 consecutive same-length records
+sfa convert --fixed-layout-min-run 32 reads.fastq
+
+# disable fixed-layout SeqLoc compaction entirely
+sfa convert --fixed-layout-min-run 0 reads.fastq
+```
+
+Inspect space usage after conversion:
+
+```bash
+sfa stats reads.sfasta
+RUST_LOG=debug sfa convert reads.fastq
+```
+
+`sfa stats` now reports fixed-layout coverage in the `seqlocs` section,
+including the number of fixed layouts, records covered, stored fixed refs,
+and explicit `Loc` bytes avoided.
+
 View a file:
 ```bash
 sfa view MyFile.sfasta

@@ -1,6 +1,10 @@
 pub use crate::conversion::Converter; // generic_open_file,
 pub use crate::{
     datatypes::{Sequence, compression_profile::*, simple::Metadata},
-    formats::sfasta::{SeqMode, Sequences, Sfasta, SfastaParser},
+    formats::sfasta::{
+        BlockStoreStats, IdIndexStats, SeqLocStoreStats, SeqMode, Sequences,
+        Sfasta, SfastaFileStats, SfastaParser, SfastaSectionStats,
+        inspect_sfasta_file,
+    },
     libcompression::*,
 };

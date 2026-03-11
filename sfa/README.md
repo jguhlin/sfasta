@@ -54,6 +54,19 @@ You can also change the block size. Units are in * 1024 bytes. Default is 4Mb (4
 
 `sfa convert --block-size 8192 MyFile.fasta`
 
+For uniform-read FASTQ data, fixed-layout SeqLoc compaction is enabled by
+default once a run reaches 32 same-length records:
+
+`sfa convert --fixed-layout-min-run 32 reads.fastq`
+
+Disable it with:
+
+`sfa convert --fixed-layout-min-run 0 reads.fastq`
+
+Inspect resulting size accounting with:
+
+`sfa stats reads.sfasta`
+
 View a file:
 
 `sfa view MyFile.sfasta`

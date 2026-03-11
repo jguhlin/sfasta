@@ -217,6 +217,11 @@ enum Commands
         #[clap(long)]
         parse_buffer_kb: Option<usize>,
 
+        /// Minimum contiguous same-length run before fixed-layout
+        /// SeqLoc compaction is used. Set to 0 to disable.
+        #[clap(long, default_value_t = 32)]
+        fixed_layout_min_run: usize,
+
         /// Zstandard compression for all. Prefer to use a profile
         #[clap(long)]
         zstd: bool,
@@ -356,6 +361,7 @@ fn main()
             metadata,
             lz4,
             parse_buffer_kb,
+            fixed_layout_min_run,
         } => convert(
             &input,
             threads as usize,
@@ -383,9 +389,10 @@ fn main()
             dict_size,
             metadata,
             parse_buffer_kb,
+            fixed_layout_min_run,
         ),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
-        Commands::Stats { input: _ } => unsupported_subcommand("stats"),
+        Commands::Stats { input } => stats(&input),
         Commands::Bp { input: _ } => unsupported_subcommand("bp"),
         Commands::Index { input: _ } => unsupported_subcommand("index"),
         Commands::Split {
@@ -408,6 +415,55 @@ fn unsupported_subcommand(name: &str) -> !
 {
     eprintln!("{name} is not implemented in this build");
     std::process::exit(1);
+}
+
+fn format_bytes(bytes: u64) -> String
+{
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+fn format_ratio(part: u64, total: u64) -> String
+{
+    if total == 0 {
+        return "0.00%".to_string();
+    }
+    format!("{:.2}%", (part as f64 / total as f64) * 100.0)
+}
+
+fn print_line(
+    label: &str,
+    bytes: u64,
+    total: u64,
+    detail: Option<&str>,
+)
+{
+    if let Some(detail) = detail {
+        println!(
+            "{label:>14}  {:>10}  {:>12}  {:>7}  {}",
+            format_bytes(bytes),
+            bytes,
+            format_ratio(bytes, total),
+            detail,
+        );
+    } else {
+        println!(
+            "{label:>14}  {:>10}  {:>12}  {:>7}",
+            format_bytes(bytes),
+            bytes,
+            format_ratio(bytes, total),
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -654,6 +710,214 @@ fn run_faidx_batch(
     }
 
     Ok((found, missing))
+}
+
+fn stats(input: &str)
+{
+    let stats = inspect_sfasta_file(input).unwrap_or_else(|reason| {
+        panic!("Unable to inspect {input}: {reason}");
+    });
+
+    println!("file: {input}");
+    println!("version: {}", stats.version);
+    println!(
+        "compression profile: {}",
+        stats.compression_profile.short_name()
+    );
+    println!(
+        "size: {} ({})",
+        format_bytes(stats.file_bytes),
+        stats.file_bytes
+    );
+    println!();
+    print_line("header", stats.header_bytes, stats.file_bytes, None);
+    println!("Accounted bytes");
+
+    let print_store = |label: &str, store: &BlockStoreStats, file_bytes: u64| {
+        let detail = format!(
+            "blocks={} block_size={} compression={:?}",
+            store.block_count,
+            store.block_size,
+            store.compression.compression_type
+        );
+        print_line(label, store.total_bytes, file_bytes, Some(&detail));
+        print_line("  header", store.header_bytes, store.total_bytes, None);
+        print_line("  payload", store.block_data_bytes, store.total_bytes, None);
+        print_line(
+            "  blk_index",
+            store.block_index_bytes,
+            store.total_bytes,
+            None,
+        );
+        if store.trailing_bytes > 0 {
+            print_line(
+                "  trailing",
+                store.trailing_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
+    };
+
+    if let Some(store) = &stats.sequences {
+        print_store("sequence", store, stats.file_bytes);
+    }
+    if let Some(store) = &stats.scores {
+        print_store("scores", store, stats.file_bytes);
+    }
+    if let Some(store) = &stats.ids {
+        print_store("ids", store, stats.file_bytes);
+    }
+    if let Some(store) = &stats.headers {
+        print_store("headers", store, stats.file_bytes);
+    }
+    if let Some(store) = &stats.masking {
+        print_store("masking", store, stats.file_bytes);
+    }
+
+    if let Some(store) = &stats.seqlocs {
+        let detail = format!(
+            "entries={} compression={:?} fixed_layouts={} covered={}",
+            store.entries,
+            store.compression.compression_type,
+            store.fixed_layouts.layout_count,
+            store.fixed_layouts.records_covered,
+        );
+        print_line("seqlocs", store.total_bytes, stats.file_bytes, Some(&detail));
+        print_line(
+            "  len_prefix",
+            store.length_prefix_bytes,
+            store.total_bytes,
+            None,
+        );
+        if store.compression_metadata_bytes > 0 {
+            print_line(
+                "  comp_meta",
+                store.compression_metadata_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
+        if store.fixed_layout_table_bytes > 0 {
+            print_line(
+                "  fixed_tbl",
+                store.fixed_layout_table_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
+        print_line("  payload", store.payload_bytes, store.total_bytes, None);
+        print_line("  index", store.index_bytes, store.total_bytes, None);
+        if store.fixed_layouts.layout_count > 0 {
+            print_line(
+                "  fixed_ref",
+                store.fixed_layouts.ref_bytes,
+                store.total_bytes,
+                Some("stored in payload"),
+            );
+            print_line(
+                "  avoided_locs",
+                store.fixed_layouts.avoided_loc_bytes,
+                store.total_bytes,
+                Some("explicit seq/score loc bytes avoided"),
+            );
+        }
+    }
+
+    if let Some(index) = &stats.id_index {
+        let detail = format!("entries={} pages={}", index.entries, index.page_count);
+        print_line("id_index", index.total_bytes, stats.file_bytes, Some(&detail));
+        print_line("  pages", index.page_bytes, index.total_bytes, None);
+        print_line("  metadata", index.metadata_bytes, index.total_bytes, None);
+    }
+
+    print_line("accounted", stats.accounted_bytes, stats.file_bytes, None);
+    if stats.residual_bytes > 0 {
+        print_line("residual", stats.residual_bytes, stats.file_bytes, None);
+    }
+}
+
+fn log_sfasta_stats_debug(path: &Path)
+{
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+
+    let stats = match inspect_sfasta_file(path) {
+        Ok(stats) => stats,
+        Err(reason) => {
+            log::debug!(
+                "Unable to inspect newly written sfasta {}: {}",
+                path.display(),
+                reason
+            );
+            return;
+        }
+    };
+
+    log::debug!(
+        "SFASTA size accounting for {}: total={} accounted={} residual={}",
+        path.display(),
+        stats.file_bytes,
+        stats.accounted_bytes,
+        stats.residual_bytes
+    );
+    log::debug!("  header={}", stats.header_bytes);
+
+    let log_store = |label: &str, store: &BlockStoreStats| {
+        log::debug!(
+            "  {} total={} payload={} blk_index={} header={} blocks={} block_size={} compression={:?}",
+            label,
+            store.total_bytes,
+            store.block_data_bytes,
+            store.block_index_bytes,
+            store.header_bytes,
+            store.block_count,
+            store.block_size,
+            store.compression.compression_type
+        );
+    };
+
+    if let Some(store) = &stats.sequences {
+        log_store("sequence", store);
+    }
+    if let Some(store) = &stats.scores {
+        log_store("scores", store);
+    }
+    if let Some(store) = &stats.ids {
+        log_store("ids", store);
+    }
+    if let Some(store) = &stats.headers {
+        log_store("headers", store);
+    }
+    if let Some(store) = &stats.masking {
+        log_store("masking", store);
+    }
+    if let Some(store) = &stats.seqlocs {
+        log::debug!(
+            "  seqlocs total={} payload={} index={} entries={} compression={:?} fixed_layouts={} covered={} table_bytes={} ref_bytes={} avoided_loc_bytes={}",
+            store.total_bytes,
+            store.payload_bytes,
+            store.index_bytes,
+            store.entries,
+            store.compression.compression_type,
+            store.fixed_layouts.layout_count,
+            store.fixed_layouts.records_covered,
+            store.fixed_layout_table_bytes,
+            store.fixed_layouts.ref_bytes,
+            store.fixed_layouts.avoided_loc_bytes,
+        );
+    }
+    if let Some(index) = &stats.id_index {
+        log::debug!(
+            "  id_index total={} pages={} metadata={} entries={} page_count={}",
+            index.total_bytes,
+            index.page_bytes,
+            index.metadata_bytes,
+            index.entries,
+            index.page_count
+        );
+    }
 }
 
 // NOTE: Subsequence support
@@ -942,6 +1206,7 @@ fn convert(
     dict_size: u64,
     metadata: Option<String>,
     parse_buffer_kb: Option<usize>,
+    fixed_layout_min_run: usize,
 )
 {
     let fs_metadata =
@@ -951,7 +1216,7 @@ fn convert(
 
     let path = Path::new(fasta_filename);
     let output_name = path.with_extension("sfasta");
-    let output = match File::create(output_name) {
+    let output = match File::create(&output_name) {
         Err(why) => panic!("couldn't create: {}", why),
         Ok(file) => file,
     };
@@ -961,7 +1226,12 @@ fn convert(
 
     let mut converter = Converter::default();
     converter.with_threads(threads);
+    converter.with_fixed_layout_min_run_len(fixed_layout_min_run);
     log::info!("Using {} threads", threads);
+    log::info!(
+        "Using fixed-layout minimum run length {}",
+        fixed_layout_min_run
+    );
 
     if fast {
         log::info!("Using fast compression profile");
@@ -1131,6 +1401,8 @@ fn convert(
     let out_fh = Box::new(std::io::BufWriter::new(output));
 
     let _out_fh = converter.convert(&mut in_buf, out_fh);
+
+    log_sfasta_stats_debug(&output_name);
 }
 
 pub fn generic_open_file_pb(

@@ -38,6 +38,69 @@ struct IdIndexPageIndex
     byte_len: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct SfastaSectionStats
+{
+    pub name: &'static str,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockStoreStats
+{
+    pub total_bytes: u64,
+    pub header_bytes: u64,
+    pub block_data_bytes: u64,
+    pub block_index_bytes: u64,
+    pub trailing_bytes: u64,
+    pub block_count: usize,
+    pub block_size: u32,
+    pub compression: CompressionConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeqLocStoreStats
+{
+    pub total_bytes: u64,
+    pub length_prefix_bytes: u64,
+    pub compression_metadata_bytes: u64,
+    pub fixed_layout_table_bytes: u64,
+    pub payload_bytes: u64,
+    pub index_bytes: u64,
+    pub entries: usize,
+    pub compression: CompressionConfig,
+    pub fixed_layouts: FixedLayoutStats,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdIndexStats
+{
+    pub total_bytes: u64,
+    pub page_bytes: u64,
+    pub metadata_bytes: u64,
+    pub page_count: usize,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SfastaFileStats
+{
+    pub file_bytes: u64,
+    pub version: u64,
+    pub compression_profile: CompressionProfileKind,
+    pub header_bytes: u64,
+    pub sequences: Option<BlockStoreStats>,
+    pub ids: Option<BlockStoreStats>,
+    pub headers: Option<BlockStoreStats>,
+    pub scores: Option<BlockStoreStats>,
+    pub masking: Option<BlockStoreStats>,
+    pub seqlocs: Option<SeqLocStoreStats>,
+    pub id_index: Option<IdIndexStats>,
+    pub accounted_bytes: u64,
+    pub residual_bytes: u64,
+}
+
 const BPLUS_MAGIC_U32: u32 = 0x4250_4c43;
 const SFASTA_FORMAT_VERSION: u64 = 1;
 const SFASTA_METADATA_FORMAT_VERSION: u8 = 1;
@@ -304,6 +367,247 @@ where
         parameters,
         metadata,
     ))
+}
+
+fn inspect_block_store<R>(
+    input: &mut R,
+    offset: u64,
+    stream_compression: &CompressionConfig,
+) -> Result<BlockStoreStats, String>
+where
+    R: Read + Seek + Send + Sync + BufRead,
+{
+    input.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let header_start = input.stream_position().map_err(|e| e.to_string())?;
+    let profile_id = read_u8_le(input).map_err(|e| e.to_string())?;
+    if profile_id == 0xFF {
+        let _ = crate::libcompression::read_compression_config(input)
+            .map_err(|e| e.to_string())?;
+    }
+    let _block_locations_pos = read_u64_le(input).map_err(|e| e.to_string())?;
+    let _block_size = read_u32_le(input).map_err(|e| e.to_string())?;
+    let header_bytes = input
+        .stream_position()
+        .map_err(|e| e.to_string())?
+        .saturating_sub(header_start);
+
+    let store = BytesBlockStore::from_buffer_with_compression_config(
+        input,
+        offset,
+        Some(stream_compression),
+    )?;
+    let block_count = store.block_locations.len();
+    let mut block_data_bytes = 0u64;
+    for block_idx in 0..block_count {
+        let block_location = store
+            .block_locations
+            .lookup(block_idx as u64)
+            .ok_or_else(|| "Missing block location entry".to_string())?
+            .offset();
+        input
+            .seek(SeekFrom::Start(block_location))
+            .map_err(|e| e.to_string())?;
+        let compressed_len = u64::from(read_u32_le(input).map_err(|e| e.to_string())?);
+        block_data_bytes =
+            block_data_bytes.saturating_add(4).saturating_add(compressed_len);
+    }
+    let block_index_bytes = store.block_locations.encoded_total_len();
+    let total_bytes = header_bytes
+        .saturating_add(block_data_bytes)
+        .saturating_add(block_index_bytes);
+
+    Ok(BlockStoreStats {
+        total_bytes,
+        header_bytes,
+        block_data_bytes,
+        block_index_bytes,
+        trailing_bytes: 0,
+        block_count,
+        block_size: store.block_size,
+        compression: store.compression_config,
+    })
+}
+
+pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
+    path: P,
+) -> Result<SfastaFileStats, String>
+{
+    let path = path.as_ref();
+    let file_bytes = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let mut input = std::io::BufReader::new(
+        std::fs::File::open(path).map_err(|e| e.to_string())?,
+    );
+
+    let mut magic = [0u8; 6];
+    input.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != b"sfasta" {
+        return Err("Invalid SFASTA magic header".to_string());
+    }
+
+    let version = read_u64_le(&mut input).map_err(|e| e.to_string())?;
+    if version != SFASTA_FORMAT_VERSION {
+        return Err(format!(
+            "Unsupported SFASTA version {version}; expected {}",
+            SFASTA_FORMAT_VERSION
+        ));
+    }
+
+    let (
+        compression_profile,
+        directory,
+        parameters,
+        _metadata,
+        compression_profiles,
+    ) = match parse_header_with_profile(&mut input) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            input
+                .seek(SeekFrom::Start(14))
+                .map_err(|e| e.to_string())?;
+            let (compression_profile, directory, parameters, metadata) =
+                parse_header_without_profile(&mut input)
+                    .map_err(|e| e.to_string())?;
+            (
+                compression_profile,
+                directory,
+                parameters,
+                metadata,
+                vec![CompressionProfile::preset_default()],
+            )
+        }
+    };
+
+    directory.sanity_check(file_bytes)?;
+    let header_bytes = input.stream_position().map_err(|e| e.to_string())?;
+
+    let default_profile = CompressionProfile::preset_default();
+    let active_profile = compression_profiles
+        .get(usize::from(compression_profile.to_u8()))
+        .or_else(|| compression_profiles.first())
+        .unwrap_or(&default_profile);
+
+    let sequences = if directory.sequences_loc > 0 {
+        let offset = directory.sequences_loc;
+        Some(inspect_block_store(&mut input, offset, &active_profile.data.sequence)?)
+    } else {
+        None
+    };
+
+    let ids = if directory.ids_loc > 0 {
+        let offset = directory.ids_loc;
+        Some(inspect_block_store(&mut input, offset, &active_profile.data.ids)?)
+    } else {
+        None
+    };
+
+    let headers = if directory.headers_loc > 0 {
+        let offset = directory.headers_loc;
+        Some(inspect_block_store(
+            &mut input,
+            offset,
+            &active_profile.data.headers,
+        )?)
+    } else {
+        None
+    };
+
+    let scores = if directory.scores_loc > 0 {
+        let offset = directory.scores_loc;
+        Some(inspect_block_store(
+            &mut input,
+            offset,
+            &active_profile.data.quality,
+        )?)
+    } else {
+        None
+    };
+
+    let masking = if directory.masking_loc > 0 {
+        let offset = directory.masking_loc;
+        Some(inspect_block_store(
+            &mut input,
+            offset,
+            &active_profile.data.masking,
+        )?)
+    } else {
+        None
+    };
+
+    let seqlocs = if directory.seqlocs_loc > 0 {
+        let offset = directory.seqlocs_loc;
+        let mut store = SeqLocsStore::from_existing(offset, &mut input)?;
+        Some(SeqLocStoreStats {
+            total_bytes: store.encoded_total_len(),
+            length_prefix_bytes: 8,
+            compression_metadata_bytes: store.compression_metadata_len(),
+            fixed_layout_table_bytes: store.fixed_layouts_len(),
+            payload_bytes: store.payload_len_bytes(),
+            index_bytes: store.encoded_index_len(),
+            entries: store.len(&mut input),
+            compression: store.compression_config().clone(),
+            fixed_layouts: store.fixed_layout_stats(parameters.block_size),
+        })
+    } else {
+        None
+    };
+
+    let id_index = if directory.index_loc > 0 {
+        let offset = directory.index_loc;
+        let index =
+            IdIndex::from_buffer(&mut input, offset).map_err(|e| e.to_string())?;
+        let (entries, page_count, page_bytes) = match index.storage {
+            IdIndexStorage::OnDisk { entries, pages, .. } => (
+                entries,
+                pages.len(),
+                pages
+                    .iter()
+                    .map(|page| u64::try_from(page.byte_len).unwrap_or(0))
+                    .sum::<u64>(),
+            ),
+            IdIndexStorage::Pending(entries) => (entries.len(), 0, 0),
+        };
+        input
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let total_bytes = 4u64
+            .saturating_add(9 * 8)
+            .saturating_add(u64::try_from(page_count).unwrap_or(0) * 44)
+            .saturating_add(page_bytes);
+        Some(IdIndexStats {
+            total_bytes,
+            page_bytes,
+            metadata_bytes: total_bytes.saturating_sub(page_bytes),
+            page_count,
+            entries,
+        })
+    } else {
+        None
+    };
+
+    let accounted_bytes = header_bytes
+        .saturating_add(sequences.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(ids.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(headers.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(scores.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(masking.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(seqlocs.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(id_index.as_ref().map_or(0, |s| s.total_bytes));
+
+    Ok(SfastaFileStats {
+        file_bytes,
+        version,
+        compression_profile,
+        header_bytes,
+        sequences,
+        ids,
+        headers,
+        scores,
+        masking,
+        seqlocs,
+        id_index,
+        accounted_bytes,
+        residual_bytes: file_bytes.saturating_sub(accounted_bytes),
+    })
 }
 
 pub(crate) fn write_parameters<W>(
@@ -1058,27 +1362,25 @@ impl<'sfa> Sfasta<'sfa>
 
         let matches = matches.unwrap().clone();
 
-        let id = if matches.ids > 0 {
+        let id = if matches.has_ids() {
             Some(self.get_id(matches.get_ids()).unwrap().into_bytes())
             // NOTE: id extraction only.
         } else {
             None
         };
 
-        let header = if matches.headers > 0 {
+        let header = if matches.has_headers() {
             Some(self.get_header(matches.get_headers()).unwrap().into())
             // NOTE: header extraction only.
         } else {
             None
         };
 
-        let sequence = if matches.sequence > 0 {
+        let sequence = if matches.has_sequence() {
+            let sequence_locs = matches.sequence_locs(self.get_block_size());
             Some(
-                self.get_sequence(
-                    &matches.get_sequence(),
-                    &matches.get_masking(),
-                )
-                .unwrap(),
+                self.get_sequence(&sequence_locs, matches.get_masking())
+                    .unwrap(),
             )
         } else {
             None
@@ -1127,14 +1429,14 @@ impl<'sfa> Sfasta<'sfa>
                     }
                     .ok_or("Missing seqloc")?;
 
-                    let id = if seqloc.ids > 0 {
+                    let id = if seqloc.has_ids() {
                         Some(
                             self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
                         )
                     } else {
                         None
                     };
-                    let header = if seqloc.headers > 0 {
+                    let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
                                 .unwrap()
@@ -1143,13 +1445,12 @@ impl<'sfa> Sfasta<'sfa>
                     } else {
                         None
                     };
-                    let sequence = if seqloc.sequence > 0 {
+                    let sequence = if seqloc.has_sequence() {
+                        let sequence_locs =
+                            seqloc.sequence_locs(self.get_block_size());
                         Some(
-                            self.get_sequence(
-                                seqloc.get_sequence(),
-                                seqloc.get_masking(),
-                            )
-                            .unwrap(),
+                            self.get_sequence(&sequence_locs, seqloc.get_masking())
+                                .unwrap(),
                         )
                     } else {
                         None
@@ -1182,7 +1483,7 @@ impl<'sfa> Sfasta<'sfa>
         }
         .clone();
 
-        assert!(seqloc.sequence > 0);
+        assert!(seqloc.has_sequence());
 
         self.get_sequence_by_seqloc(&seqloc)
     }
@@ -1192,22 +1493,23 @@ impl<'sfa> Sfasta<'sfa>
         seqloc: &SeqLoc,
     ) -> Result<Option<Sequence>, &'static str>
     {
-        let id = if seqloc.ids > 0 {
+        let id = if seqloc.has_ids() {
             Some(self.get_id(seqloc.get_ids()).unwrap().into_bytes())
         } else {
             None
         };
 
-        let header = if seqloc.headers > 0 {
+        let header = if seqloc.has_headers() {
             Some(self.get_header(seqloc.get_headers()).unwrap().into())
             // NOTE: header extraction only.
         } else {
             None
         };
 
-        let sequence = if seqloc.sequence > 0 {
+        let sequence = if seqloc.has_sequence() {
+            let sequence_locs = seqloc.sequence_locs(self.get_block_size());
             Some(
-                self.get_sequence(seqloc.get_sequence(), seqloc.get_masking())
+                self.get_sequence(&sequence_locs, seqloc.get_masking())
                     .unwrap(),
             )
         } else {
@@ -1236,13 +1538,11 @@ impl<'sfa> Sfasta<'sfa>
         cache: bool,
     ) -> Result<Option<Sequence>, &'static str>
     {
-        let sequence = if seqloc.sequence > 0 {
+        let sequence = if seqloc.has_sequence() {
             if cache {
+                let sequence_locs = seqloc.sequence_locs(self.get_block_size());
                 Some(
-                    self.get_sequence(
-                        seqloc.get_sequence(),
-                        seqloc.get_masking(),
-                    )
+                    self.get_sequence(&sequence_locs, seqloc.get_masking())
                     .unwrap(),
                 )
             } else {
@@ -1323,10 +1623,10 @@ impl<'sfa> Sfasta<'sfa>
     {
         let mut seq: Vec<u8> = Vec::new();
 
-        assert!(seqloc.sequence > 0);
+        assert!(seqloc.has_sequence());
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        let locs = seqloc.get_sequence();
+        let locs = seqloc.sequence_locs(self.get_block_size());
 
         let mut buffer = vec![0u8; self.get_block_size() as usize];
 
@@ -1341,10 +1641,10 @@ impl<'sfa> Sfasta<'sfa>
             );
         });
 
-        if seqloc.masking > 0 && self.masking.is_some() {
+        if seqloc.has_masking() && self.masking.is_some() {
             let masking = self.masking.as_mut().unwrap();
             let locs = seqloc.get_masking();
-            masking.mask_sequence(&mut *buf, &locs, &mut seq);
+            masking.mask_sequence(&mut *buf, locs, &mut seq);
         }
 
         Ok(seq)
@@ -1533,14 +1833,14 @@ impl<'sfa> Sfasta<'sfa>
                     }
                     .ok_or("Missing seqloc")?;
 
-                    let id = if seqloc.ids > 0 {
+                    let id = if seqloc.has_ids() {
                         Some(
                             self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
                         )
                     } else {
                         None
                     };
-                    let header = if seqloc.headers > 0 {
+                    let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
                                 .unwrap()
@@ -1549,13 +1849,12 @@ impl<'sfa> Sfasta<'sfa>
                     } else {
                         None
                     };
-                    let sequence = if seqloc.sequence > 0 {
+                    let sequence = if seqloc.has_sequence() {
+                        let sequence_locs =
+                            seqloc.sequence_locs(self.get_block_size());
                         Some(
-                            self.get_sequence(
-                                seqloc.get_sequence(),
-                                seqloc.get_masking(),
-                            )
-                            .unwrap(),
+                            self.get_sequence(&sequence_locs, seqloc.get_masking())
+                                .unwrap(),
                         )
                     } else {
                         None
@@ -1607,7 +1906,11 @@ impl<'sfa> Sfasta<'sfa>
     // Get length from SeqLoc (only for sequence)
     pub fn seqloc_len(&mut self, seqloc: &SeqLoc) -> usize
     {
-        seqloc.len()
+        if seqloc.has_fixed_sequence() {
+            seqloc.fixed_sequence_len as usize
+        } else {
+            seqloc.len()
+        }
     }
 
     // Get length from SeqLoc (only for sequence)
@@ -2269,7 +2572,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
             None
         };
 
-        let sequences = seqloc.get_sequence();
+        let sequences = seqloc.sequence_locs(self.sfasta.get_block_size());
         let maskingloc = seqloc.get_masking();
 
         let sequence = if !sequences.is_empty() {
@@ -2363,9 +2666,9 @@ mod tests
 
         let output = &sfasta.find("needle_last").unwrap().unwrap().clone();
 
-        let sequence = sfasta
-            .get_sequence(output.get_sequence(), output.get_masking())
-            .unwrap();
+        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
+        let sequence =
+            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
         assert!(
             "ACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATA"
@@ -2744,17 +3047,17 @@ mod tests
 
         let output = &sfasta.find("test").unwrap().unwrap().clone();
         println!("'test' seqloc: {output:#?}");
-        let sequence = sfasta
-            .get_sequence(output.get_sequence(), output.get_masking())
-            .unwrap();
+        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
+        let sequence =
+            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
         println!("'test' Sequence length: {}", sequence.len());
 
         let output = &sfasta.find("test3").unwrap().unwrap().clone();
         println!("'test3' seqloc: {output:#?}");
 
-        let sequence = sfasta
-            .get_sequence(output.get_sequence(), output.get_masking())
-            .unwrap();
+        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
+        let sequence =
+            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
 
         let sequence = sequence.trim();
