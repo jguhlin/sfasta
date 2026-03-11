@@ -9,8 +9,10 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use crate::{datatypes::CompressionProfile, libcompression::CompressionConfig};
-use crate::index::paged_array::PagedArray;
+use crate::{
+    datatypes::CompressionProfile, index::paged_array::PagedArray,
+    libcompression::CompressionConfig,
+};
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
 
@@ -392,7 +394,9 @@ fn inspect_block_store<R>(
 where
     R: Read + Seek + Send + Sync + BufRead,
 {
-    input.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    input
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
     let header_start = input.stream_position().map_err(|e| e.to_string())?;
     let profile_id = read_u8_le(input).map_err(|e| e.to_string())?;
     if profile_id == 0xFF {
@@ -422,9 +426,11 @@ where
         input
             .seek(SeekFrom::Start(block_location))
             .map_err(|e| e.to_string())?;
-        let compressed_len = u64::from(read_u32_le(input).map_err(|e| e.to_string())?);
-        block_data_bytes =
-            block_data_bytes.saturating_add(4).saturating_add(compressed_len);
+        let compressed_len =
+            u64::from(read_u32_le(input).map_err(|e| e.to_string())?);
+        block_data_bytes = block_data_bytes
+            .saturating_add(4)
+            .saturating_add(compressed_len);
     }
     let block_index_bytes = store.block_locations.encoded_total_len();
     let total_bytes = header_bytes
@@ -459,11 +465,12 @@ where
         Some(stream_compression),
     )?;
     let record_index_bytes = if store.record_index_pos() > 0 {
-        let record_index = PagedArray::<crate::index::fixed_width::OffsetOnly>::from_buffer(
-            input,
-            store.record_index_pos(),
-        )
-        .map_err(|e| e.to_string())?;
+        let record_index =
+            PagedArray::<crate::index::fixed_width::OffsetOnly>::from_buffer(
+                input,
+                store.record_index_pos(),
+            )
+            .map_err(|e| e.to_string())?;
         record_index.encoded_total_len()
     } else {
         0
@@ -523,9 +530,7 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
     ) = match parse_header_with_profile(&mut input) {
         Ok(parsed) => parsed,
         Err(_) => {
-            input
-                .seek(SeekFrom::Start(14))
-                .map_err(|e| e.to_string())?;
+            input.seek(SeekFrom::Start(14)).map_err(|e| e.to_string())?;
             let (compression_profile, directory, parameters, metadata) =
                 parse_header_without_profile(&mut input)
                     .map_err(|e| e.to_string())?;
@@ -550,7 +555,11 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
 
     let sequences = if directory.sequences_loc > 0 {
         let offset = directory.sequences_loc;
-        Some(inspect_block_store(&mut input, offset, &active_profile.data.sequence)?)
+        Some(inspect_block_store(
+            &mut input,
+            offset,
+            &active_profile.data.sequence,
+        )?)
     } else {
         None
     };
@@ -618,8 +627,8 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
 
     let id_index = if directory.index_loc > 0 {
         let offset = directory.index_loc;
-        let index =
-            IdIndex::from_buffer(&mut input, offset).map_err(|e| e.to_string())?;
+        let index = IdIndex::from_buffer(&mut input, offset)
+            .map_err(|e| e.to_string())?;
         let (entries, page_count, page_bytes) = match index.storage {
             IdIndexStorage::OnDisk { entries, pages, .. } => (
                 entries,
@@ -1423,9 +1432,8 @@ impl<'sfa> Sfasta<'sfa>
         let Some(ordinal) = self.lookup_ordinal(id)? else {
             return Ok(None);
         };
-        let matches = self
-            .get_seqloc(ordinal as usize)?
-            .ok_or("Missing seqloc")?;
+        let matches =
+            self.get_seqloc(ordinal as usize)?.ok_or("Missing seqloc")?;
         let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
 
         let header = if matches.has_headers() {
@@ -1487,7 +1495,8 @@ impl<'sfa> Sfasta<'sfa>
                             .get_seqloc(&mut in_buf, ordinal)?
                     }
                     .ok_or("Missing seqloc")?;
-                    let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
+                    let id =
+                        Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
                     let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
@@ -1501,8 +1510,11 @@ impl<'sfa> Sfasta<'sfa>
                         let sequence_locs =
                             seqloc.sequence_locs(self.get_block_size());
                         Some(
-                            self.get_sequence(&sequence_locs, seqloc.get_masking())
-                                .unwrap(),
+                            self.get_sequence(
+                                &sequence_locs,
+                                seqloc.get_masking(),
+                            )
+                            .unwrap(),
                         )
                     } else {
                         None
@@ -1622,7 +1634,7 @@ impl<'sfa> Sfasta<'sfa>
                 let sequence_locs = seqloc.sequence_locs(self.get_block_size());
                 Some(
                     self.get_sequence(&sequence_locs, seqloc.get_masking())
-                    .unwrap(),
+                        .unwrap(),
                 )
             } else {
                 Some(self.get_sequence_nocache(seqloc).unwrap())
@@ -1811,9 +1823,8 @@ impl<'sfa> Sfasta<'sfa>
         let Some(ordinal) = self.lookup_ordinal(x)? else {
             return Ok(None);
         };
-        let seqloc = self
-            .get_seqloc(ordinal as usize)?
-            .ok_or("Missing seqloc")?;
+        let seqloc =
+            self.get_seqloc(ordinal as usize)?.ok_or("Missing seqloc")?;
         Ok(Some((ordinal, seqloc)))
     }
 
@@ -1964,7 +1975,8 @@ impl<'sfa> Sfasta<'sfa>
                             .get_seqloc(&mut in_buf, ordinal)?
                     }
                     .ok_or("Missing seqloc")?;
-                    let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
+                    let id =
+                        Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
                     let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
@@ -1978,8 +1990,11 @@ impl<'sfa> Sfasta<'sfa>
                         let sequence_locs =
                             seqloc.sequence_locs(self.get_block_size());
                         Some(
-                            self.get_sequence(&sequence_locs, seqloc.get_masking())
-                                .unwrap(),
+                            self.get_sequence(
+                                &sequence_locs,
+                                seqloc.get_masking(),
+                            )
+                            .unwrap(),
                         )
                     } else {
                         None
@@ -2011,7 +2026,9 @@ impl<'sfa> Sfasta<'sfa>
     pub fn get_id(&mut self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let _ = locs;
-        Err("Direct id-by-loc access is no longer supported; use get_id_by_ordinal")
+        Err(
+            "Direct id-by-loc access is no longer supported; use get_id_by_ordinal",
+        )
     }
 
     pub fn get_id_by_ordinal(
@@ -2336,7 +2353,9 @@ impl<'sfa> SfastaParser<'sfa>
             ) {
                 Ok(x) => x,
                 Err(y) => {
-                    return Result::Err(format!("Error reading SFASTA ids: {y}"));
+                    return Result::Err(format!(
+                        "Error reading SFASTA ids: {y}"
+                    ));
                 }
             };
             sfasta.ids = Some(ids);
@@ -2800,8 +2819,9 @@ mod tests
         let output = &sfasta.find("needle_last").unwrap().unwrap().clone();
 
         let sequence_locs = output.sequence_locs(sfasta.get_block_size());
-        let sequence =
-            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
+        let sequence = sfasta
+            .get_sequence(&sequence_locs, output.get_masking())
+            .unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
         assert!(
             "ACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATAACTGGGGGNAATTATATA"
@@ -3182,16 +3202,18 @@ mod tests
         let output = &sfasta.find("test").unwrap().unwrap().clone();
         println!("'test' seqloc: {output:#?}");
         let sequence_locs = output.sequence_locs(sfasta.get_block_size());
-        let sequence =
-            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
+        let sequence = sfasta
+            .get_sequence(&sequence_locs, output.get_masking())
+            .unwrap();
         println!("'test' Sequence length: {}", sequence.len());
 
         let output = &sfasta.find("test3").unwrap().unwrap().clone();
         println!("'test3' seqloc: {output:#?}");
 
         let sequence_locs = output.sequence_locs(sfasta.get_block_size());
-        let sequence =
-            sfasta.get_sequence(&sequence_locs, output.get_masking()).unwrap();
+        let sequence = sfasta
+            .get_sequence(&sequence_locs, output.get_masking())
+            .unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
 
         let sequence = sequence.trim();

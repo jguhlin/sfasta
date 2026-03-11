@@ -258,8 +258,7 @@ impl CompressionProfile
             seqloc_restart_interval: default_seqloc_restart_interval(),
             ordinal_id_page_target_records:
                 default_ordinal_id_page_target_records(),
-            ordinal_id_restart_interval:
-                default_ordinal_id_restart_interval(),
+            ordinal_id_restart_interval: default_ordinal_id_restart_interval(),
             id_index: IdIndexCompressionProfile::from_compression(config),
         }
     }
@@ -451,8 +450,7 @@ impl CompressionProfile
             seqloc_restart_interval: default_seqloc_restart_interval(),
             ordinal_id_page_target_records:
                 default_ordinal_id_page_target_records(),
-            ordinal_id_restart_interval:
-                default_ordinal_id_restart_interval(),
+            ordinal_id_restart_interval: default_ordinal_id_restart_interval(),
             id_index: IdIndexCompressionProfile {
                 compression: id_index_compression,
                 order: Self::read_u32_as_usize(order)?,

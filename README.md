@@ -64,6 +64,16 @@ Custom profiles can also tune the on-disk ID index:
 - `id_index.branch_factor`
 - `id_index.front_coded_restart`
 
+The same controls are available directly on the CLI:
+
+```bash
+sfa convert \
+  --id-index-order 256 \
+  --id-index-branch-factor 256 \
+  --id-index-front-coded-restart 16 \
+  reads.fastq
+```
+
 You can use other compression schemes. The software automatically detects which is used and decompresses accordingly.
 
 ```bash

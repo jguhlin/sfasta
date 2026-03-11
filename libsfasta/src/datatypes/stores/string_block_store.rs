@@ -193,8 +193,11 @@ impl StringBlockStoreBuilder
     ) where
         W: Write + Seek,
     {
-        self.inner
-            .write_header_with_profile_id(pos, &mut out_buf, Some(profile_id));
+        self.inner.write_header_with_profile_id(
+            pos,
+            &mut out_buf,
+            Some(profile_id),
+        );
         out_buf
             .write_all(&self.record_index_pos.to_le_bytes())
             .expect("Unable to write string record index location");
@@ -209,15 +212,17 @@ impl StringBlockStoreBuilder
     {
         self.inner.write_block_locations(&mut out_buf)?;
 
-        let mut record_index =
-            PagedArrayBuilder::<OffsetOnly>::new(STRING_RECORD_INDEX_PAGE_ITEMS);
+        let mut record_index = PagedArrayBuilder::<OffsetOnly>::new(
+            STRING_RECORD_INDEX_PAGE_ITEMS,
+        );
         for offset in &self.record_index {
             record_index.push(OffsetOnly::new(*offset));
         }
         record_index.push(OffsetOnly::new(self.logical_end_offset));
-        self.record_index_pos = record_index
-            .write_to_disk(&mut out_buf)
-            .map_err(|_| BlockStoreError::Other("Unable to write string record index"))?;
+        self.record_index_pos =
+            record_index.write_to_disk(&mut out_buf).map_err(|_| {
+                BlockStoreError::Other("Unable to write string record index")
+            })?;
         Ok(())
     }
 
@@ -305,15 +310,17 @@ impl StringBlockStore
         };
 
         in_buf.seek(std::io::SeekFrom::Start(starting_pos)).unwrap();
-        let profile_id = read_u8_le(&mut in_buf)
-            .map_err(|e| format!("Error decoding string store profile id: {e}"))?;
+        let profile_id = read_u8_le(&mut in_buf).map_err(|e| {
+            format!("Error decoding string store profile id: {e}")
+        })?;
         if profile_id == INLINE_COMPRESSION_HEADER {
             read_compression_config(&mut in_buf).map_err(|e| {
                 format!("Error decoding inline string store config: {e}")
             })?;
         }
-        read_u64_le(&mut in_buf)
-            .map_err(|e| format!("Error decoding string block location: {e}"))?;
+        read_u64_le(&mut in_buf).map_err(|e| {
+            format!("Error decoding string block location: {e}")
+        })?;
         read_u32_le(&mut in_buf)
             .map_err(|e| format!("Error decoding string block size: {e}"))?;
 
@@ -324,7 +331,9 @@ impl StringBlockStore
         let record_index = if record_index_pos > 0 {
             Some(
                 PagedArray::from_buffer(&mut in_buf, record_index_pos)
-                    .map_err(|e| format!("Error decoding string record index: {e}"))?,
+                    .map_err(|e| {
+                        format!("Error decoding string record index: {e}")
+                    })?,
             )
         } else {
             None

@@ -263,7 +263,10 @@ impl<T: FixedWidthValue> PagedArray<T>
 
     pub fn encoded_page_bytes_len(&self) -> u64
     {
-        self.page_meta.iter().map(|meta| u64::from(meta.byte_len)).sum()
+        self.page_meta
+            .iter()
+            .map(|meta| u64::from(meta.byte_len))
+            .sum()
     }
 
     pub fn encoded_total_len(&self) -> u64

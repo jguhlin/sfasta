@@ -73,7 +73,10 @@ impl OrdinalIdStoreBuilder
         self
     }
 
-    pub fn with_page_target_records(mut self, page_target_records: usize) -> Self
+    pub fn with_page_target_records(
+        mut self,
+        page_target_records: usize,
+    ) -> Self
     {
         self.page_target_records = page_target_records.max(1);
         self
@@ -111,9 +114,10 @@ impl OrdinalIdStoreBuilder
             &self.compression,
             self.restart_interval as u32,
         )?;
-        let page_offset =
-            u64::try_from(self.page_data.len()).map_err(|_| "page data too large")?;
-        let page_len = u32::try_from(page.len()).map_err(|_| "page too large")?;
+        let page_offset = u64::try_from(self.page_data.len())
+            .map_err(|_| "page data too large")?;
+        let page_len =
+            u32::try_from(page.len()).map_err(|_| "page too large")?;
         let first_ordinal = u32::try_from(
             self.count.saturating_sub(self.current_page_records.len()),
         )
@@ -139,14 +143,17 @@ impl OrdinalIdStoreBuilder
     where
         W: Write + Seek,
     {
-        self.location = out.stream_position().map_err(|_| "Unable to get position")?;
+        self.location = out
+            .stream_position()
+            .map_err(|_| "Unable to get position")?;
         self.flush_page()?;
 
         let page_dir_len =
             PAGE_DIR_HEADER_BYTES + (self.pages.len() * PAGE_DIR_ENTRY_BYTES);
-        let total_payload_len = u64::try_from(COMPRESSION_METADATA_BYTES + page_dir_len)
-            .unwrap()
-            .saturating_add(u64::try_from(self.page_data.len()).unwrap());
+        let total_payload_len =
+            u64::try_from(COMPRESSION_METADATA_BYTES + page_dir_len)
+                .unwrap()
+                .saturating_add(u64::try_from(self.page_data.len()).unwrap());
 
         out.write_all(&total_payload_len.to_le_bytes())
             .map_err(|_| "Unable to write ordinal id length")?;
@@ -208,7 +215,9 @@ impl OrdinalIdStore
     where
         R: Read + Seek + BufRead,
     {
-        input.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        input
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
         let mut length = [0u8; LENGTH_PREFIX_BYTES];
         input.read_exact(&mut length).map_err(|e| e.to_string())?;
         let payload_len = u64::from_le_bytes(length);
@@ -222,7 +231,9 @@ impl OrdinalIdStore
                 read_u8(input).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?,
-            compression_level: i8::from_le_bytes([read_u8(input).map_err(|e| e.to_string())?]),
+            compression_level: i8::from_le_bytes([
+                read_u8(input).map_err(|e| e.to_string())?
+            ]),
             pre_compression_transform: CompressionTransform::None,
             compression_dict: None,
         };
@@ -244,18 +255,20 @@ impl OrdinalIdStore
         }
 
         let page_dir_len = u64::try_from(PAGE_DIR_HEADER_BYTES).unwrap()
-            + (u64::from(page_count) * u64::try_from(PAGE_DIR_ENTRY_BYTES).unwrap());
+            + (u64::from(page_count)
+                * u64::try_from(PAGE_DIR_ENTRY_BYTES).unwrap());
         let page_data_start = pos
             .saturating_add(u64::try_from(LENGTH_PREFIX_BYTES).unwrap())
             .saturating_add(
-                u64::try_from(COMPRESSION_METADATA_BYTES).unwrap()
+                u64::try_from(COMPRESSION_METADATA_BYTES)
+                    .unwrap()
                     .saturating_add(page_dir_len),
             );
-        let page_data_len = payload_len
-            .saturating_sub(
-                u64::try_from(COMPRESSION_METADATA_BYTES).unwrap()
-                    .saturating_add(page_dir_len),
-            );
+        let page_data_len = payload_len.saturating_sub(
+            u64::try_from(COMPRESSION_METADATA_BYTES)
+                .unwrap()
+                .saturating_add(page_dir_len),
+        );
 
         Ok(Self {
             pages,
@@ -288,16 +301,20 @@ impl OrdinalIdStore
             .ok_or("Ordinal id out of bounds")?;
 
         let mut page_bytes = vec![0u8; page.page_len as usize];
-        input.seek(SeekFrom::Start(self.page_data_start + page.page_offset))
+        input
+            .seek(SeekFrom::Start(self.page_data_start + page.page_offset))
             .map_err(|_| "Unable to seek ordinal id page")?;
-        input.read_exact(&mut page_bytes)
+        input
+            .read_exact(&mut page_bytes)
             .map_err(|_| "Unable to read ordinal id page")?;
-        let page_strings =
-            decode_page(&page_bytes, &self.compression).map_err(|_| "Unable to decode ordinal id page")?;
+        let page_strings = decode_page(&page_bytes, &self.compression)
+            .map_err(|_| "Unable to decode ordinal id page")?;
         let idx = usize::try_from(ordinal.saturating_sub(page.first_ordinal))
             .map_err(|_| "Ordinal page index overflow")?;
         let value = page_strings.get(idx).ok_or("Missing ordinal id")?;
-        Ok(from_utf8(value).map_err(|_| "Invalid UTF-8 in ordinal id")?.to_string())
+        Ok(from_utf8(value)
+            .map_err(|_| "Invalid UTF-8 in ordinal id")?
+            .to_string())
     }
 
     pub fn encoded_total_len(&self) -> u64

@@ -28,8 +28,7 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use libsfasta::conversion::PagedStoreGeometry;
-use libsfasta::prelude::*;
+use libsfasta::{conversion::PagedStoreGeometry, prelude::*};
 
 // const GIT_VERSION: &str = git_version!();
 
@@ -231,8 +230,9 @@ enum Commands
         #[clap(long, default_value_t = 32)]
         fixed_layout_min_run: usize,
 
-        /// Named page-geometry policy for SeqLoc and ordinal-ID paged stores.
-        /// Explicit numeric page/restart flags override this.
+        /// Named page-geometry policy for SeqLoc and ordinal-ID paged
+        /// stores. Explicit numeric page/restart flags
+        /// override this.
         #[clap(long, value_enum)]
         page_geometry: Option<PageGeometryMode>,
 
@@ -251,6 +251,18 @@ enum Commands
         /// Ordinal ID restart interval in records.
         #[clap(long)]
         ordinal_id_restart_interval: Option<usize>,
+
+        /// ID index B+ tree leaf order.
+        #[clap(long)]
+        id_index_order: Option<usize>,
+
+        /// ID index B+ tree internal branch factor.
+        #[clap(long)]
+        id_index_branch_factor: Option<usize>,
+
+        /// ID index front-coded restart interval.
+        #[clap(long)]
+        id_index_front_coded_restart: Option<usize>,
 
         /// Zstandard compression for all. Prefer to use a profile
         #[clap(long)]
@@ -397,6 +409,9 @@ fn main()
             seqlocs_restart_interval,
             ordinal_id_page_target_records,
             ordinal_id_restart_interval,
+            id_index_order,
+            id_index_branch_factor,
+            id_index_front_coded_restart,
         } => convert(
             &input,
             threads as usize,
@@ -430,6 +445,9 @@ fn main()
             seqlocs_restart_interval,
             ordinal_id_page_target_records,
             ordinal_id_restart_interval,
+            id_index_order,
+            id_index_branch_factor,
+            id_index_front_coded_restart,
         ),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
         Commands::Stats { input } => stats(&input),
@@ -481,12 +499,7 @@ fn format_ratio(part: u64, total: u64) -> String
     format!("{:.2}%", (part as f64 / total as f64) * 100.0)
 }
 
-fn print_line(
-    label: &str,
-    bytes: u64,
-    total: u64,
-    detail: Option<&str>,
-)
+fn print_line(label: &str, bytes: u64, total: u64, detail: Option<&str>)
 {
     if let Some(detail) = detail {
         println!(
@@ -773,39 +786,45 @@ fn stats(input: &str)
     print_line("header", stats.header_bytes, stats.file_bytes, None);
     println!("Accounted bytes");
 
-    let print_store = |label: &str, store: &BlockStoreStats, file_bytes: u64| {
-        let detail = format!(
-            "blocks={} block_size={} compression={:?}",
-            store.block_count,
-            store.block_size,
-            store.compression.compression_type
-        );
-        print_line(label, store.total_bytes, file_bytes, Some(&detail));
-        print_line("  header", store.header_bytes, store.total_bytes, None);
-        print_line("  payload", store.block_data_bytes, store.total_bytes, None);
-        print_line(
-            "  blk_index",
-            store.block_index_bytes,
-            store.total_bytes,
-            None,
-        );
-        if store.record_index_bytes > 0 {
+    let print_store =
+        |label: &str, store: &BlockStoreStats, file_bytes: u64| {
+            let detail = format!(
+                "blocks={} block_size={} compression={:?}",
+                store.block_count,
+                store.block_size,
+                store.compression.compression_type
+            );
+            print_line(label, store.total_bytes, file_bytes, Some(&detail));
+            print_line("  header", store.header_bytes, store.total_bytes, None);
             print_line(
-                "  rec_index",
-                store.record_index_bytes,
+                "  payload",
+                store.block_data_bytes,
                 store.total_bytes,
                 None,
             );
-        }
-        if store.trailing_bytes > 0 {
             print_line(
-                "  trailing",
-                store.trailing_bytes,
+                "  blk_index",
+                store.block_index_bytes,
                 store.total_bytes,
                 None,
             );
-        }
-    };
+            if store.record_index_bytes > 0 {
+                print_line(
+                    "  rec_index",
+                    store.record_index_bytes,
+                    store.total_bytes,
+                    None,
+                );
+            }
+            if store.trailing_bytes > 0 {
+                print_line(
+                    "  trailing",
+                    store.trailing_bytes,
+                    store.total_bytes,
+                    None,
+                );
+            }
+        };
 
     if let Some(store) = &stats.sequences {
         print_store("sequence", store, stats.file_bytes);
@@ -841,7 +860,12 @@ fn stats(input: &str)
             store.fixed_layouts.layout_count,
             store.fixed_layouts.records_covered,
         );
-        print_line("seqlocs", store.total_bytes, stats.file_bytes, Some(&detail));
+        print_line(
+            "seqlocs",
+            store.total_bytes,
+            stats.file_bytes,
+            Some(&detail),
+        );
         print_line(
             "  len_prefix",
             store.length_prefix_bytes,
@@ -883,8 +907,14 @@ fn stats(input: &str)
     }
 
     if let Some(index) = &stats.id_index {
-        let detail = format!("entries={} pages={}", index.entries, index.page_count);
-        print_line("id_index", index.total_bytes, stats.file_bytes, Some(&detail));
+        let detail =
+            format!("entries={} pages={}", index.entries, index.page_count);
+        print_line(
+            "id_index",
+            index.total_bytes,
+            stats.file_bytes,
+            Some(&detail),
+        );
         print_line("  pages", index.page_bytes, index.total_bytes, None);
         print_line("  metadata", index.metadata_bytes, index.total_bytes, None);
     }
@@ -1172,7 +1202,8 @@ fn view(input: &str, strict: bool)
             continue;
         };
 
-        let Some(sequence) = sfasta.get_sequence_by_seqloc_at(i as u32, &seqloc).unwrap()
+        let Some(sequence) =
+            sfasta.get_sequence_by_seqloc_at(i as u32, &seqloc).unwrap()
         else {
             continue;
         };
@@ -1281,6 +1312,9 @@ fn convert(
     seqlocs_restart_interval: Option<usize>,
     ordinal_id_page_target_records: Option<usize>,
     ordinal_id_restart_interval: Option<usize>,
+    id_index_order: Option<usize>,
+    id_index_branch_factor: Option<usize>,
+    id_index_front_coded_restart: Option<usize>,
 )
 {
     let fs_metadata =
@@ -1356,18 +1390,41 @@ fn convert(
         converter.with_paged_store_geometry(geometry);
     }
 
+    let (
+        mut id_index_order_final,
+        mut id_index_branch_factor_final,
+        mut id_index_front_coded_restart_final,
+    ) = converter.id_index_geometry();
+    if let Some(order) = id_index_order {
+        id_index_order_final = order.max(1);
+    }
+    if let Some(branch_factor) = id_index_branch_factor {
+        id_index_branch_factor_final = branch_factor.max(2);
+    }
+    if let Some(front_coded_restart) = id_index_front_coded_restart {
+        id_index_front_coded_restart_final = front_coded_restart.max(1);
+    }
+    converter.with_id_index_geometry(
+        id_index_order_final,
+        id_index_branch_factor_final,
+        id_index_front_coded_restart_final,
+    );
+
     if let Some(page_target_records) = seqlocs_page_target_records {
         let (_, default_restart_interval) = converter.seqloc_page_geometry();
         let restart_interval =
             seqlocs_restart_interval.unwrap_or(default_restart_interval);
-        converter.with_seqloc_page_geometry(page_target_records, restart_interval);
+        converter
+            .with_seqloc_page_geometry(page_target_records, restart_interval);
     } else if let Some(restart_interval) = seqlocs_restart_interval {
         let (page_target_records, _) = converter.seqloc_page_geometry();
-        converter.with_seqloc_page_geometry(page_target_records, restart_interval);
+        converter
+            .with_seqloc_page_geometry(page_target_records, restart_interval);
     }
 
     if let Some(page_target_records) = ordinal_id_page_target_records {
-        let (_, default_restart_interval) = converter.ordinal_id_page_geometry();
+        let (_, default_restart_interval) =
+            converter.ordinal_id_page_geometry();
         let restart_interval =
             ordinal_id_restart_interval.unwrap_or(default_restart_interval);
         converter.with_ordinal_id_page_geometry(
@@ -1376,7 +1433,10 @@ fn convert(
         );
     } else if let Some(restart_interval) = ordinal_id_restart_interval {
         let (page_target_records, _) = converter.ordinal_id_page_geometry();
-        converter.with_ordinal_id_page_geometry(page_target_records, restart_interval);
+        converter.with_ordinal_id_page_geometry(
+            page_target_records,
+            restart_interval,
+        );
     }
 
     let (seqloc_page_target_records, seqloc_restart_interval) =
@@ -1393,6 +1453,12 @@ fn convert(
         "Ordinal ID page geometry: target_records={} restart_interval={}",
         ordinal_id_page_target_records,
         ordinal_id_restart_interval
+    );
+    log::info!(
+        "ID index geometry: order={} branch_factor={} front_coded_restart={}",
+        id_index_order_final,
+        id_index_branch_factor_final,
+        id_index_front_coded_restart_final
     );
 
     if metadata.is_some() {

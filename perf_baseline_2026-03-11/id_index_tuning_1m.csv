@@ -1,0 +1,3 @@
+variant,file_bytes,id_index_bytes,id_index_pages_bytes,id_index_metadata_bytes,entries,pages,faidx_mean_seconds
+old_restart2,77972046,11870600,11697868,172732,1000000,3924,1.699
+tuned_restart16,73880507,7779061,7606329,172732,1000000,3924,1.466

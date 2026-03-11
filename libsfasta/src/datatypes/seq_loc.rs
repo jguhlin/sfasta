@@ -28,12 +28,7 @@ use std::{
     ops::Range,
 };
 
-use crate::{
-    index::{
-        fixed_width::BlockLocator,
-    },
-    libcompression::*,
-};
+use crate::{index::fixed_width::BlockLocator, libcompression::*};
 
 // So each SeqLoc is:
 // Each seq, masking, scores, header, ids, are the number for each
@@ -734,7 +729,10 @@ fn encode_seqloc_page(
     for record in records {
         offsets.push(cursor);
         cursor = cursor
-            .checked_add(u32::try_from(record.len()).map_err(|_| "SeqLoc record too large")?)
+            .checked_add(
+                u32::try_from(record.len())
+                    .map_err(|_| "SeqLoc record too large")?,
+            )
             .ok_or("SeqLoc page offset overflow")?;
     }
     offsets.push(cursor);
@@ -871,7 +869,10 @@ impl SeqLocsStoreBuilder
         self
     }
 
-    pub fn with_page_target_records(mut self, page_target_records: usize) -> Self
+    pub fn with_page_target_records(
+        mut self,
+        page_target_records: usize,
+    ) -> Self
     {
         self.page_target_records = page_target_records.max(1);
         self
@@ -962,7 +963,9 @@ impl SeqLocsStoreBuilder
         let page_dir_len = SEQLOC_PAGE_DIR_HEADER_BYTES
             + (self.pages.len() * SEQLOC_PAGE_DIR_ENTRY_BYTES);
         let total_payload_len = payload_len
-            .checked_add(u64::try_from(SEQLOC_COMPRESSION_METADATA_BYTES).unwrap())
+            .checked_add(
+                u64::try_from(SEQLOC_COMPRESSION_METADATA_BYTES).unwrap(),
+            )
             .expect("compression metadata overflow payload length")
             .checked_add(u64::try_from(layouts_len).unwrap())
             .expect("fixed layouts overflow payload length");
@@ -1300,7 +1303,8 @@ impl SeqLocsStore
             0
         };
 
-        actual_payload_start = actual_payload_start.saturating_add(fixed_layouts_len);
+        actual_payload_start =
+            actual_payload_start.saturating_add(fixed_layouts_len);
 
         let compression_metadata_len = actual_payload_start
             .saturating_sub(raw_payload_start)
@@ -1319,13 +1323,15 @@ impl SeqLocsStore
         let mut pages = Vec::with_capacity(page_count as usize);
         for _ in 0..page_count {
             pages.push(SeqLocPageMeta {
-                first_ordinal: read_u32_le(in_buf).map_err(|e| e.to_string())?,
+                first_ordinal: read_u32_le(in_buf)
+                    .map_err(|e| e.to_string())?,
                 record_count: read_u32_le(in_buf).map_err(|e| e.to_string())?,
                 page_offset: read_u64_le(in_buf).map_err(|e| e.to_string())?,
                 page_len: read_u32_le(in_buf).map_err(|e| e.to_string())?,
             });
         }
-        let page_index_len = u64::try_from(SEQLOC_PAGE_DIR_HEADER_BYTES).unwrap()
+        let page_index_len = u64::try_from(SEQLOC_PAGE_DIR_HEADER_BYTES)
+            .unwrap()
             + (u64::from(page_count)
                 * u64::try_from(SEQLOC_PAGE_DIR_ENTRY_BYTES).unwrap());
 
@@ -1333,7 +1339,8 @@ impl SeqLocsStore
             .saturating_sub(compression_metadata_len)
             .saturating_sub(fixed_layouts_len);
         let page_data_len = payload_data_len.saturating_sub(page_index_len);
-        let page_data_start = after_fixed_layouts.saturating_add(page_index_len);
+        let page_data_start =
+            after_fixed_layouts.saturating_add(page_index_len);
 
         let store = SeqLocsStore {
             location: pos,
@@ -1414,9 +1421,8 @@ impl SeqLocsStore
             .read_exact(&mut data)
             .map_err(|_| "Unable to read seqloc payload")?;
 
-        let mut page_records =
-            decode_seqloc_page(&data, &self.compression)
-                .map_err(|_| "Unable to decode seqloc page")?;
+        let mut page_records = decode_seqloc_page(&data, &self.compression)
+            .map_err(|_| "Unable to decode seqloc page")?;
         let page_idx = usize::try_from(loc.saturating_sub(page.first_ordinal))
             .map_err(|_| "SeqLoc page index overflow")?;
         let mut seqloc = page_records
@@ -1473,7 +1479,8 @@ impl SeqLocsStore
         let mut avoided_loc_bytes = 0u64;
 
         for layout in &self.fixed_layouts {
-            let record_count = usize::try_from(layout.record_count).unwrap_or(0);
+            let record_count =
+                usize::try_from(layout.record_count).unwrap_or(0);
             records_covered = records_covered.saturating_add(record_count);
 
             for record_index in 0..layout.record_count {
@@ -1703,7 +1710,8 @@ mod tests
         seqloc.locs = vec![Loc::new(1, 2, 3), Loc::new(257, 512, 1024)];
 
         let expected = vec![
-            2, 0, 1, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 0, 0, // header + flags
+            2, 0, 1, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 0,
+            0, // header + flags
             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, // loc0
             1, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, // loc1
         ];
@@ -2010,15 +2018,7 @@ mod tests
         let mut store = SeqLocsStoreBuilder::new();
         for i in 0..300u32 {
             let mut seqloc = SeqLoc::new();
-            seqloc.add_locs(
-                &[],
-                &[Loc::new(i, 0, 4)],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-            );
+            seqloc.add_locs(&[], &[Loc::new(i, 0, 4)], &[], &[], &[], &[], &[]);
             store.add_to_index(seqloc);
         }
 
