@@ -142,6 +142,9 @@ enum Commands
     View
     {
         input: String,
+        /// Wrap FASTA sequence output at this many bases per line.
+        #[clap(long, default_value_t = 80)]
+        line_length: usize,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -172,6 +175,9 @@ enum Commands
         stdin: bool,
         #[clap(short, long, default_value_t = 1)]
         threads: usize,
+        /// Wrap FASTA sequence output at this many bases per line.
+        #[clap(long, default_value_t = 60)]
+        line_length: usize,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -368,7 +374,11 @@ fn main()
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::View { input, strict } => view(&input, strict),
+        Commands::View {
+            input,
+            line_length,
+            strict,
+        } => view(&input, line_length, strict),
         Commands::List { input, strict } => list(&input, strict),
         Commands::Faidx {
             input,
@@ -377,8 +387,18 @@ fn main()
             stdin,
             async_mode,
             threads,
+            line_length,
             strict,
-        } => faidx(&input, &ids, ids_file, stdin, async_mode, threads, strict),
+        } => faidx(
+            &input,
+            &ids,
+            ids_file,
+            stdin,
+            async_mode,
+            threads,
+            line_length,
+            strict,
+        ),
         Commands::Convert {
             input,
             threads,
@@ -1032,6 +1052,7 @@ fn faidx(
     stdin_ids: bool,
     async_mode: bool,
     threads: usize,
+    line_length: usize,
     strict: bool,
 )
 {
@@ -1039,7 +1060,7 @@ fn faidx(
         panic!("{reason}");
     }
 
-    let line_length = 60;
+    assert!(line_length > 0, "--line-length must be greater than 0");
 
     let mut total_queries = 0usize;
     let mut total_missing = 0usize;
@@ -1169,7 +1190,7 @@ fn format_faidx_record(
 }
 
 // NOTE: Line length is currently fixed in this path.
-fn view(input: &str, strict: bool)
+fn view(input: &str, line_length: usize, strict: bool)
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
         panic!("{reason}");
@@ -1195,7 +1216,7 @@ fn view(input: &str, strict: bool)
         panic!("File is empty or corrupt");
     }
 
-    let line_length = 80usize;
+    assert!(line_length > 0, "--line-length must be greater than 0");
 
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
