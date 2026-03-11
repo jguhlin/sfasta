@@ -495,12 +495,17 @@ Never mind. This somehow doubled the time it takes to compress binaries. Enable 
 
 # Fuzzing
 
-The following format parsers are fuzzed. To fuzz execute the following in the libsfasta directory:
+The `libsfasta` crate includes `cargo-fuzz` targets under `libsfasta/fuzz/`.
+Run these from the `libsfasta/` directory. For target descriptions and replay
+instructions, see `libsfasta/fuzz/README.md`.
+
+Common smoke runs:
 ```
-cargo fuzz run parse_fastq  -- -max_len=8388608
-cargo fuzz run parse_fasta  -- -max_len=8388608
-cargo fuzz run parse_sfasta -- -detect_leaks=0 -rss_limit_mb=4096mb -max_len=8388608
-cargo fuzz run fuzz_seqloc
+cargo fuzz run parse_fasta -- -runs=1000
+cargo fuzz run parse_fastq -- -runs=1000
+cargo fuzz run parse_sfasta -- -runs=5000
+cargo fuzz run fuzz_seqloc -- -runs=5000
+cargo fuzz run fuzz_compression_roundtrip -- -runs=2000
 ```
 
 # FAQ
