@@ -42,15 +42,17 @@ You can benchmark this setting with:
 ```
 
 Compression profiles are supported. The built-in ones can be accessed with
-`--fast`, `--small`, `--smallest`, `--archive`, and `--archive-xz`.
+`--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, and `--archive-xz`.
 ```bash
 sfa convert --fast reads.fastq
 sfa convert --archive reads.fastq   # zstd + large blocks
+sfa convert --archive-dna ref.fna   # masked 2-bit DNA transform + zstd
 sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
 `--fast` is optimized for faster conversion/read throughput with smaller default blocks.
 `--small` and `--smallest` remain older size-focused presets.
 `--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
+`--archive-dna` uses the same archive geometry but applies `pack2_bit_masked` to sequence blocks before compression; it is intended for DNA references with occasional ambiguous bases.
 `--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 
 Preset geometry summary:
@@ -63,6 +65,7 @@ Preset geometry summary:
 | `small` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
 | `smallest` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
 | `archive` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
+| `archive-dna` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
 | `archive-xz` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
 
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:

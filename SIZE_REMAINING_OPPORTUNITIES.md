@@ -4,9 +4,11 @@ This is the short list of remaining ways to reduce `.sfasta` size after:
 
 - paged `SeqLoc` storage
 - fixed-layout `SeqLoc` compaction
+- restart-only `SeqLoc` page indexing
 - ordinal ID store
 - `id_index` tuning
 - removal of the unused header ordinal index
+- optional `pack2_bit_masked` DNA transform
 
 The goal here is not "find every possible byte". The goal is to identify
 what is still worth doing without damaging random access or making the
@@ -39,7 +41,24 @@ That means the obvious structural mistakes are mostly gone.
 
 ## Ranked Opportunities
 
-### 1. Tune Ordinal ID Store Geometry Further
+### 1. Sequence-Transform Presets By Dataset Type
+
+- What:
+  - keep using store-specific transforms only when the alphabet and corpus justify them
+  - current example: `pack2_bit_masked + ZSTD` for DNA references with sparse ambiguity
+- Expected gain:
+  - moderate on the right DNA corpora
+  - weak or negative on proteins and many other sequence types
+- Speed impact:
+  - low to moderate
+  - should stay near-neutral for random access if decode remains block-local
+- Risk:
+  - low if kept optional
+- Worth doing:
+  - yes
+  - but only as explicit presets, not a universal default
+
+### 2. Tune Ordinal ID Store Geometry Further
 
 - What:
   - benchmark larger page targets / restart intervals for the ordinal ID store
@@ -54,28 +73,8 @@ That means the obvious structural mistakes are mostly gone.
   - low
   - already page-based and configurable
 - Worth doing:
-  - yes
-  - this is the cleanest remaining metadata tuning pass
-
-### 2. Reduce SeqLoc Page-Local Offset Overhead
-
-- What:
-  - stop storing every record boundary inside each `SeqLoc` page
-  - keep restart points only
-  - decode from nearest restart for random record access
-- Expected gain:
-  - moderate on very large datasets
-  - more meaningful than another round of tiny `id_index` tweaks
-- Speed impact:
-  - real but controllable
-  - page-local random lookup gets slower as restart spacing increases
-- Risk:
-  - medium
-  - this changes the hot metadata decode path
-- Worth doing:
   - maybe
-  - worth it only if we want another structural metadata optimization pass
-  - should remain profile/config driven if implemented
+  - archive-default sweep already showed diminishing returns, so this stays optional tuning rather than default work
 
 ### 3. Header Payload Compression Transforms
 
@@ -156,9 +155,9 @@ That means the obvious structural mistakes are mostly gone.
 
 ## Recommended Next Order
 
-1. benchmark/tune ordinal ID store archive defaults
-2. decide whether `SeqLoc` page-local offsets should become restart-only
-3. keep header and sequence transforms as advanced optional archive features
+1. keep hybrid DNA transforms as explicit archive presets, not general defaults
+2. benchmark/tune ordinal ID store only for targeted corpora, not global defaults
+3. keep header transforms as advanced optional archive features only
 
 ## Bottom Line
 

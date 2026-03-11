@@ -208,6 +208,9 @@ enum Commands
         /// Archive-oriented XZ compression profile
         #[clap(long)]
         archive_xz: bool,
+        /// Archive-oriented DNA compression profile using masked 2-bit packing
+        #[clap(long)]
+        archive_dna: bool,
         /// Archive-oriented compression profile
         #[clap(long)]
         archive: bool,
@@ -386,6 +389,7 @@ fn main()
             smallest,
             archive,
             archive_xz,
+            archive_dna,
             profile,
             blocksize,
             zstd,
@@ -422,6 +426,7 @@ fn main()
             smallest,
             archive,
             archive_xz,
+            archive_dna,
             profile,
             blocksize,
             zstd,
@@ -1289,6 +1294,7 @@ fn convert(
     smallest: bool,
     archive: bool,
     archive_xz: bool,
+    archive_dna: bool,
     profile: Option<String>,
     blocksize: Option<u32>,
     zstd: bool,
@@ -1364,6 +1370,11 @@ fn convert(
     if archive_xz {
         log::info!("Using archive-xz compression profile");
         let profile = CompressionProfile::archive_xz();
+        converter.with_compression_profile(profile);
+    }
+    if archive_dna {
+        log::info!("Using archive-dna compression profile");
+        let profile = CompressionProfile::archive_dna();
         converter.with_compression_profile(profile);
     }
     if archive {
@@ -1550,6 +1561,7 @@ fn convert(
             || smallest
             || archive
             || archive_xz
+            || archive_dna
             || profile.is_some()
         {
             log::warn!(

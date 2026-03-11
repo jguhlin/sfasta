@@ -17,6 +17,7 @@ pub enum CompressionProfileKind
     Smallest = 4,
     Archive = 5,
     ArchiveXz = 6,
+    ArchiveDna = 7,
     Custom = 255,
 }
 
@@ -37,6 +38,7 @@ impl CompressionProfileKind
             4 => Self::Smallest,
             5 => Self::Archive,
             6 => Self::ArchiveXz,
+            7 => Self::ArchiveDna,
             _ => Self::Custom,
         }
     }
@@ -50,7 +52,8 @@ impl CompressionProfileKind
             | Self::Small
             | Self::Smallest
             | Self::Archive
-            | Self::ArchiveXz => CompressionProfileCompatibility {
+            | Self::ArchiveXz
+            | Self::ArchiveDna => CompressionProfileCompatibility {
                 decode_supported: true,
                 id_index_lookup_supported: true,
                 async_lookup_supported: true,
@@ -82,6 +85,7 @@ impl CompressionProfileKind
             Self::Smallest => "smallest",
             Self::Archive => "archive",
             Self::ArchiveXz => "archive-xz",
+            Self::ArchiveDna => "archive-dna",
             Self::Custom => "custom",
         }
     }
@@ -205,6 +209,10 @@ impl CompressionProfile
                 env!("CARGO_MANIFEST_DIR"),
                 "/compression_profiles/archive_xz.yaml"
             )),
+            "archive_dna" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/archive_dna.yaml"
+            )),
             _ => panic!("Unknown compression profile: {profile}"),
         }
     }
@@ -242,6 +250,11 @@ impl CompressionProfile
     pub fn archive_xz() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("archive_xz")).unwrap()
+    }
+
+    pub fn archive_dna() -> Self
+    {
+        serde_yml::from_str(Self::profile_yaml("archive_dna")).unwrap()
     }
 
     pub fn set_global(ct: CompressionType, level: i8) -> Self
@@ -285,6 +298,9 @@ impl CompressionProfile
         }
         if *self == Self::archive_xz() {
             return CompressionProfileKind::ArchiveXz;
+        }
+        if *self == Self::archive_dna() {
+            return CompressionProfileKind::ArchiveDna;
         }
         CompressionProfileKind::Custom
     }
@@ -563,7 +579,9 @@ mod tests
         assert_ne!(default_profile, CompressionProfile::smallest());
         assert_ne!(default_profile, CompressionProfile::archive());
         assert_ne!(default_profile, CompressionProfile::archive_xz());
+        assert_ne!(default_profile, CompressionProfile::archive_dna());
         assert!(CompressionProfileKind::Default.is_supported());
+        assert!(CompressionProfileKind::ArchiveDna.is_supported());
         assert!(!CompressionProfileKind::Custom.is_supported());
         assert_eq!(
             CompressionProfileKind::Default

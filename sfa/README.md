@@ -84,7 +84,9 @@ Preset geometry summary:
 | `fast` / `fastest` | `128 / 8` | `256 / 256 / 8` |
 | `default` | `256 / 16` | `256 / 256 / 16` |
 | `small` / `smallest` | `1024 / 64` | `1024 / 1024 / 32` |
-| `archive` / `archive-xz` | `1024 / 64` | `4096 / 4096 / 64` |
+| `archive` / `archive-dna` / `archive-xz` | `1024 / 64` | `4096 / 4096 / 64` |
+
+`archive-dna` uses the same archive geometry as `archive`, but applies the `pack2_bit_masked` sequence transform before compression. It is intended for DNA references with mostly `A/C/G/T` sequence and sparse ambiguous bases such as `N`.
 
 Paged `seqlocs` and ordinal-ID stores also support named geometry modes:
 
