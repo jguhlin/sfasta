@@ -22,10 +22,19 @@ import sfasta
 f = sfasta.Sfasta("/path/to/genome.sfasta")
 len(f)               # number of sequences
 f.get_sequence("chr1")  # bytes
+f.get_sequences(["chr1", "chr2"])  # list[bytes|None]
+f.get_sequence_slice("chr1", 100, 200)  # bytes
+f.get_sequence_slices([("chr1", 100, 200), ("chr2", 0, 31)])  # list[bytes|None]
+f.get_sequence_slices_by_index([(0, 100, 200)])  # list[bytes|None]
 f.get_sequence_record("chr1")  # (id, header, sequence, scores)
 f.get_sequence_record_by_index(0)  # (id, header, sequence, scores)
 f.list_ids()         # list of string IDs
 ```
+
+The bindings release the Python GIL while Rust performs lookup and decode work.
+Use the batch and slice APIs for ML/random-window workloads; they avoid repeated
+Python/Rust crossings and avoid fetching whole sequences when only a window is
+needed.
 
 ## Run binding smoke tests
 

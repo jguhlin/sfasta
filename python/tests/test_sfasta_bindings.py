@@ -78,6 +78,31 @@ class TestSfastaBindings(unittest.TestCase):
         self.assertEqual(ids[0], "test")
         self.assertEqual(len(ids), 10)
 
+    def test_batch_sequence_and_slice_apis(self):
+        seqs = self.file.get_sequences(["test", "test2", "definitely_missing"])
+        self.assertEqual(seqs[0], self.file.get_sequence("test"))
+        self.assertEqual(seqs[1], self.file.get_sequence("test2"))
+        self.assertIsNone(seqs[2])
+
+        seq = self.file.get_sequence("test")
+        self.assertIsNotNone(seq)
+        window = self.file.get_sequence_slice("test", 1, 5)
+        self.assertEqual(window, seq[1:5])
+
+        windows = self.file.get_sequence_slices(
+            [("test", 0, 4), ("test2", 2, 6), ("definitely_missing", 0, 3)]
+        )
+        self.assertEqual(windows[0], self.file.get_sequence("test")[0:4])
+        self.assertEqual(windows[1], self.file.get_sequence("test2")[2:6])
+        self.assertIsNone(windows[2])
+
+        idx_windows = self.file.get_sequence_slices_by_index(
+            [(0, 0, 4), (1, 2, 6), (999, 0, 3)]
+        )
+        self.assertEqual(idx_windows[0], self.file.get_sequence("test")[0:4])
+        self.assertEqual(idx_windows[1], self.file.get_sequence("test2")[2:6])
+        self.assertIsNone(idx_windows[2])
+
     def test_multiple_list_ids_after_other_calls(self):
         # Ensure preloaded seqloc state is idempotent and repeated calls are safe.
         _ = self.file.get_sequence_record("test")

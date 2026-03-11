@@ -3,8 +3,8 @@ pub use crate::{
     datatypes::{Sequence, compression_profile::*, simple::Metadata},
     formats::sfasta::{
         BlockStoreStats, IdIndexStats, SeqLocStoreStats, SeqMode, Sequences,
-        Sfasta, SfastaFileStats, SfastaParser, SfastaSectionStats,
-        inspect_sfasta_file,
+        SequenceSliceRequest, OrdinalSequenceSliceRequest, Sfasta,
+        SfastaFileStats, SfastaParser, SfastaSectionStats, inspect_sfasta_file,
     },
     libcompression::*,
 };

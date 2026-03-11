@@ -1,9 +1,13 @@
 use std::{
+    ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use libsfasta::prelude::{Sequence, Sfasta, SfastaParser};
+use libsfasta::prelude::{
+    OrdinalSequenceSliceRequest, Sequence, SequenceSliceRequest, Sfasta,
+    SfastaParser,
+};
 use pyo3::prelude::*;
 
 #[derive(Clone)]
@@ -34,6 +38,20 @@ fn optional_bytes_to_vec(value: Option<Vec<u8>>) -> Option<Vec<u8>>
     value
 }
 
+fn normalize_range(start: usize, end: usize) -> PyResult<Range<u32>>
+{
+    let start = u32::try_from(start)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("start exceeds u32"))?;
+    let end = u32::try_from(end)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("end exceeds u32"))?;
+    if end < start {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "end must be >= start",
+        ));
+    }
+    Ok(start..end)
+}
+
 #[pymethods]
 impl PySfasta
 {
@@ -57,18 +75,122 @@ impl PySfasta
     }
 
     /// Return just the sequence bytes for an ID.
-    pub fn get_sequence(&self, id: &str) -> PyResult<Option<Vec<u8>>>
+    pub fn get_sequence(
+        &self,
+        py: Python<'_>,
+        id: &str,
+    ) -> PyResult<Option<Vec<u8>>>
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
-        Ok(optional_bytes_to_vec(sequence_to_bytes(
-            sfasta.get_sequence_by_id(id).map_err(map_err)?,
-        )))
+        let id = id.to_owned();
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            Ok(optional_bytes_to_vec(sequence_to_bytes(
+                sfasta.get_sequence_by_id(&id).map_err(map_err)?,
+            )))
+        })
+    }
+
+    /// Return sequence bytes for a batch of IDs with one Rust-side lookup pass.
+    pub fn get_sequences(
+        &self,
+        py: Python<'_>,
+        ids: Vec<String>,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        py.detach(|| {
+            let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.get_sequence_bytes_by_ids(&borrowed).map_err(map_err)
+        })
+    }
+
+    /// Return a sequence slice `[start:end]` by ID.
+    pub fn get_sequence_slice(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        start: usize,
+        end: usize,
+    ) -> PyResult<Option<Vec<u8>>>
+    {
+        let id = id.to_owned();
+        let range = normalize_range(start, end)?;
+        py.detach(|| {
+            let request = [SequenceSliceRequest {
+                id: id.as_str(),
+                start: range.start,
+                end: range.end,
+            }];
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            Ok(sfasta
+                .get_sequence_slices_by_ids(&request)
+                .map_err(map_err)?
+                .into_iter()
+                .next()
+                .flatten())
+        })
+    }
+
+    /// Return many sequence slices `(id, start, end)` in one batch.
+    pub fn get_sequence_slices(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(String, usize, usize)>,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let mut normalized = Vec::with_capacity(requests.len());
+        for (id, start, end) in requests {
+            let range = normalize_range(start, end)?;
+            normalized.push((id, range.start, range.end));
+        }
+        py.detach(|| {
+            let borrowed = normalized
+                .iter()
+                .map(|(id, start, end)| SequenceSliceRequest {
+                    id: id.as_str(),
+                    start: *start,
+                    end: *end,
+                })
+                .collect::<Vec<_>>();
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.get_sequence_slices_by_ids(&borrowed).map_err(map_err)
+        })
+    }
+
+    /// Return many sequence slices `(ordinal, start, end)` without ID lookups.
+    pub fn get_sequence_slices_by_index(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(usize, usize, usize)>,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let mut normalized = Vec::with_capacity(requests.len());
+        for (ordinal, start, end) in requests {
+            let ordinal = u32::try_from(ordinal).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "ordinal exceeds u32",
+                )
+            })?;
+            let range = normalize_range(start, end)?;
+            normalized.push(OrdinalSequenceSliceRequest {
+                ordinal,
+                start: range.start,
+                end: range.end,
+            });
+        }
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta
+                .get_sequence_slices_by_ordinals(&normalized)
+                .map_err(map_err)
+        })
     }
 
     /// Return sequence + metadata by ID:
     /// (id, header, sequence, scores)
     pub fn get_sequence_record(
         &self,
+        py: Python<'_>,
         id: &str,
     ) -> PyResult<
         Option<(
@@ -79,21 +201,25 @@ impl PySfasta
         )>,
     >
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
-        let sequence = sfasta.get_sequence_by_id(id).map_err(map_err)?;
-        Ok(sequence.map(|seq| {
-            (
-                optional_bytes_to_vec(seq.id),
-                optional_bytes_to_vec(seq.header),
-                optional_bytes_to_vec(seq.sequence),
-                optional_bytes_to_vec(seq.scores),
-            )
-        }))
+        let id = id.to_owned();
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let sequence = sfasta.get_sequence_by_id(&id).map_err(map_err)?;
+            Ok(sequence.map(|seq| {
+                (
+                    optional_bytes_to_vec(seq.id),
+                    optional_bytes_to_vec(seq.header),
+                    optional_bytes_to_vec(seq.sequence),
+                    optional_bytes_to_vec(seq.scores),
+                )
+            }))
+        })
     }
 
     /// Return sequence + metadata by 0-based index.
     pub fn get_sequence_record_by_index(
         &self,
+        py: Python<'_>,
         idx: usize,
     ) -> PyResult<
         Option<(
@@ -104,35 +230,38 @@ impl PySfasta
         )>,
     >
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
-        let sequence = sfasta.get_sequence_by_index(idx).map_err(map_err)?;
-        Ok(sequence.map(|seq| {
-            (
-                optional_bytes_to_vec(seq.id),
-                optional_bytes_to_vec(seq.header),
-                optional_bytes_to_vec(seq.sequence),
-                optional_bytes_to_vec(seq.scores),
-            )
-        }))
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let sequence = sfasta.get_sequence_by_index(idx).map_err(map_err)?;
+            Ok(sequence.map(|seq| {
+                (
+                    optional_bytes_to_vec(seq.id),
+                    optional_bytes_to_vec(seq.header),
+                    optional_bytes_to_vec(seq.sequence),
+                    optional_bytes_to_vec(seq.scores),
+                )
+            }))
+        })
     }
 
     /// Return all IDs as UTF-8 strings.
-    pub fn list_ids(&self) -> PyResult<Vec<String>>
+    pub fn list_ids(&self, py: Python<'_>) -> PyResult<Vec<String>>
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
-        sfasta.get_seqlocs().map_err(map_err)?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.get_seqlocs().map_err(map_err)?;
 
-        let total = sfasta.len();
-        let mut ids = Vec::with_capacity(total);
-        for i in 0..total {
-            if let Some(loc) = sfasta.get_seqloc(i).map_err(map_err)? {
-                if loc.ids > 0 {
-                    let id = sfasta.get_id(loc.get_ids()).map_err(map_err)?;
-                    ids.push(id);
-                }
+            let total = sfasta.len();
+            let mut ids = Vec::with_capacity(total);
+            for i in 0..total {
+                ids.push(
+                    sfasta
+                        .get_id_by_ordinal(i as u32)
+                        .map_err(map_err)?,
+                );
             }
-        }
-        Ok(ids)
+            Ok(ids)
+        })
     }
 
     /// Source file path for this Sfasta object.

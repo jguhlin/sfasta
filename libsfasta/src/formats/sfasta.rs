@@ -100,6 +100,22 @@ pub struct OrdinalIdStoreStats
     pub restart_interval: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceSliceRequest<'a>
+{
+    pub id: &'a str,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrdinalSequenceSliceRequest
+{
+    pub ordinal: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SfastaFileStats
 {
@@ -1419,6 +1435,41 @@ impl<'sfa> Sfasta<'sfa>
         seqloc.seq_slice(block_size, range)
     }
 
+    #[inline]
+    fn sequence_bytes_from_seqloc(
+        &mut self,
+        seqloc: &SeqLoc,
+    ) -> Result<Option<Vec<u8>>, &'static str>
+    {
+        if !seqloc.has_sequence() {
+            return Ok(None);
+        }
+        let sequence_locs = seqloc.sequence_locs(self.get_block_size());
+        Ok(Some(
+            self.get_sequence(&sequence_locs, seqloc.get_masking())
+                .unwrap(),
+        ))
+    }
+
+    #[inline]
+    fn sequence_slice_bytes_from_seqloc(
+        &mut self,
+        seqloc: &SeqLoc,
+        start: u32,
+        end: u32,
+    ) -> Result<Option<Vec<u8>>, &'static str>
+    {
+        if !seqloc.has_sequence() {
+            return Ok(None);
+        }
+        if end <= start {
+            return Ok(Some(Vec::new()));
+        }
+
+        let sequence_locs = self.seq_slice(seqloc, start..end);
+        Ok(Some(self.get_sequence_by_locs(&sequence_locs).unwrap()))
+    }
+
     /// Get a Sequence object by ID.
     /// Convenience function. Not optimized for speed. If you don't
     /// need the header, scores, or masking, it's better to call
@@ -1532,6 +1583,85 @@ impl<'sfa> Sfasta<'sfa>
             };
         }
 
+        Ok(out)
+    }
+
+    pub fn get_sequence_bytes_by_ids(
+        &mut self,
+        ids: &[&str],
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    {
+        let ordinals = self.lookup_ordinals(ids)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for maybe_ordinal in ordinals {
+            match maybe_ordinal {
+                Some(ordinal) => {
+                    let seqloc = {
+                        let mut in_buf =
+                            &mut *self.buf.as_ref().unwrap().write().unwrap();
+                        self.seqlocs
+                            .as_mut()
+                            .unwrap()
+                            .get_seqloc(&mut in_buf, ordinal)?
+                    }
+                    .ok_or("Missing seqloc")?;
+                    out.push(self.sequence_bytes_from_seqloc(&seqloc)?);
+                }
+                None => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_sequence_slices_by_ids(
+        &mut self,
+        requests: &[SequenceSliceRequest<'_>],
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    {
+        let ids = requests.iter().map(|req| req.id).collect::<Vec<_>>();
+        let ordinals = self.lookup_ordinals(&ids)?;
+        let mut out = Vec::with_capacity(requests.len());
+        for (request, maybe_ordinal) in requests.iter().zip(ordinals) {
+            match maybe_ordinal {
+                Some(ordinal) => {
+                    let seqloc = {
+                        let mut in_buf =
+                            &mut *self.buf.as_ref().unwrap().write().unwrap();
+                        self.seqlocs
+                            .as_mut()
+                            .unwrap()
+                            .get_seqloc(&mut in_buf, ordinal)?
+                    }
+                    .ok_or("Missing seqloc")?;
+                    out.push(self.sequence_slice_bytes_from_seqloc(
+                        &seqloc,
+                        request.start,
+                        request.end,
+                    )?);
+                }
+                None => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_sequence_slices_by_ordinals(
+        &mut self,
+        requests: &[OrdinalSequenceSliceRequest],
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    {
+        let mut out = Vec::with_capacity(requests.len());
+        for request in requests {
+            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)? else {
+                out.push(None);
+                continue;
+            };
+            out.push(self.sequence_slice_bytes_from_seqloc(
+                &seqloc,
+                request.start,
+                request.end,
+            )?);
+        }
         Ok(out)
     }
 
@@ -2012,6 +2142,37 @@ impl<'sfa> Sfasta<'sfa>
             };
         }
 
+        Ok(out)
+    }
+
+    pub async fn get_sequence_bytes_by_ids_async<F, Fut>(
+        &mut self,
+        ids: &[&str],
+        fetch_page: &mut F,
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        let ordinals = self.lookup_ordinals_async(ids, fetch_page).await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for maybe_ordinal in ordinals {
+            match maybe_ordinal {
+                Some(ordinal) => {
+                    let seqloc = {
+                        let mut in_buf =
+                            &mut *self.buf.as_ref().unwrap().write().unwrap();
+                        self.seqlocs
+                            .as_mut()
+                            .unwrap()
+                            .get_seqloc(&mut in_buf, ordinal)?
+                    }
+                    .ok_or("Missing seqloc")?;
+                    out.push(self.sequence_bytes_from_seqloc(&seqloc)?);
+                }
+                None => out.push(None),
+            }
+        }
         Ok(out)
     }
 
@@ -3053,6 +3214,75 @@ mod tests
         }
 
         assert_eq!(batch, expected);
+    }
+
+    #[test]
+    pub fn test_sfasta_sequence_batch_and_slice_helpers()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(4)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes)).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let ids = ["needle", "does-not-exist", "needle_last"];
+        let batch = sfasta
+            .get_sequence_bytes_by_ids(&ids)
+            .expect("sequence-only batch failed");
+
+        let needle = sfasta
+            .get_sequence_by_id("needle")
+            .expect("needle lookup failed")
+            .expect("needle missing")
+            .sequence
+            .expect("needle missing sequence");
+        let last = sfasta
+            .get_sequence_by_id("needle_last")
+            .expect("needle_last lookup failed")
+            .expect("needle_last missing")
+            .sequence
+            .expect("needle_last missing sequence");
+
+        assert_eq!(batch[0].as_deref(), Some(needle.as_slice()));
+        assert!(batch[1].is_none());
+        assert_eq!(batch[2].as_deref(), Some(last.as_slice()));
+
+        let slices = sfasta
+            .get_sequence_slices_by_ids(&[
+                SequenceSliceRequest {
+                    id: "needle",
+                    start: 1,
+                    end: 4,
+                },
+                SequenceSliceRequest {
+                    id: "needle_last",
+                    start: 2,
+                    end: 5,
+                },
+                SequenceSliceRequest {
+                    id: "does-not-exist",
+                    start: 0,
+                    end: 3,
+                },
+            ])
+            .expect("slice batch failed");
+
+        assert_eq!(slices[0].as_deref(), Some(&needle[1..4]));
+        assert_eq!(slices[1].as_deref(), Some(&last[2..5]));
+        assert!(slices[2].is_none());
     }
 
     #[test]
