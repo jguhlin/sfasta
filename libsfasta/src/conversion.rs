@@ -1267,7 +1267,7 @@ impl Converter
                     break;
                 };
                 let record = record.expect("Unable to read FASTA/Q record");
-                let mut id = record.id().split(|x| *x == b' ');
+                let mut id = record.id().splitn(2, |x| *x == b' ');
                 let seqid = id.next().unwrap().to_vec();
                 let header = id.next().map(|x| x.to_vec());
                 let sequence = record.seq().to_vec();
@@ -1653,8 +1653,7 @@ impl Converter
             match x {
                 Ok(x) => {
                     let seq = x.seq();
-                    let mut id = x.id().split(|x| *x == b' ');
-                    // Split at first space
+                    let mut id = x.id().splitn(2, |x| *x == b' ');
                     let seqid = id.next().unwrap();
                     let seqheader = id.next();
                     let quals = x.qual();
@@ -1981,6 +1980,37 @@ mod tests
 
         assert!(sfasta.find("dup").unwrap().is_some());
         assert_eq!(sfasta.find("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn test_convert_preserves_full_header_suffix_after_first_space()
+    {
+        let mut in_buf = BufReader::new(Cursor::new(
+            b">seq1 first second third\nACGT\n".to_vec(),
+        ));
+
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_index();
+
+        let mut out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        out_buf
+            .seek(SeekFrom::Start(0))
+            .expect("Unable to seek converted sfasta");
+
+        let mut sfasta = SfastaParser::open_from_buffer(out_buf)
+            .expect("Unable to open converted sfasta");
+        sfasta.index_load().expect("Unable to load index");
+
+        let sequence = sfasta
+            .get_sequence_by_id("seq1")
+            .expect("lookup failed")
+            .expect("missing sequence");
+
+        assert_eq!(
+            sequence.header.as_deref(),
+            Some(&b"first second third"[..])
+        );
     }
 
     #[test]
