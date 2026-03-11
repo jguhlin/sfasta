@@ -86,6 +86,53 @@ const FIXED_LAYOUT_REF_BYTES_U64: u64 = 8;
 const LOC_BYTES_U64: u64 = 12;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS: usize = 2048;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES: usize = 4 * 1024 * 1024;
+const AUTO_STORE_CODEC_SAMPLE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Default, Clone)]
+struct StoreCodecSamples
+{
+    ids: Vec<u8>,
+    headers: Vec<u8>,
+    masking: Vec<u8>,
+}
+
+impl StoreCodecSamples
+{
+    fn observe_record(&mut self, record: &BufferedInputRecord)
+    {
+        if self.ids.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
+            let remaining =
+                AUTO_STORE_CODEC_SAMPLE_BYTES.saturating_sub(self.ids.len());
+            let take = remaining.min(record.seqid.len());
+            self.ids.extend_from_slice(&record.seqid[..take]);
+            self.ids.push(b'\n');
+        }
+
+        if let Some(header) = &record.header {
+            if self.headers.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
+                let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
+                    .saturating_sub(self.headers.len());
+                let take = remaining.min(header.len());
+                self.headers.extend_from_slice(&header[..take]);
+                self.headers.push(b'\n');
+            }
+        }
+
+        if self.masking.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
+            if let Some(payload) =
+                crate::datatypes::stores::masking::encode_mask_payload(
+                    &record.sequence,
+                )
+            {
+                let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
+                    .saturating_sub(self.masking.len());
+                let take = remaining.min(payload.len());
+                self.masking.extend_from_slice(&payload[..take]);
+                self.masking.push(0);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 struct BufferedInputRecord
@@ -159,6 +206,61 @@ fn choose_auto_sequence_transform(
     } else {
         CompressionTransform::None
     }
+}
+
+fn archive_like_level(compression_type: CompressionType) -> i8
+{
+    match compression_type {
+        CompressionType::XZ => 9,
+        CompressionType::BROTLI => 11,
+        CompressionType::ZSTD => 22,
+        _ => 3,
+    }
+}
+
+fn choose_smaller_store_codec(
+    sample: &[u8],
+    current: &CompressionConfig,
+    candidates: &[CompressionType],
+    min_improvement_ratio: f64,
+) -> CompressionConfig
+{
+    if sample.len() < 16 * 1024 {
+        return current.clone();
+    }
+
+    let baseline = match current.compress(sample) {
+        Ok(compressed) => compressed.len(),
+        Err(_) => return current.clone(),
+    };
+
+    let mut best = current.clone();
+    let mut best_size = baseline;
+    for compression_type in candidates {
+        let candidate = current
+            .clone()
+            .with_compression_type(*compression_type)
+            .with_compression_level(archive_like_level(*compression_type));
+        let Ok(compressed) = candidate.compress(sample) else {
+            continue;
+        };
+        if compressed.len() < best_size {
+            best = candidate;
+            best_size = compressed.len();
+        }
+    }
+
+    if best_size >= baseline {
+        return current.clone();
+    }
+
+    let improvement =
+        (baseline - best_size) as f64 / baseline.max(1) as f64;
+    if improvement < min_improvement_ratio {
+        return current.clone();
+    }
+
+    best
 }
 
 #[derive(Debug)]
@@ -1146,6 +1248,7 @@ impl Converter
         .unwrap();
 
         let mut buffered_records = Vec::<BufferedInputRecord>::new();
+        let mut store_codec_samples = StoreCodecSamples::default();
         let sequence_transform_was_explicit = self
             .compression_profile
             .data
@@ -1156,7 +1259,6 @@ impl Converter
             && matches!(
                 self.compression_profile_kind,
                 CompressionProfileKind::Archive
-                    | CompressionProfileKind::ArchiveXz
             )
         {
             let mut sample = SequenceTransformSample::default();
@@ -1171,12 +1273,14 @@ impl Converter
                 let sequence = record.seq().to_vec();
                 let qualities = record.qual().map(|q| q.to_vec());
                 sample.observe(&sequence);
-                buffered_records.push(BufferedInputRecord {
+                let buffered = BufferedInputRecord {
                     seqid,
                     header,
                     sequence,
                     qualities,
-                });
+                };
+                store_codec_samples.observe_record(&buffered);
+                buffered_records.push(buffered);
             }
 
             let transform = choose_auto_sequence_transform(sample);
@@ -1211,6 +1315,60 @@ impl Converter
                 sample.ambiguous_bases,
                 sample.other_bases,
             );
+        }
+
+        if matches!(
+            self.compression_profile_kind,
+            CompressionProfileKind::Archive
+                | CompressionProfileKind::ArchiveDna
+        ) {
+            let chosen_ids = choose_smaller_store_codec(
+                &store_codec_samples.ids,
+                &self.compression_profile.data.ids,
+                &[CompressionType::XZ],
+                0.04,
+            );
+            if chosen_ids != self.compression_profile.data.ids {
+                log::info!(
+                    "Auto-selected ids codec {:?} level {} from sample {} bytes",
+                    chosen_ids.compression_type,
+                    chosen_ids.compression_level,
+                    store_codec_samples.ids.len(),
+                );
+                self.compression_profile.data.ids = chosen_ids;
+            }
+
+            let chosen_headers = choose_smaller_store_codec(
+                &store_codec_samples.headers,
+                &self.compression_profile.data.headers,
+                &[CompressionType::XZ],
+                0.04,
+            );
+            if chosen_headers != self.compression_profile.data.headers {
+                log::info!(
+                    "Auto-selected headers codec {:?} level {} from sample {} bytes",
+                    chosen_headers.compression_type,
+                    chosen_headers.compression_level,
+                    store_codec_samples.headers.len(),
+                );
+                self.compression_profile.data.headers = chosen_headers;
+            }
+
+            let chosen_masking = choose_smaller_store_codec(
+                &store_codec_samples.masking,
+                &self.compression_profile.data.masking,
+                &[CompressionType::XZ],
+                0.10,
+            );
+            if chosen_masking != self.compression_profile.data.masking {
+                log::info!(
+                    "Auto-selected masking codec {:?} level {} from sample {} bytes",
+                    chosen_masking.compression_type,
+                    chosen_masking.compression_level,
+                    store_codec_samples.masking.len(),
+                );
+                self.compression_profile.data.masking = chosen_masking;
+            }
         }
 
         // NOTE: multithread this part -- maybe, now with compression logic
@@ -2045,7 +2203,13 @@ mod tests
         ))
         .expect("Unable to open converted sfasta");
 
-        assert_eq!(sfasta.compression_profile, expected_kind);
+        let effective_expected_kind = match expected_kind {
+            CompressionProfileKind::Archive => {
+                CompressionProfileKind::ArchiveDna
+            }
+            other => other,
+        };
+        assert_eq!(sfasta.compression_profile, effective_expected_kind);
         let params = sfasta
             .parameters
             .as_ref()

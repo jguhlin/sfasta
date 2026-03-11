@@ -52,7 +52,7 @@ fn decode_varint_u32(input: &[u8], cursor: &mut usize) -> Result<u32, ()>
     }
 }
 
-fn encode_mask_payload(seq: &[u8]) -> Option<Vec<u8>>
+pub(crate) fn encode_mask_payload(seq: &[u8]) -> Option<Vec<u8>>
 {
     let mut intervals = Vec::<(u32, u32)>::new();
     let mut in_run = false;

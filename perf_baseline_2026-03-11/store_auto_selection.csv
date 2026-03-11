@@ -1,0 +1,3 @@
+dataset,auto_selected_change,before_size_bytes,after_size_bytes,delta_bytes,delta_pct,before_faidx_s,after_faidx_s,before_convert_s,after_convert_s
+Vgerm.assembly.fna,"sequence:none->pack2_bit_masked;masking:ZSTD->XZ",42310541,42169020,-141521,-0.33,5.191,5.373,3.96,4.79
+uniprot_sprot.fasta,"ids:ZSTD->XZ",64972185,64919147,-53038,-0.08,19.340,19.313,64.56,88.95

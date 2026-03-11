@@ -54,7 +54,7 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 `--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
 `--archive-dna` uses the same archive geometry but applies `pack2_bit_masked` to sequence blocks before compression; it is intended for DNA references with occasional ambiguous bases.
 `--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
-`--archive` now auto-selects the DNA transform for clearly DNA-like inputs and otherwise stays on the plain archive path.
+`--archive` now auto-selects the DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `--archive-xz` stays explicit and is not auto-mutated.
 
 Preset geometry summary:
 
