@@ -176,6 +176,51 @@ impl PySfasta
         })
     }
 
+    /// Sample random windows and fetch them in parallel using worker-local readers.
+    #[pyo3(signature = (count, window_len, min_len=0, seed=0, threads=4))]
+    pub fn sample_sequence_windows_by_length_parallel(
+        &self,
+        py: Python<'_>,
+        count: usize,
+        window_len: usize,
+        min_len: usize,
+        seed: u64,
+        threads: usize,
+    ) -> PyResult<Vec<(usize, usize, usize, Option<Vec<u8>>)>>
+    {
+        let window_len = u32::try_from(window_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("window_len exceeds u32")
+        })?;
+        let min_len = u32::try_from(min_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
+        })?;
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            libsfasta::prelude::SfastaParser::sample_sequence_windows_by_length_parallel(
+                path,
+                count,
+                window_len,
+                min_len,
+                seed,
+                threads,
+            )
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|(r, seq)| {
+                        (
+                            r.ordinal as usize,
+                            r.start as usize,
+                            r.end as usize,
+                            seq,
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(map_err)
+        })
+    }
+
     /// Return just the sequence bytes for an ID.
     pub fn get_sequence(
         &self,

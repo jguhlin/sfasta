@@ -201,6 +201,16 @@ class TestSfastaBindings(unittest.TestCase):
             self.assertLessEqual(end, seqlen)
             self.assertEqual(end - start, 4)
 
+        sampled_parallel = self.file.sample_sequence_windows_by_length_parallel(
+            8, 4, min_len=8, seed=7, threads=2
+        )
+        self.assertEqual(len(sampled_parallel), 8)
+        sampled_parallel_meta = [(o, s, e) for (o, s, e, _seq) in sampled_parallel]
+        self.assertEqual(sampled_parallel_meta, sampled)
+        for ordinal, start, end, seq in sampled_parallel:
+            self.assertIsNotNone(seq)
+            self.assertEqual(len(seq), end - start)
+
     def test_multiple_list_ids_after_other_calls(self):
         # Ensure preloaded seqloc state is idempotent and repeated calls are safe.
         _ = self.file.get_sequence_record("test")

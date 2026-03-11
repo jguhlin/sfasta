@@ -2791,6 +2791,41 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    pub fn sample_sequence_windows_by_length_parallel<P>(
+        path: P,
+        count: usize,
+        window_len: u32,
+        min_len: u32,
+        seed: u64,
+        threads: usize,
+    ) -> Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>
+    where
+        P: AsRef<std::path::Path>,
+    {
+        let filename = path.as_ref().to_string_lossy().to_string();
+        let file = std::fs::File::open(&filename)
+            .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+        #[cfg(unix)]
+        nix::fcntl::posix_fadvise(
+            &file,
+            0,
+            0,
+            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        )
+        .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+
+        let in_buf = std::io::BufReader::new(file);
+        let mut sfasta =
+            SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+        let requests =
+            sfasta.sample_windows_by_length(count, window_len, min_len, seed)?;
+        let sequences = SfastaParser::get_sequence_slices_by_ordinals_parallel(
+            &filename, &requests, threads,
+        )?;
+        Ok(requests.into_iter().zip(sequences).collect())
+    }
+
     pub fn get_sequence_slices_by_ordinals_parallel<P>(
         path: P,
         requests: &[OrdinalSequenceSliceRequest],
@@ -4352,9 +4387,11 @@ mod tests
     #[test]
     fn test_ordinal_metadata_accessors()
     {
-        let mut in_buf = std::io::BufReader::new(std::io::Cursor::new(
-            b">test alpha header\nACGTACGTACGT\n>test2 beta header\nGGGTTTAAA\n".to_vec(),
-        ));
+        let source =
+            b">test alpha header\nACGTACGTACGT\n>test2 beta header\nGGGTTTAAA\n"
+                .to_vec();
+        let mut in_buf =
+            std::io::BufReader::new(std::io::Cursor::new(source.clone()));
         let mut converter = crate::conversion::Converter::default();
         converter.with_threads(1).with_index();
         let mut out_buf = converter.convert(
@@ -4407,5 +4444,28 @@ mod tests
             assert_eq!(request.end - request.start, 4);
             assert!(request.end <= len);
         }
+
+        let path =
+            std::env::temp_dir().join("sfasta_ml_sampling_roundtrip.sfasta");
+        let mut in_buf =
+            std::io::BufReader::new(std::io::Cursor::new(source.clone()));
+        let mut converter = crate::conversion::Converter::default();
+        converter.with_threads(1).with_index();
+        let out_buf = converter.convert(
+            &mut in_buf,
+            Box::new(std::io::Cursor::new(Vec::new())),
+        );
+        std::fs::write(&path, out_buf.into_inner())
+            .expect("Unable to persist temporary sfasta");
+        let sampled_parallel = SfastaParser::sample_sequence_windows_by_length_parallel(
+            &path, 4, 4, 8, 7, 2,
+        )
+        .expect("parallel sample+fetch failed");
+        assert_eq!(sampled_parallel.len(), 4);
+        for (request, sequence) in sampled_parallel {
+            let seq = sequence.expect("missing sampled sequence");
+            assert_eq!(seq.len(), (request.end - request.start) as usize);
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

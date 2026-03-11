@@ -26,6 +26,7 @@ f.sequence_len_by_index(0)  # int | None
 f.sequence_lens_by_index([0, 1, 2])  # list[int|None]
 f.eligible_indices_by_min_len(1000)  # list[int]
 f.sample_windows_by_length(1024, 512, min_len=512, seed=7)  # list[(ordinal, start, end)]
+f.sample_sequence_windows_by_length_parallel(1024, 512, min_len=512, seed=7, threads=8)
 f.get_sequence("chr1")  # bytes
 f.get_sequences(["chr1", "chr2"])  # list[bytes|None]
 f.get_sequences_parallel(["chr1", "chr2"], threads=8, async_mode=True)
