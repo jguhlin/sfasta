@@ -1,0 +1,5 @@
+dataset,variant,file_bytes,id_index_bytes,id_index_pages_bytes,id_index_metadata_bytes,entries,pages,faidx_mean_seconds
+uniprot_sprot,archive_1024_32,70937251,5185764,5161092,24672,571282,559,0.935
+uniprot_sprot,archive_4096_64,70563738,4812251,4805971,6280,571282,141,0.939
+aves_refprot,archive_1024_32,623000179,24889340,24671596,217744,5059383,4947,
+aves_refprot,archive_4096_64,621561879,23451040,23396536,54504,5059383,1237,

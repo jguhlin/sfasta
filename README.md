@@ -50,8 +50,8 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
 `--fast` is optimized for faster conversion/read throughput with smaller default blocks.
 `--small` and `--smallest` remain older size-focused presets.
-`--archive` is a size-first preset using high-level ZSTD with large blocks.
-`--archive-xz` is the same block geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
+`--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
+`--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```

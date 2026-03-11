@@ -360,6 +360,16 @@ Current built-in preset direction:
 - `fast` / `fastest`: `order=256`, `branch_factor=256`, `front_coded_restart=8`
 - `small` / `smallest` / `archive` / `archive-xz`:
   `order=1024`, `branch_factor=1024`, `front_coded_restart=32`
+
+Archive-style FASTA follow-up:
+
+- `archive` / `archive-xz` now move further to:
+  - `order=4096`
+  - `branch_factor=4096`
+  - `front_coded_restart=64`
+- This was validated on:
+  - `uniprot_sprot.fasta`
+  - `aves_refprot.fasta.gz`
 - if ID storage later becomes a real problem, front-code the ID store itself
 
 Decision taken:

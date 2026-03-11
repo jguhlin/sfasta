@@ -91,6 +91,9 @@ View a file:
 
 `sfa view MyFile.sfasta`
 
+Archive presets use larger blocks and a wider on-disk ID index to reduce
+metadata footprint on large FASTA-heavy corpora.
+
 Query a file by sequence ID:
 
 `sfa faidx MyFile.sfasta Chr1`

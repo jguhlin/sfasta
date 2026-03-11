@@ -53,6 +53,6 @@ ordinal_id_restart_interval: 64
 id_index:
   compression_type: ZSTD
   compression_level: 22
-  order: 1024
-  branch_factor: 1024
-  front_coded_restart: 32
+  order: 4096
+  branch_factor: 4096
+  front_coded_restart: 64
