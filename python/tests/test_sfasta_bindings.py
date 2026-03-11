@@ -192,6 +192,16 @@ class TestSfastaBindings(unittest.TestCase):
         eligible = self.file.eligible_indices_by_min_len(12)
         self.assertEqual(eligible[:4], [0, 1, 2, 3])
         self.assertTrue(all(i >= 0 for i in eligible))
+        eligible_with_len = self.file.eligible_index_lengths_by_min_len(12)
+        self.assertEqual(
+            eligible_with_len[:4],
+            [
+                (0, len(seq0)),
+                (1, len(seq1)),
+                (2, self.file.sequence_len_by_index(2)),
+                (3, self.file.sequence_len_by_index(3)),
+            ],
+        )
 
         sampled = self.file.sample_windows_by_length(8, 4, min_len=8, seed=7)
         self.assertEqual(len(sampled), 8)
@@ -208,6 +218,19 @@ class TestSfastaBindings(unittest.TestCase):
         sampled_parallel_meta = [(o, s, e) for (o, s, e, _seq) in sampled_parallel]
         self.assertEqual(sampled_parallel_meta, sampled)
         for ordinal, start, end, seq in sampled_parallel:
+            self.assertIsNotNone(seq)
+            self.assertEqual(len(seq), end - start)
+
+        eligible_with_len_8 = self.file.eligible_index_lengths_by_min_len(8)
+        sampled_from_pool = self.file.sample_sequence_windows_from_length_pool_parallel(
+            eligible_with_len_8, 8, 4, seed=7, threads=2
+        )
+        self.assertEqual(len(sampled_from_pool), 8)
+        sampled_from_pool_meta = [
+            (o, s, e) for (o, s, e, _seq) in sampled_from_pool
+        ]
+        self.assertEqual(sampled_from_pool_meta, sampled)
+        for ordinal, start, end, seq in sampled_from_pool:
             self.assertIsNotNone(seq)
             self.assertEqual(len(seq), end - start)
 

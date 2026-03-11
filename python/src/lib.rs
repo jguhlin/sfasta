@@ -5,8 +5,8 @@ use std::{
 };
 
 use libsfasta::prelude::{
-    OrdinalKmerGroupRequest, OrdinalSequenceSliceRequest, Sequence,
-    SequenceSliceRequest, Sfasta, SfastaParser,
+    OrdinalKmerGroupRequest, OrdinalLength, OrdinalSequenceSliceRequest,
+    Sequence, SequenceSliceRequest, Sfasta, SfastaParser,
 };
 use pyo3::prelude::*;
 
@@ -40,10 +40,12 @@ fn optional_bytes_to_vec(value: Option<Vec<u8>>) -> Option<Vec<u8>>
 
 fn normalize_range(start: usize, end: usize) -> PyResult<Range<u32>>
 {
-    let start = u32::try_from(start)
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("start exceeds u32"))?;
-    let end = u32::try_from(end)
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("end exceeds u32"))?;
+    let start = u32::try_from(start).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("start exceeds u32")
+    })?;
+    let end = u32::try_from(end).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("end exceeds u32")
+    })?;
     if end < start {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "end must be >= start",
@@ -81,7 +83,8 @@ impl PySfasta
         Ok(sfasta.sequence_count())
     }
 
-    /// Return the sequence length for a 0-based ordinal without fetching IDs.
+    /// Return the sequence length for a 0-based ordinal without
+    /// fetching IDs.
     pub fn sequence_len_by_index(
         &self,
         py: Python<'_>,
@@ -97,7 +100,8 @@ impl PySfasta
         })
     }
 
-    /// Return sequence lengths for many 0-based ordinals without fetching IDs.
+    /// Return sequence lengths for many 0-based ordinals without
+    /// fetching IDs.
     pub fn sequence_lens_by_index(
         &self,
         py: Python<'_>,
@@ -134,12 +138,42 @@ impl PySfasta
             let mut sfasta = self.inner.sfasta.lock().unwrap();
             sfasta
                 .eligible_ordinals_by_min_len(min_len)
-                .map(|ordinals| ordinals.into_iter().map(|x| x as usize).collect())
+                .map(|ordinals| {
+                    ordinals.into_iter().map(|x| x as usize).collect()
+                })
                 .map_err(map_err)
         })
     }
 
-    /// Sample random `(ordinal, start, end)` windows using only length metadata.
+    /// Return `(ordinal, len)` pairs whose sequence length is at
+    /// least `min_len`.
+    pub fn eligible_index_lengths_by_min_len(
+        &self,
+        py: Python<'_>,
+        min_len: usize,
+    ) -> PyResult<Vec<(usize, usize)>>
+    {
+        let min_len = u32::try_from(min_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
+        })?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta
+                .eligible_ordinal_lengths_by_min_len(min_len)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            (entry.ordinal as usize, entry.len as usize)
+                        })
+                        .collect()
+                })
+                .map_err(map_err)
+        })
+    }
+
+    /// Sample random `(ordinal, start, end)` windows using only
+    /// length metadata.
     #[pyo3(signature = (count, window_len, min_len=0, seed=0))]
     pub fn sample_windows_by_length(
         &self,
@@ -176,7 +210,8 @@ impl PySfasta
         })
     }
 
-    /// Sample random windows and fetch them in parallel using worker-local readers.
+    /// Sample random windows and fetch them in parallel using
+    /// worker-local readers.
     #[pyo3(signature = (count, window_len, min_len=0, seed=0, threads=4))]
     pub fn sample_sequence_windows_by_length_parallel(
         &self,
@@ -221,6 +256,66 @@ impl PySfasta
         })
     }
 
+    /// Sample windows from a precomputed `(ordinal, len)` pool and
+    /// fetch in parallel.
+    #[pyo3(signature = (eligible, count, window_len, seed=0, threads=4))]
+    pub fn sample_sequence_windows_from_length_pool_parallel(
+        &self,
+        py: Python<'_>,
+        eligible: Vec<(usize, usize)>,
+        count: usize,
+        window_len: usize,
+        seed: u64,
+        threads: usize,
+    ) -> PyResult<Vec<(usize, usize, usize, Option<Vec<u8>>)>>
+    {
+        let window_len = u32::try_from(window_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("window_len exceeds u32")
+        })?;
+        let eligible = eligible
+            .into_iter()
+            .map(|(ordinal, len)| {
+                Ok(OrdinalLength {
+                    ordinal: u32::try_from(ordinal).map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "ordinal exceeds u32",
+                        )
+                    })?,
+                    len: u32::try_from(len).map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "length exceeds u32",
+                        )
+                    })?,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            libsfasta::prelude::SfastaParser::sample_sequence_windows_from_eligible_lengths_parallel(
+                path,
+                &eligible,
+                count,
+                window_len,
+                seed,
+                threads,
+            )
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|(r, seq)| {
+                        (
+                            r.ordinal as usize,
+                            r.start as usize,
+                            r.end as usize,
+                            seq,
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(map_err)
+        })
+    }
+
     /// Return just the sequence bytes for an ID.
     pub fn get_sequence(
         &self,
@@ -237,7 +332,8 @@ impl PySfasta
         })
     }
 
-    /// Return sequence bytes for a batch of IDs with one Rust-side lookup pass.
+    /// Return sequence bytes for a batch of IDs with one Rust-side
+    /// lookup pass.
     pub fn get_sequences(
         &self,
         py: Python<'_>,
@@ -251,7 +347,8 @@ impl PySfasta
         })
     }
 
-    /// Return sequence bytes for a batch of IDs using per-thread readers.
+    /// Return sequence bytes for a batch of IDs using per-thread
+    /// readers.
     #[pyo3(signature = (ids, threads=4, async_mode=false))]
     pub fn get_sequences_parallel(
         &self,
@@ -322,11 +419,14 @@ impl PySfasta
                 })
                 .collect::<Vec<_>>();
             let mut sfasta = self.inner.sfasta.lock().unwrap();
-            sfasta.get_sequence_slices_by_ids(&borrowed).map_err(map_err)
+            sfasta
+                .get_sequence_slices_by_ids(&borrowed)
+                .map_err(map_err)
         })
     }
 
-    /// Return many sequence slices `(id, start, end)` using per-thread readers.
+    /// Return many sequence slices `(id, start, end)` using
+    /// per-thread readers.
     #[pyo3(signature = (requests, threads=4, async_mode=false))]
     pub fn get_sequence_slices_parallel(
         &self,
@@ -361,7 +461,8 @@ impl PySfasta
         })
     }
 
-    /// Return many sequence slices `(ordinal, start, end)` without ID lookups.
+    /// Return many sequence slices `(ordinal, start, end)` without ID
+    /// lookups.
     pub fn get_sequence_slices_by_index(
         &self,
         py: Python<'_>,
@@ -371,9 +472,7 @@ impl PySfasta
         let mut normalized = Vec::with_capacity(requests.len());
         for (ordinal, start, end) in requests {
             let ordinal = u32::try_from(ordinal).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "ordinal exceeds u32",
-                )
+                pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
             })?;
             let range = normalize_range(start, end)?;
             normalized.push(OrdinalSequenceSliceRequest {
@@ -390,7 +489,8 @@ impl PySfasta
         })
     }
 
-    /// Return one sequence window by 0-based ordinal without ID lookup.
+    /// Return one sequence window by 0-based ordinal without ID
+    /// lookup.
     pub fn get_sequence_window_by_index(
         &self,
         py: Python<'_>,
@@ -411,7 +511,8 @@ impl PySfasta
         })
     }
 
-    /// Return many sequence slices `(ordinal, start, end)` using per-thread readers.
+    /// Return many sequence slices `(ordinal, start, end)` using
+    /// per-thread readers.
     #[pyo3(signature = (requests, threads=4))]
     pub fn get_sequence_slices_by_index_parallel(
         &self,
@@ -423,9 +524,7 @@ impl PySfasta
         let mut normalized = Vec::with_capacity(requests.len());
         for (ordinal, start, end) in requests {
             let ordinal = u32::try_from(ordinal).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "ordinal exceeds u32",
-                )
+                pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
             })?;
             let range = normalize_range(start, end)?;
             normalized.push(OrdinalSequenceSliceRequest {
@@ -445,7 +544,8 @@ impl PySfasta
         })
     }
 
-    /// Return many fixed-width windows from one ordinal using one SeqLoc lookup.
+    /// Return many fixed-width windows from one ordinal using one
+    /// SeqLoc lookup.
     pub fn get_kmers_by_index(
         &self,
         py: Python<'_>,
@@ -461,14 +561,13 @@ impl PySfasta
             .into_iter()
             .map(|start| {
                 u32::try_from(start).map_err(|_| {
-                    pyo3::exceptions::PyValueError::new_err(
-                        "start exceeds u32",
-                    )
+                    pyo3::exceptions::PyValueError::new_err("start exceeds u32")
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let k = u32::try_from(k)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("k exceeds u32"))?;
+        let k = u32::try_from(k).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("k exceeds u32")
+        })?;
 
         py.detach(|| {
             let mut sfasta = self.inner.sfasta.lock().unwrap();
@@ -497,9 +596,7 @@ impl PySfasta
         let mut normalized = Vec::with_capacity(requests.len());
         for (ordinal, starts, k) in requests {
             let ordinal = u32::try_from(ordinal).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "ordinal exceeds u32",
-                )
+                pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
             })?;
             let starts = starts
                 .into_iter()
@@ -573,7 +670,8 @@ impl PySfasta
     {
         py.detach(|| {
             let mut sfasta = self.inner.sfasta.lock().unwrap();
-            let sequence = sfasta.get_sequence_by_index(idx).map_err(map_err)?;
+            let sequence =
+                sfasta.get_sequence_by_index(idx).map_err(map_err)?;
             Ok(sequence.map(|seq| {
                 (
                     optional_bytes_to_vec(seq.id),
@@ -595,11 +693,7 @@ impl PySfasta
             let total = sfasta.len();
             let mut ids = Vec::with_capacity(total);
             for i in 0..total {
-                ids.push(
-                    sfasta
-                        .get_id_by_ordinal(i as u32)
-                        .map_err(map_err)?,
-                );
+                ids.push(sfasta.get_id_by_ordinal(i as u32).map_err(map_err)?);
             }
             Ok(ids)
         })

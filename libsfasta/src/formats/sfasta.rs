@@ -4,6 +4,7 @@
 //! including iterators to iterate over contained sequences.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex, RwLock},
@@ -122,6 +123,13 @@ pub struct OrdinalKmerGroupRequest
     pub ordinal: u32,
     pub starts: Vec<u32>,
     pub k: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrdinalLength
+{
+    pub ordinal: u32,
+    pub len: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1493,9 +1501,8 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(vec![Some(Vec::new()); starts.len()]);
         }
 
-        let sequence = self
-            .sequence_bytes_from_seqloc(seqloc)?
-            .unwrap_or_default();
+        let sequence =
+            self.sequence_bytes_from_seqloc(seqloc)?.unwrap_or_default();
         let seq_len = sequence.len() as u32;
         let mut out = Vec::with_capacity(starts.len());
         for &start in starts {
@@ -1507,9 +1514,7 @@ impl<'sfa> Sfasta<'sfa>
                 out.push(None);
                 continue;
             }
-            out.push(Some(
-                sequence[start as usize..end as usize].to_vec(),
-            ));
+            out.push(Some(sequence[start as usize..end as usize].to_vec()));
         }
         Ok(out)
     }
@@ -1696,7 +1701,8 @@ impl<'sfa> Sfasta<'sfa>
     {
         let mut out = Vec::with_capacity(requests.len());
         for request in requests {
-            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)? else {
+            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)?
+            else {
                 out.push(None);
                 continue;
             };
@@ -1716,7 +1722,8 @@ impl<'sfa> Sfasta<'sfa>
     {
         let mut out = Vec::with_capacity(requests.len());
         for request in requests {
-            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)? else {
+            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)?
+            else {
                 out.push(vec![None; request.starts.len()]);
                 continue;
             };
@@ -1747,15 +1754,37 @@ impl<'sfa> Sfasta<'sfa>
         min_len: u32,
     ) -> Result<Vec<u32>, &'static str>
     {
-        let total = self.sequence_count();
+        Ok(self
+            .eligible_ordinal_lengths_by_min_len(min_len)?
+            .into_iter()
+            .map(|entry| entry.ordinal)
+            .collect())
+    }
+
+    pub fn eligible_ordinal_lengths_by_min_len(
+        &mut self,
+        min_len: u32,
+    ) -> Result<Vec<OrdinalLength>, &'static str>
+    {
+        self.get_seqlocs()?;
+
+        let preloaded = &self
+            .seqlocs
+            .as_ref()
+            .ok_or("Missing seqlocs store")?
+            .preloaded_data;
+
         let mut out = Vec::new();
-        for ordinal in 0..total {
-            let ordinal_u32 =
-                u32::try_from(ordinal).map_err(|_| "ordinal exceeds u32")?;
-            if let Some(len) = self.sequence_len_by_ordinal(ordinal_u32)? {
-                if len >= min_len as usize {
-                    out.push(ordinal_u32);
-                }
+        out.reserve(preloaded.len().min(1024));
+        for (ordinal, seqloc) in preloaded.iter().enumerate() {
+            let len = self.seqloc_len(seqloc) as u32;
+            if len >= min_len {
+                out.push(OrdinalLength {
+                    ordinal: ordinal
+                        .try_into()
+                        .map_err(|_| "ordinal exceeds u32")?,
+                    len,
+                });
             }
         }
         Ok(out)
@@ -1770,33 +1799,9 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
     {
         let required_len = window_len.max(min_len);
-        let eligible = self.eligible_ordinals_by_min_len(required_len)?;
-        if eligible.is_empty() || count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut rng = ChaCha20Rng::seed_from_u64(seed);
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let ordinal = *eligible
-                .choose(&mut rng)
-                .ok_or("no eligible ordinals available")?;
-            let len = self
-                .sequence_len_by_ordinal(ordinal)?
-                .ok_or("eligible ordinal missing length")? as u32;
-            let max_start = len.saturating_sub(window_len);
-            let start = if max_start == 0 {
-                0
-            } else {
-                rng.random_range(0..=max_start)
-            };
-            out.push(OrdinalSequenceSliceRequest {
-                ordinal,
-                start,
-                end: start.saturating_add(window_len),
-            });
-        }
-        Ok(out)
+        let eligible =
+            self.eligible_ordinal_lengths_by_min_len(required_len)?;
+        sample_windows_from_eligible_lengths(&eligible, count, window_len, seed)
     }
 
     pub fn get_sequence_by_index(
@@ -2371,12 +2376,16 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     // Get length from SeqLoc (only for sequence)
-    pub fn seqloc_len(&mut self, seqloc: &SeqLoc) -> usize
+    pub fn seqloc_len(&self, seqloc: &SeqLoc) -> usize
     {
         if seqloc.has_fixed_sequence() {
             seqloc.fixed_sequence_len as usize
         } else {
-            seqloc.get_sequence().iter().map(|loc| loc.len as usize).sum()
+            seqloc
+                .get_sequence()
+                .iter()
+                .map(|loc| loc.len as usize)
+                .sum()
         }
     }
 
@@ -2818,8 +2827,35 @@ impl<'sfa> SfastaParser<'sfa>
         let in_buf = std::io::BufReader::new(file);
         let mut sfasta =
             SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
-        let requests =
-            sfasta.sample_windows_by_length(count, window_len, min_len, seed)?;
+        let required_len = window_len.max(min_len);
+        let eligible =
+            sfasta.eligible_ordinal_lengths_by_min_len(required_len)?;
+        let requests = sample_windows_from_eligible_lengths(
+            &eligible, count, window_len, seed,
+        )
+        .map_err(|why| why.to_string())?;
+        let sequences = SfastaParser::get_sequence_slices_by_ordinals_parallel(
+            &filename, &requests, threads,
+        )?;
+        Ok(requests.into_iter().zip(sequences).collect())
+    }
+
+    pub fn sample_sequence_windows_from_eligible_lengths_parallel<P>(
+        path: P,
+        eligible: &[OrdinalLength],
+        count: usize,
+        window_len: u32,
+        seed: u64,
+        threads: usize,
+    ) -> Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>
+    where
+        P: AsRef<std::path::Path>,
+    {
+        let filename = path.as_ref().to_string_lossy().to_string();
+        let requests = sample_windows_from_eligible_lengths(
+            eligible, count, window_len, seed,
+        )
+        .map_err(|why| why.to_string())?;
         let sequences = SfastaParser::get_sequence_slices_by_ordinals_parallel(
             &filename, &requests, threads,
         )?;
@@ -2840,20 +2876,13 @@ impl<'sfa> SfastaParser<'sfa>
 
         let requested_threads = if threads == 0 { 1 } else { threads };
         let filename = path.as_ref().to_string_lossy().to_string();
-        let indexed = requests
-            .iter()
-            .copied()
-            .enumerate()
-            .collect::<Vec<_>>();
+        let indexed = requests.iter().copied().enumerate().collect::<Vec<_>>();
 
         let all_results = if requested_threads == 1 {
             sfasta_ordinal_slice_worker(filename, indexed)?
         } else {
-            let mut chunks = vec![Vec::new(); requested_threads];
-            for (chunk_idx, item) in indexed.into_iter().enumerate() {
-                let target = chunk_idx % requested_threads;
-                chunks[target].push(item);
-            }
+            let chunks =
+                partition_ordinal_slice_requests(indexed, requested_threads);
 
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
@@ -2955,11 +2984,7 @@ impl<'sfa> SfastaParser<'sfa>
 
         let requested_threads = if threads == 0 { 1 } else { threads };
         let filename = path.as_ref().to_string_lossy().to_string();
-        let indexed = requests
-            .iter()
-            .cloned()
-            .enumerate()
-            .collect::<Vec<_>>();
+        let indexed = requests.iter().cloned().enumerate().collect::<Vec<_>>();
 
         let all_results = if requested_threads == 1 {
             sfasta_ordinal_kmer_group_worker(filename, indexed)?
@@ -3242,7 +3267,7 @@ fn sfasta_id_worker_lookup_bytes(
 
 fn sfasta_ordinal_slice_worker(
     filename: String,
-    requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
+    mut requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
 ) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
 {
     if requests.is_empty() {
@@ -3264,19 +3289,101 @@ fn sfasta_ordinal_slice_worker(
     let in_buf = std::io::BufReader::new(file);
     let mut sfasta =
         SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
-    let slice_requests = requests
-        .iter()
-        .map(|(_, request)| *request)
-        .collect::<Vec<_>>();
-    let sequences = sfasta
-        .get_sequence_slices_by_ordinals(&slice_requests)
-        .map_err(|why| why.to_string())?;
+    requests.sort_by_key(|(idx, request)| {
+        (request.ordinal, request.start, request.end, *idx)
+    });
 
-    Ok(requests
-        .into_iter()
-        .zip(sequences.into_iter())
-        .map(|((idx, _), sequence)| (idx, sequence))
-        .collect())
+    let mut cached_ordinal = None;
+    let mut cached_seqloc = None;
+    let mut out = Vec::with_capacity(requests.len());
+
+    for (idx, request) in requests {
+        if cached_ordinal != Some(request.ordinal) {
+            cached_ordinal = Some(request.ordinal);
+            cached_seqloc = sfasta
+                .get_seqloc(request.ordinal as usize)
+                .map_err(|why| why.to_string())?;
+        }
+
+        let sequence = match cached_seqloc.as_ref() {
+            Some(seqloc) => sfasta
+                .sequence_slice_bytes_from_seqloc(
+                    seqloc,
+                    request.start,
+                    request.end,
+                )
+                .map_err(|why| why.to_string())?,
+            None => None,
+        };
+        out.push((idx, sequence));
+    }
+
+    Ok(out)
+}
+
+fn sample_windows_from_eligible_lengths(
+    eligible: &[OrdinalLength],
+    count: usize,
+    window_len: u32,
+    seed: u64,
+) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
+{
+    if eligible.is_empty() || count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut rng = ChaCha20Rng::seed_from_u64(seed);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entry = eligible
+            .choose(&mut rng)
+            .ok_or("no eligible ordinals available")?;
+        let max_start = entry.len.saturating_sub(window_len);
+        let start = if max_start == 0 {
+            0
+        } else {
+            rng.random_range(0..=max_start)
+        };
+        out.push(OrdinalSequenceSliceRequest {
+            ordinal: entry.ordinal,
+            start,
+            end: start.saturating_add(window_len),
+        });
+    }
+    Ok(out)
+}
+
+fn partition_ordinal_slice_requests(
+    requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
+    threads: usize,
+) -> Vec<Vec<(usize, OrdinalSequenceSliceRequest)>>
+{
+    let mut groups: HashMap<u32, Vec<(usize, OrdinalSequenceSliceRequest)>> =
+        HashMap::new();
+    for (idx, request) in requests {
+        groups
+            .entry(request.ordinal)
+            .or_default()
+            .push((idx, request));
+    }
+
+    let mut grouped = groups.into_values().collect::<Vec<_>>();
+    grouped.sort_by_key(|group| Reverse(group.len()));
+
+    let mut chunks = vec![Vec::new(); threads];
+    let mut loads = vec![0usize; threads];
+    for mut group in grouped {
+        let target = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, load)| **load)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        loads[target] += group.len();
+        chunks[target].append(&mut group);
+    }
+
+    chunks
 }
 
 fn sfasta_id_slice_worker(
@@ -3359,15 +3466,18 @@ fn sfasta_id_slice_worker(
         )
         .map_err(|why| why.to_string())?
     } else {
-        sfasta.lookup_ordinals(&borrowed).map_err(|why| why.to_string())?
+        sfasta
+            .lookup_ordinals(&borrowed)
+            .map_err(|why| why.to_string())?
     };
 
     let mut sequences = Vec::with_capacity(requests.len());
     for ((_, (_, start, end)), maybe_ordinal) in requests.iter().zip(ordinals) {
         match maybe_ordinal {
             Some(ordinal) => {
-                let Some(seqloc) =
-                    sfasta.get_seqloc(ordinal as usize).map_err(|why| why.to_string())?
+                let Some(seqloc) = sfasta
+                    .get_seqloc(ordinal as usize)
+                    .map_err(|why| why.to_string())?
                 else {
                     sequences.push(None);
                     continue;
@@ -4394,10 +4504,8 @@ mod tests
             std::io::BufReader::new(std::io::Cursor::new(source.clone()));
         let mut converter = crate::conversion::Converter::default();
         converter.with_threads(1).with_index();
-        let mut out_buf = converter.convert(
-            &mut in_buf,
-            Box::new(std::io::Cursor::new(Vec::new())),
-        );
+        let mut out_buf = converter
+            .convert(&mut in_buf, Box::new(std::io::Cursor::new(Vec::new())));
         out_buf
             .seek(std::io::SeekFrom::Start(0))
             .expect("Unable to rewind converted buffer");
@@ -4451,16 +4559,15 @@ mod tests
             std::io::BufReader::new(std::io::Cursor::new(source.clone()));
         let mut converter = crate::conversion::Converter::default();
         converter.with_threads(1).with_index();
-        let out_buf = converter.convert(
-            &mut in_buf,
-            Box::new(std::io::Cursor::new(Vec::new())),
-        );
+        let out_buf = converter
+            .convert(&mut in_buf, Box::new(std::io::Cursor::new(Vec::new())));
         std::fs::write(&path, out_buf.into_inner())
             .expect("Unable to persist temporary sfasta");
-        let sampled_parallel = SfastaParser::sample_sequence_windows_by_length_parallel(
-            &path, 4, 4, 8, 7, 2,
-        )
-        .expect("parallel sample+fetch failed");
+        let sampled_parallel =
+            SfastaParser::sample_sequence_windows_by_length_parallel(
+                &path, 4, 4, 8, 7, 2,
+            )
+            .expect("parallel sample+fetch failed");
         assert_eq!(sampled_parallel.len(), 4);
         for (request, sequence) in sampled_parallel {
             let seq = sequence.expect("missing sampled sequence");
