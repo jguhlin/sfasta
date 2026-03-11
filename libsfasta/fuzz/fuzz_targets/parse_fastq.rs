@@ -1,11 +1,14 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 extern crate libsfasta;
+use needletail::parse_fastx_reader;
 
 fuzz_target!(|data: &[u8]| {
     let mut buf = std::io::BufReader::new(data);
-    let mut fastq = libsfasta::prelude::Fastq::from_buffer(&mut buf);
-    while let Some(Ok(_)) = fastq.next() {
-        true;
+    let Ok(mut reader) = parse_fastx_reader(&mut buf) else {
+        return;
+    };
+    while let Some(record) = reader.next() {
+        let _ = record;
     }
 });

@@ -1337,18 +1337,19 @@ impl CompressionConfig
                 Ok(output)
             }
             CompressionType::BZIP2 => {
-                let mut compressor = bzip2::Compress::new(
+                let mut output = Vec::with_capacity(transformed.len());
+                let mut compressor = bzip2::write::BzEncoder::new(
+                    &mut output,
                     bzip2::Compression::new(self.compression_level as u32),
-                    0,
                 );
-
-                let mut output = Vec::with_capacity(transformed.len() * 8);
-
                 compressor
-                    .compress(&transformed, &mut output, bzip2::Action::Finish)
-                    .unwrap();
-                output.shrink_to_fit();
-
+                    .write_all(&transformed)
+                    .map_err(|err| {
+                        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+                    })?;
+                compressor.finish().map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+                })?;
                 Ok(output)
             }
             #[cfg(feature = "openzl")]
@@ -1416,9 +1417,11 @@ impl CompressionConfig
                 Ok(output)
             }
             CompressionType::BZIP2 => {
-                let mut decompressor = bzip2::Decompress::new(false);
                 let mut output = Vec::with_capacity(bytes.len() * 8);
-                decompressor.decompress(bytes, &mut output).unwrap();
+                let mut decompressor = bzip2::read::BzDecoder::new(bytes);
+                decompressor.read_to_end(&mut output).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+                })?;
                 Ok(output)
             }
             #[cfg(feature = "openzl")]
