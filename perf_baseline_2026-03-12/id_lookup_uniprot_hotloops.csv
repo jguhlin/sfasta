@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+python /tmp/bench_id_lookup.py /tmp/store_auto_cmp/uniprot_new.sfasta /tmp/store_auto_cmp/uniprot_ids.txt 1000 4 serial,0.02804214,0.0023399886987964923,0.0270075626,0.019909499999999997,0.008088479999999999,0.026851445600000003,0.0322239636
+python /tmp/bench_id_lookup.py /tmp/store_auto_cmp/uniprot_new.sfasta /tmp/store_auto_cmp/uniprot_ids.txt 1000 4 parallel,0.0291934614,0.00012914106819172645,0.029200625600000002,0.023231899999999996,0.01073568,0.0290356316,0.029321874600000002

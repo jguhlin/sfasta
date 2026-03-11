@@ -28,6 +28,7 @@ enum IdIndexStorage
         root_page: u64,
         entries: usize,
         pages: Vec<IdIndexPageIndex>,
+        page_ids_contiguous: bool,
     },
 }
 
@@ -919,7 +920,10 @@ impl IdIndex
         }
 
         let IdIndexStorage::OnDisk {
-            root_page, pages, ..
+            root_page,
+            pages,
+            page_ids_contiguous,
+            ..
         } = &self.storage
         else {
             return keys
@@ -945,16 +949,15 @@ impl IdIndex
                 match state {
                     crate::libcompression::SearchState::NeedPage(page_id) => {
                         if let Some(frame) = cached_frames.get(&page_id) {
-                            state = cursor.resume(frame.clone());
+                            state = cursor.resume_ref(frame);
                             continue;
                         }
 
-                        let Some(page_meta) = pages
-                            .binary_search_by_key(&page_id, |entry| {
-                                entry.page_id
-                            })
-                            .ok()
-                            .and_then(|idx| pages.get(idx))
+                        let Some(page_meta) = Self::page_meta_by_id(
+                            pages,
+                            *page_ids_contiguous,
+                            page_id,
+                        )
                         else {
                             state =
                                 crate::libcompression::SearchState::NotFound;
@@ -1020,8 +1023,12 @@ impl IdIndex
                                 crate::libcompression::SearchState::NotFound;
                             continue;
                         };
-                        cached_frames.insert(page_id, frame.clone());
-                        state = cursor.resume(frame);
+                        cached_frames.insert(page_id, frame);
+                        state = cursor.resume_ref(
+                            cached_frames
+                                .get(&page_id)
+                                .expect("cached frame inserted"),
+                        );
                     }
                     crate::libcompression::SearchState::Found(_) => {
                         break;
@@ -1077,7 +1084,10 @@ impl IdIndex
         }
 
         let IdIndexStorage::OnDisk {
-            root_page, pages, ..
+            root_page,
+            pages,
+            page_ids_contiguous,
+            ..
         } = &self.storage
         else {
             return keys
@@ -1103,16 +1113,15 @@ impl IdIndex
                 match state {
                     crate::libcompression::SearchState::NeedPage(page_id) => {
                         if let Some(frame) = cached_frames.get(&page_id) {
-                            state = cursor.resume(frame.clone());
+                            state = cursor.resume_ref(frame);
                             continue;
                         }
 
-                        let Some(page_meta) = pages
-                            .binary_search_by_key(&page_id, |entry| {
-                                entry.page_id
-                            })
-                            .ok()
-                            .and_then(|idx| pages.get(idx))
+                        let Some(page_meta) = Self::page_meta_by_id(
+                            pages,
+                            *page_ids_contiguous,
+                            page_id,
+                        )
                         else {
                             state =
                                 crate::libcompression::SearchState::NotFound;
@@ -1176,8 +1185,12 @@ impl IdIndex
                                 crate::libcompression::SearchState::NotFound;
                             continue;
                         };
-                        cached_frames.insert(page_id, frame.clone());
-                        state = cursor.resume(frame);
+                        cached_frames.insert(page_id, frame);
+                        state = cursor.resume_ref(
+                            cached_frames
+                                .get(&page_id)
+                                .expect("cached frame inserted"),
+                        );
                     }
                     crate::libcompression::SearchState::Found(_) => {
                         break;
@@ -1221,6 +1234,26 @@ impl IdIndex
             );
         }
         crate::libcompression::SearchFrame::from_internal_page(page_id, bytes)
+    }
+
+    #[inline]
+    fn page_meta_by_id<'a>(
+        pages: &'a [IdIndexPageIndex],
+        page_ids_contiguous: bool,
+        page_id: u64,
+    ) -> Option<&'a IdIndexPageIndex>
+    {
+        if page_ids_contiguous {
+            let idx = usize::try_from(page_id).ok()?;
+            let page = pages.get(idx)?;
+            if page.page_id == page_id {
+                return Some(page);
+            }
+        }
+
+        pages.binary_search_by_key(&page_id, |entry| entry.page_id)
+            .ok()
+            .and_then(|idx| pages.get(idx))
     }
 
     fn write_sorted_pairs_bplus<I, W>(
@@ -1359,6 +1392,7 @@ impl IdIndex
                     root_page: meta.root_page,
                     entries: meta.entries,
                     pages: page_index,
+                    page_ids_contiguous: meta.page_ids_contiguous,
                 },
             });
         }

@@ -240,11 +240,16 @@ pub fn find_front_coded_string_u32_value(
         );
     }
 
-    let decoder =
-        FrontCodedStringU32PageDecoder::with_count(body, count as u32);
-    for item in decoder {
-        let (key, value) = item?;
-        match key.as_bytes().cmp(target) {
+    let mut prev = Vec::new();
+    let mut body_cursor = 0usize;
+    for idx in 0..count {
+        let value = decode_front_coded_entry_in_place(
+            body,
+            &mut body_cursor,
+            idx == 0,
+            &mut prev,
+        )?;
+        match prev.as_slice().cmp(target) {
             Ordering::Equal => return Ok(Some(value)),
             Ordering::Greater => return Ok(None),
             Ordering::Less => {}
@@ -427,14 +432,13 @@ fn find_with_restart_points(
             break;
         }
 
-        let (key, next_value, next_offset) = decode_front_coded_entry(
+        let next_value = decode_front_coded_entry_in_place(
             bytes,
-            cursor_local,
+            &mut cursor_local,
             read_first,
             &mut prev,
         )?;
-        cursor_local = next_offset;
-        match key.as_slice().cmp(target) {
+        match prev.as_slice().cmp(target) {
             Ordering::Equal => {
                 value = Some(next_value);
                 break;
@@ -451,16 +455,15 @@ fn find_with_restart_points(
     Ok(value)
 }
 
-fn decode_front_coded_entry(
+fn decode_front_coded_entry_in_place(
     bytes: &[u8],
-    offset: usize,
+    cursor: &mut usize,
     is_first: bool,
     prev_key: &mut Vec<u8>,
-) -> io::Result<(Vec<u8>, u32, usize)>
+) -> io::Result<u32>
 {
-    let mut cursor = offset;
-    let key = if is_first {
-        let key_len = read_u16(&mut cursor, bytes).ok_or_else(|| {
+    if is_first {
+        let key_len = read_u16(cursor, bytes).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "front-coded restart entry missing first key length",
@@ -468,25 +471,25 @@ fn decode_front_coded_entry(
         })?;
         let key_len = usize::from(key_len);
         let key_bytes = bytes
-            .get(cursor..cursor.saturating_add(key_len))
+            .get(*cursor..cursor.saturating_add(key_len))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "front-coded restart entry missing first key bytes",
                 )
             })?;
-        cursor = cursor.saturating_add(key_len);
-        let mut key = Vec::with_capacity(key_len);
-        key.extend_from_slice(key_bytes);
-        key
+        prev_key.clear();
+        prev_key.reserve(key_len);
+        prev_key.extend_from_slice(key_bytes);
+        *cursor = cursor.saturating_add(key_len);
     } else {
-        let prefix_len = read_u16(&mut cursor, bytes).ok_or_else(|| {
+        let prefix_len = read_u16(cursor, bytes).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "front-coded restart entry missing prefix length",
             )
         })?;
-        let suffix_len = read_u16(&mut cursor, bytes).ok_or_else(|| {
+        let suffix_len = read_u16(cursor, bytes).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "front-coded restart entry missing suffix length",
@@ -503,26 +506,24 @@ fn decode_front_coded_entry(
         }
 
         let suffix = bytes
-            .get(cursor..cursor.saturating_add(suffix_len))
+            .get(*cursor..cursor.saturating_add(suffix_len))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "front-coded restart entry missing suffix bytes",
                 )
             })?;
-        cursor = cursor.saturating_add(suffix_len);
-        let mut key = prev_key[..prefix_len].to_vec();
-        key.extend_from_slice(suffix);
-        key
-    };
-    let value = read_u32(&mut cursor, bytes).ok_or_else(|| {
+        *cursor = cursor.saturating_add(suffix_len);
+        prev_key.truncate(prefix_len);
+        prev_key.extend_from_slice(suffix);
+    }
+    let value = read_u32(cursor, bytes).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "front-coded entry missing value",
         )
     })?;
-    *prev_key = key.clone();
-    Ok((key, value, cursor))
+    Ok(value)
 }
 
 pub fn encode_front_coded_string_u32<I, K>(entries: I) -> io::Result<Vec<u8>>

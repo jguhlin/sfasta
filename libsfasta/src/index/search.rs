@@ -319,6 +319,14 @@ impl<K, V> SearchCursor<K, V>
         K: Ord,
         V: Clone,
     {
+        self.resume_ref(&frame)
+    }
+
+    pub fn resume_ref(&mut self, frame: &SearchFrame<K, V>) -> SearchState<V>
+    where
+        K: Ord,
+        V: Clone,
+    {
         if !self.active {
             return SearchState::Error("search not started");
         }
