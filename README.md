@@ -297,6 +297,52 @@ Those directories contain the current markdown/CSV outputs for thread scaling,
 archive preset comparisons, metadata-size analysis, and ML random-window
 retrieval.
 
+### Current Summary
+
+These are current reference numbers from `perf_baseline_2026-03-12/`.
+
+#### UniProt Size
+
+| Format | Size |
+| --- | ---: |
+| raw FASTA | `284,812,502` bytes |
+| `sfasta` default | `81,704,845` bytes |
+| `sfasta --archive` | `69,663,360` bytes |
+| `bgzip` | `95,854,091` bytes |
+| `bgzip` + `.fai` | `119,070,905` bytes |
+| `zstd` | `78,660,457` bytes |
+
+Practical comparison:
+
+- `sfasta` default is smaller than `bgzip`, with the index included in the file.
+- `sfasta --archive` is smaller than both `bgzip + .fai` and plain `zstd` on this corpus.
+
+#### UniProt Random Access
+
+200 ID lookups, 5 `hyperfine` runs:
+
+| Command | Mean |
+| --- | ---: |
+| `sfa faidx ... --ids-file ...` | `355.2 ms` |
+| `samtools faidx ...` | `446.5 ms` |
+
+Practical comparison:
+
+- `sfa faidx` was about `1.26x` faster than `samtools faidx` in this run.
+
+#### Conversion Time
+
+16-thread conversion:
+
+| Command | Real Time |
+| --- | ---: |
+| `sfa convert` (UniProt, default) | `2.30 s` |
+| `sfa convert --archive` (UniProt) | `56.62 s` |
+| `sfa convert --archive-dna` (Vgerm) | `3.87 s` |
+
+The full recorded outputs, store breakdowns, and CSVs are in
+`perf_baseline_2026-03-12/readme_refresh.md`.
+
 # Fuzzing
 
 The `libsfasta` crate includes `cargo-fuzz` targets under `libsfasta/fuzz/`.
