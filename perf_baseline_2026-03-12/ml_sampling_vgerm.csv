@@ -1,0 +1,5 @@
+command,mean,stddev,median,user,system,min,max
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode full_slice --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,14.915504927126667,0.1745320380659144,15.00908700646,13.066228493333334,1.8465384800000002,14.71413954246,15.02328823246
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode serial_windows --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,11.790554613793333,0.02610644610073624,11.780848218460001,11.173711160000002,0.61471748,11.77069170446,11.82012391846
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode parallel_windows --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,3.165646586793333,0.0623338524884892,3.19791190546,12.365097826666664,2.178859146666667,3.09379390346,3.20523395146
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode parallel_sample_fetch --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,3.1670300511266674,0.02326098442265062,3.15876672146,12.348705826666666,2.2135508133333333,3.14902890246,3.19329452946
