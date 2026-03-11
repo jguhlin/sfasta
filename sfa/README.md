@@ -87,6 +87,7 @@ Preset geometry summary:
 | `archive` / `archive-dna` / `archive-xz` | `1024 / 64` | `4096 / 4096 / 64` |
 
 `archive-dna` uses the same archive geometry as `archive`, but applies the `pack2_bit_masked` sequence transform before compression. It is intended for DNA references with mostly `A/C/G/T` sequence and sparse ambiguous bases such as `N`.
+`archive` now auto-selects that DNA transform for clearly DNA-like inputs and otherwise stays on the plain archive path.
 
 Paged `seqlocs` and ordinal-ID stores also support named geometry modes:
 

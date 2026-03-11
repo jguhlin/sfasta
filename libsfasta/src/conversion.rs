@@ -84,6 +84,82 @@ const FIXED_LAYOUT_HEADER_BYTES_U64: u64 = 8;
 const FIXED_LAYOUT_ENTRY_BYTES_U64: u64 = 28;
 const FIXED_LAYOUT_REF_BYTES_U64: u64 = 8;
 const LOC_BYTES_U64: u64 = 12;
+const AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS: usize = 2048;
+const AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone)]
+struct BufferedInputRecord
+{
+    seqid: Vec<u8>,
+    header: Option<Vec<u8>>,
+    sequence: Vec<u8>,
+    qualities: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SequenceTransformSample
+{
+    records: usize,
+    total_bases: usize,
+    canonical_bases: usize,
+    ambiguous_bases: usize,
+    other_bases: usize,
+}
+
+impl SequenceTransformSample
+{
+    fn observe(&mut self, sequence: &[u8])
+    {
+        self.records = self.records.saturating_add(1);
+        self.total_bases = self.total_bases.saturating_add(sequence.len());
+        for base in sequence {
+            match base.to_ascii_uppercase() {
+                b'A' | b'C' | b'G' | b'T' | b'U' => {
+                    self.canonical_bases =
+                        self.canonical_bases.saturating_add(1);
+                }
+                b'N' => {
+                    self.ambiguous_bases =
+                        self.ambiguous_bases.saturating_add(1);
+                }
+                _ => {
+                    self.other_bases =
+                        self.other_bases.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn should_stop(self) -> bool
+    {
+        self.records >= AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS
+            || self.total_bases >= AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES
+    }
+}
+
+fn choose_auto_sequence_transform(
+    sample: SequenceTransformSample,
+) -> CompressionTransform
+{
+    if sample.total_bases == 0 {
+        return CompressionTransform::None;
+    }
+
+    let total = sample.total_bases as f64;
+    let canonical_ratio = sample.canonical_bases as f64 / total;
+    let ambiguous_ratio = sample.ambiguous_bases as f64 / total;
+    let other_ratio = sample.other_bases as f64 / total;
+
+    if other_ratio > 0.005 {
+        return CompressionTransform::None;
+    }
+
+    if canonical_ratio >= 0.85 && ambiguous_ratio <= 0.15 {
+        CompressionTransform::Pack2BitMasked
+    } else {
+        CompressionTransform::None
+    }
+}
 
 #[derive(Debug)]
 struct PendingFixedLayoutRecord
@@ -842,7 +918,7 @@ impl Converter
 
     /// Main conversion function for FASTA/Q files
     pub fn convert<'convert, W, R>(
-        self,
+        mut self,
         in_buf: &mut R,
         mut out_fh: Box<W>,
     ) -> Box<W>
@@ -1012,7 +1088,7 @@ impl Converter
 
     /// Process buffer that outputs Seq objects
     pub(crate) fn process<'convert, W, R>(
-        &self,
+        &mut self,
         in_buf: &mut R,
         out_fh: Arc<Mutex<Box<W>>>,
         block_size: u32,
@@ -1062,6 +1138,80 @@ impl Converter
         let mut ids_to_locs =
             IdIndexBuildInputWriter::new(self.id_index_chunk_records)
                 .expect("Unable to create id index spill writer");
+
+        let mut reader = parse_fastx_reader(std::io::BufReader::with_capacity(
+            self.parse_reader_buffer_bytes,
+            in_buf,
+        ))
+        .unwrap();
+
+        let mut buffered_records = Vec::<BufferedInputRecord>::new();
+        let sequence_transform_was_explicit = self
+            .compression_profile
+            .data
+            .sequence
+            .pre_compression_transform
+            != CompressionTransform::None;
+        if !sequence_transform_was_explicit
+            && matches!(
+                self.compression_profile_kind,
+                CompressionProfileKind::Archive
+                    | CompressionProfileKind::ArchiveXz
+            )
+        {
+            let mut sample = SequenceTransformSample::default();
+            while !sample.should_stop() {
+                let Some(record) = reader.next() else {
+                    break;
+                };
+                let record = record.expect("Unable to read FASTA/Q record");
+                let mut id = record.id().split(|x| *x == b' ');
+                let seqid = id.next().unwrap().to_vec();
+                let header = id.next().map(|x| x.to_vec());
+                let sequence = record.seq().to_vec();
+                let qualities = record.qual().map(|q| q.to_vec());
+                sample.observe(&sequence);
+                buffered_records.push(BufferedInputRecord {
+                    seqid,
+                    header,
+                    sequence,
+                    qualities,
+                });
+            }
+
+            let transform = choose_auto_sequence_transform(sample);
+            if transform
+                != self
+                    .compression_profile
+                    .data
+                    .sequence
+                    .pre_compression_transform
+            {
+                self.compression_profile
+                    .data
+                    .sequence
+                    .pre_compression_transform = transform;
+                self.compression_profile_kind =
+                    match self.compression_profile_kind {
+                        CompressionProfileKind::Archive
+                            if transform
+                                == CompressionTransform::Pack2BitMasked =>
+                        {
+                            CompressionProfileKind::ArchiveDna
+                        }
+                        _ => CompressionProfileKind::Custom,
+                    };
+            }
+            log::info!(
+                "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={})",
+                transform,
+                sample.records,
+                sample.total_bases,
+                sample.canonical_bases,
+                sample.ambiguous_bases,
+                sample.other_bases,
+            );
+        }
 
         // NOTE: multithread this part -- maybe, now with compression logic
         // into a threadpool maybe not... Idea: split into queue's for
@@ -1143,12 +1293,6 @@ impl Converter
                 .with_dict_samples(self.dict_samples)
                 .with_dict_size(self.dict_size);
         }
-
-        let mut reader = parse_fastx_reader(std::io::BufReader::with_capacity(
-            self.parse_reader_buffer_bytes,
-            in_buf,
-        ))
-        .unwrap();
 
         let mut pending_fixed_run: Option<PendingFixedLayoutRun> = None;
         let mut fixed_layout_stats = FixedLayoutConversionStats::default();
@@ -1247,6 +1391,106 @@ impl Converter
                 }
             };
 
+        let mut process_record =
+            |seqid: &[u8], seqheader: Option<&[u8]>, seq: &[u8], quals: Option<&[u8]>| {
+                let score_locs = if let Some(quals) = quals {
+                    let loc = scores.add_bytes(quals);
+                    loc.unwrap()
+                } else {
+                    vec![]
+                };
+
+                let masking_locs = masking.add_bytes(seq);
+
+                let loc = sequences.add_ascii_uppercase_bytes(seq);
+                let sequence_locs = loc.unwrap();
+
+                ids.add_bytes(seqid);
+
+                let headers_loc = if let Some(x) = seqheader {
+                    headers.add_bytes(x)
+                } else {
+                    vec![]
+                };
+
+                let mut seqloc = SeqLoc::new();
+                seqloc.add_locs(
+                    &[],
+                    &sequence_locs,
+                    &masking_locs,
+                    &score_locs,
+                    &headers_loc,
+                    &vec![],
+                    &vec![],
+                );
+                let sequence_len =
+                    u32::try_from(seq.len()).expect("sequence too long");
+                let scores_len = quals
+                    .map(|q| u32::try_from(q.len()).expect("score too long"))
+                    .unwrap_or(0);
+                let sequence_base_offset =
+                    logical_offset_from_locs(&sequence_locs, block_size);
+                let scores_base_offset =
+                    logical_offset_from_locs(&score_locs, block_size);
+
+                let record = PendingFixedLayoutRecord {
+                    seqid: seqid.to_vec(),
+                    seqloc,
+                };
+
+                match pending_fixed_run.as_mut() {
+                    Some(run)
+                        if run.sequence_len == sequence_len
+                            && run.scores_len == scores_len
+                            && run.sequence_base_offset
+                                + (u64::try_from(run.records.len()).unwrap()
+                                    * u64::from(run.sequence_len))
+                                == sequence_base_offset
+                            && (run.scores_len == 0
+                                || run.scores_base_offset
+                                    + (u64::try_from(run.records.len())
+                                        .unwrap()
+                                        * u64::from(run.scores_len))
+                                    == scores_base_offset) =>
+                    {
+                        run.records.push(record);
+                    }
+                    Some(_) => {
+                        flush_pending_run(
+                            &mut pending_fixed_run,
+                            &mut seqlocs,
+                            &mut ids_to_locs,
+                            &mut fixed_layout_stats,
+                        );
+                        pending_fixed_run = Some(PendingFixedLayoutRun {
+                            sequence_len,
+                            scores_len,
+                            sequence_base_offset,
+                            scores_base_offset,
+                            records: vec![record],
+                        });
+                    }
+                    None => {
+                        pending_fixed_run = Some(PendingFixedLayoutRun {
+                            sequence_len,
+                            scores_len,
+                            sequence_base_offset,
+                            scores_base_offset,
+                            records: vec![record],
+                        });
+                    }
+                }
+            };
+
+        for record in buffered_records {
+            process_record(
+                &record.seqid,
+                record.header.as_deref(),
+                &record.sequence,
+                record.qualities.as_deref(),
+            );
+        }
+
         while let Some(x) = reader.next() {
             match x {
                 Ok(x) => {
@@ -1256,103 +1500,7 @@ impl Converter
                     let seqid = id.next().unwrap();
                     let seqheader = id.next();
                     let quals = x.qual();
-
-                    // Scores
-                    let score_locs = if let Some(quals) = quals {
-                        // NOTE: evaluate lightweight precompression transforms
-                        // for quals if needed
-                        let loc = scores.add_bytes(quals);
-                        loc.unwrap()
-                    } else {
-                        vec![]
-                    };
-
-                    let masking_locs = masking.add_bytes(&seq);
-
-                    // Capitalize while writing
-                    let loc = sequences.add_ascii_uppercase_bytes(&seq);
-                    let sequence_locs = loc.unwrap();
-
-                    ids.add_bytes(seqid);
-
-                    let headers_loc = if let Some(x) = seqheader {
-                        headers.add_bytes(x)
-                    } else {
-                        vec![]
-                    };
-
-                    let mut seqloc = SeqLoc::new();
-                    seqloc.add_locs(
-                        &[],
-                        &sequence_locs,
-                        &masking_locs,
-                        &score_locs,
-                        &headers_loc,
-                        &vec![],
-                        &vec![],
-                    );
-                    let sequence_len =
-                        u32::try_from(seq.len()).expect("sequence too long");
-                    let scores_len = quals
-                        .map(|q| {
-                            u32::try_from(q.len()).expect("score too long")
-                        })
-                        .unwrap_or(0);
-                    let sequence_base_offset =
-                        logical_offset_from_locs(&sequence_locs, block_size);
-                    let scores_base_offset =
-                        logical_offset_from_locs(&score_locs, block_size);
-
-                    let record = PendingFixedLayoutRecord {
-                        seqid: seqid.to_vec(),
-                        seqloc,
-                    };
-
-                    match pending_fixed_run.as_mut() {
-                        Some(run)
-                            if run.sequence_len == sequence_len
-                                && run.scores_len == scores_len
-                                && run.sequence_base_offset
-                                    + (u64::try_from(run.records.len())
-                                        .unwrap()
-                                        * u64::from(run.sequence_len))
-                                    == sequence_base_offset
-                                && (run.scores_len == 0
-                                    || run.scores_base_offset
-                                        + (u64::try_from(
-                                            run.records.len(),
-                                        )
-                                        .unwrap()
-                                            * u64::from(run.scores_len))
-                                        == scores_base_offset) =>
-                        {
-                            run.records.push(record);
-                        }
-                        Some(_) => {
-                            flush_pending_run(
-                                &mut pending_fixed_run,
-                                &mut seqlocs,
-                                &mut ids_to_locs,
-                                &mut fixed_layout_stats,
-                            );
-                            pending_fixed_run = Some(PendingFixedLayoutRun {
-                                sequence_len,
-                                scores_len,
-                                sequence_base_offset,
-                                scores_base_offset,
-                                records: vec![record],
-                            });
-                        }
-                        None => {
-                            pending_fixed_run = Some(PendingFixedLayoutRun {
-                                sequence_len,
-                                scores_len,
-                                sequence_base_offset,
-                                scores_base_offset,
-                                records: vec![record],
-                            });
-                        }
-                    }
+                    process_record(seqid, seqheader, &seq, quals);
                 }
                 Err(x) => {
                     log::error!("Error parsing sequence: {:?}", x);
@@ -1815,6 +1963,30 @@ mod tests
         assert!(!first.has_fixed_scores());
     }
 
+    #[test]
+    fn test_auto_sequence_transform_prefers_masked_2bit_for_dna()
+    {
+        let mut sample = SequenceTransformSample::default();
+        sample.observe(b"ACGTNNNNACGTACGT");
+        sample.observe(b"TTTTCCCCAAAAGGGG");
+        assert_eq!(
+            choose_auto_sequence_transform(sample),
+            CompressionTransform::Pack2BitMasked
+        );
+    }
+
+    #[test]
+    fn test_auto_sequence_transform_rejects_protein_like_alphabet()
+    {
+        let mut sample = SequenceTransformSample::default();
+        sample.observe(b"MTEYKLVVVGAGGVGKSALTIQLIQ");
+        sample.observe(b"RDLATVYVDEYDPTIEDSYRKQ");
+        assert_eq!(
+            choose_auto_sequence_transform(sample),
+            CompressionTransform::None
+        );
+    }
+
     fn compression_profiles_for_regression()
     -> Vec<(CompressionProfile, CompressionProfileKind)>
     {
@@ -1840,6 +2012,10 @@ mod tests
             (
                 CompressionProfile::archive_xz(),
                 CompressionProfileKind::ArchiveXz,
+            ),
+            (
+                CompressionProfile::archive_dna(),
+                CompressionProfileKind::ArchiveDna,
             ),
         ]
     }
