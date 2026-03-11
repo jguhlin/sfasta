@@ -30,6 +30,7 @@ thread_local! {
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
+use pulp::{Arch, Simd, WithSimd};
 
 #[cfg(feature = "openzl")]
 use rust_openzl_sys as openzl_sys;
@@ -203,17 +204,78 @@ fn pack_nucleotide_2bit(value: u8) -> std::io::Result<u8>
     }
 }
 
-fn pack_nucleotide_2bit_lossy(value: u8) -> u8
+const fn ascii_upper_byte(value: u8) -> u8
 {
-    match value.to_ascii_uppercase() {
-        b'C' => 1,
-        b'G' => 2,
-        b'T' | b'U' => 3,
-        _ => 0,
+    if value >= b'a' && value <= b'z' {
+        value - 32
+    } else {
+        value
     }
 }
 
-fn unpack_nucleotide_2bit(value: u8) -> u8
+const fn build_pack2_masked_code_table() -> [u8; 256]
+{
+    let mut table = [0u8; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        let upper = ascii_upper_byte(idx as u8);
+        table[idx] = match upper {
+            b'C' => 1,
+            b'G' => 2,
+            b'T' | b'U' => 3,
+            _ => 0,
+        };
+        idx += 1;
+    }
+    table
+}
+
+const fn build_pack2_masked_upper_table() -> [u8; 256]
+{
+    let mut table = [0u8; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        table[idx] = ascii_upper_byte(idx as u8);
+        idx += 1;
+    }
+    table
+}
+
+const fn build_pack2_masked_escape_table() -> [bool; 256]
+{
+    let mut table = [true; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        let upper = ascii_upper_byte(idx as u8);
+        table[idx] = !matches!(upper, b'A' | b'C' | b'G' | b'T' | b'U');
+        idx += 1;
+    }
+    table
+}
+
+const fn build_unpack2_quad_table() -> [[u8; 4]; 256]
+{
+    let mut table = [[b'A'; 4]; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        let byte = idx as u8;
+        table[idx] = [
+            unpack_nucleotide_2bit((byte >> 6) & 0x03),
+            unpack_nucleotide_2bit((byte >> 4) & 0x03),
+            unpack_nucleotide_2bit((byte >> 2) & 0x03),
+            unpack_nucleotide_2bit(byte & 0x03),
+        ];
+        idx += 1;
+    }
+    table
+}
+
+const PACK2_MASKED_CODE_TABLE: [u8; 256] = build_pack2_masked_code_table();
+const PACK2_MASKED_UPPER_TABLE: [u8; 256] = build_pack2_masked_upper_table();
+const PACK2_MASKED_ESCAPE_TABLE: [bool; 256] = build_pack2_masked_escape_table();
+const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table();
+
+const fn unpack_nucleotide_2bit(value: u8) -> u8
 {
     match value {
         0 => b'A',
@@ -362,38 +424,8 @@ fn pack_nucleotides_2bit_masked(
     );
 
     let mut escapes = Vec::new();
-    let mut bit_buffer: u16 = 0;
-    let mut bit_count: u8 = 0;
-
-    for (idx, &value) in input.iter().enumerate() {
-        let upper = value.to_ascii_uppercase();
-        if !matches!(upper, b'A' | b'C' | b'G' | b'T' | b'U') {
-            escapes.push((
-                u32::try_from(idx).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "masked 2-bit escape index overflow",
-                    )
-                })?,
-                upper,
-            ));
-        }
-
-        let code = pack_nucleotide_2bit_lossy(upper);
-        bit_buffer = (bit_buffer << 2) | u16::from(code);
-        bit_count += 2;
-
-        if bit_count >= 8 {
-            let shift = bit_count - 8;
-            output.push(((bit_buffer >> shift) & 0xFF) as u8);
-            bit_count = 0;
-            bit_buffer = 0;
-        }
-    }
-
-    if bit_count > 0 {
-        output.push((bit_buffer << (8 - bit_count)) as u8);
-    }
+    output.reserve(input.len().div_ceil(4));
+    pack_nucleotides_2bit_masked_fast(input, &mut output, &mut escapes)?;
 
     output.extend_from_slice(
         &(u32::try_from(escapes.len()).map_err(|_| {
@@ -413,6 +445,135 @@ fn pack_nucleotides_2bit_masked(
     }
 
     Ok(output)
+}
+
+fn pack_nucleotides_2bit_masked_fast(
+    input: &[u8],
+    packed: &mut Vec<u8>,
+    escapes: &mut Vec<(u32, u8)>,
+) -> Result<(), std::io::Error>
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Arch::new().dispatch(Pack2BitMaskedOp {
+            input,
+            packed,
+            escapes,
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        pack_nucleotides_2bit_masked_scalar(input, 0, packed, escapes)
+    }
+}
+
+struct Pack2BitMaskedOp<'a>
+{
+    input: &'a [u8],
+    packed: &'a mut Vec<u8>,
+    escapes: &'a mut Vec<(u32, u8)>,
+}
+
+impl WithSimd for Pack2BitMaskedOp<'_>
+{
+    type Output = Result<(), std::io::Error>;
+
+    fn with_simd<S: Simd>(self, _simd: S) -> Self::Output
+    {
+        if S::U8_LANES >= 32 {
+            pack_nucleotides_2bit_masked_chunked::<32>(
+                self.input,
+                self.packed,
+                self.escapes,
+            )
+        } else if S::U8_LANES >= 16 {
+            pack_nucleotides_2bit_masked_chunked::<16>(
+                self.input,
+                self.packed,
+                self.escapes,
+            )
+        } else if S::U8_LANES >= 8 {
+            pack_nucleotides_2bit_masked_chunked::<8>(
+                self.input,
+                self.packed,
+                self.escapes,
+            )
+        } else {
+            pack_nucleotides_2bit_masked_scalar(
+                self.input,
+                0,
+                self.packed,
+                self.escapes,
+            )
+        }
+    }
+}
+
+fn pack_nucleotides_2bit_masked_chunked<const N: usize>(
+    input: &[u8],
+    packed: &mut Vec<u8>,
+    escapes: &mut Vec<(u32, u8)>,
+) -> Result<(), std::io::Error>
+{
+    let (chunks, remainder) = pulp::as_arrays::<N, _>(input);
+    let mut base_index = 0usize;
+    for chunk in chunks {
+        pack_nucleotides_2bit_masked_scalar(
+            chunk,
+            base_index,
+            packed,
+            escapes,
+        )?;
+        base_index += N;
+    }
+    if !remainder.is_empty() {
+        pack_nucleotides_2bit_masked_scalar(
+            remainder,
+            base_index,
+            packed,
+            escapes,
+        )?;
+    }
+    Ok(())
+}
+
+fn pack_nucleotides_2bit_masked_scalar(
+    input: &[u8],
+    base_index: usize,
+    packed: &mut Vec<u8>,
+    escapes: &mut Vec<(u32, u8)>,
+) -> Result<(), std::io::Error>
+{
+    for (group_idx, group) in input.chunks(4).enumerate() {
+        let mut byte = 0u8;
+        for (lane, &value) in group.iter().enumerate() {
+            let index = value as usize;
+            byte |= PACK2_MASKED_CODE_TABLE[index] << (6 - (lane as u8 * 2));
+            if PACK2_MASKED_ESCAPE_TABLE[index] {
+                let absolute_index = base_index
+                    .checked_add(group_idx * 4 + lane)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "masked 2-bit escape index overflow",
+                        )
+                    })?;
+                escapes.push((
+                    u32::try_from(absolute_index).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "masked 2-bit escape index overflow",
+                        )
+                    })?,
+                    PACK2_MASKED_UPPER_TABLE[index],
+                ));
+            }
+        }
+        packed.push(byte);
+    }
+
+    Ok(())
 }
 
 fn unpack_nucleotides_2bit_masked(
@@ -457,7 +618,7 @@ fn unpack_nucleotides_2bit_masked(
         ));
     }
 
-    let mut output = unpack_nucleotides_2bit(&input[..packed_end])?;
+    let mut output = unpack_nucleotides_2bit_masked_fast(&input[..packed_end])?;
     cursor = packed_end;
 
     let escape_count = usize::try_from(u32::from_le_bytes([
@@ -512,6 +673,56 @@ fn unpack_nucleotides_2bit_masked(
         cursor += 1;
     }
 
+    Ok(output)
+}
+
+fn unpack_nucleotides_2bit_masked_fast(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    if input.len() < std::mem::size_of::<u32>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "2-bit packed stream missing length prefix",
+        ));
+    }
+
+    let len = usize::try_from(u32::from_le_bytes([
+        input[0], input[1], input[2], input[3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "2-bit packed length does not fit in usize",
+        )
+    })?;
+
+    let packed = &input[4..];
+    let mut output = Vec::with_capacity(len);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Arch::new().dispatch(|| {
+            let (chunks, remainder) = pulp::as_arrays::<32, _>(packed);
+            for chunk in chunks {
+                for &byte in chunk {
+                    output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+                }
+            }
+            for &byte in remainder {
+                output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        for &byte in packed {
+            output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+        }
+    }
+
+    output.truncate(len);
     Ok(output)
 }
 
@@ -1359,10 +1570,17 @@ pub fn zstd_encoder(
         zstd::bulk::Compressor::new(compression_level).unwrap()
     };
     encoder.include_checksum(false).unwrap();
+    encoder.include_dictid(false).unwrap();
+    encoder.include_contentsize(false).unwrap();
     encoder
         .long_distance_matching(true)
         .expect("Unable to set long_distance_matching");
     encoder.window_log(31).expect("Unable to set window_log");
+    encoder
+        .set_parameter(zstd::zstd_safe::CParameter::Format(
+            zstd::zstd_safe::FrameFormat::Magicless,
+        ))
+        .expect("Unable to disable zstd frame magic");
     encoder
 }
 
@@ -1378,13 +1596,18 @@ pub fn zstd_decompressor<'a>(
     dict: Option<&[u8]>,
 ) -> zstd::bulk::Decompressor<'a>
 {
-    let zstd_decompressor = if let Some(dict) = dict {
+    let mut zstd_decompressor = if let Some(dict) = dict {
         zstd::bulk::Decompressor::with_dictionary(dict)
     } else {
         zstd::bulk::Decompressor::new()
     }
     .unwrap();
 
+    zstd_decompressor
+        .set_parameter(zstd::zstd_safe::DParameter::Format(
+            zstd::zstd_safe::FrameFormat::Magicless,
+        ))
+        .expect("Unable to enable magicless zstd decode");
     // zstd_decompressor.window_log_max(31);
 
     zstd_decompressor
