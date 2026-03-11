@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode serial_windows --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,11.17803796584,0.05124807910997937,11.18528050044,10.8156116,0.36009887999999995,11.10532416244,11.23857041644
+python /tmp/bench_ml_sampling.py --file /tmp/Vgerm_hdrfix.sfasta --mode parallel_windows --count 100 --window-len 256 --min-len 256 --seed 7 --threads 8,1.84616058864,0.022184658531581893,1.83926184744,7.4099204,0.55686808,1.82260567844,1.8718603264400002

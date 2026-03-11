@@ -1514,9 +1514,99 @@ impl<'sfa> Sfasta<'sfa>
         if end <= start {
             return Ok(Some(Vec::new()));
         }
+        let mut seq =
+            self.copy_sequence_window_from_seqloc(seqloc, start, end)?;
+        if seqloc.has_masking() && self.masking.is_some() {
+            let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            self.masking.as_mut().unwrap().mask_sequence_slice(
+                &mut *buf,
+                seqloc.get_masking(),
+                start,
+                &mut seq,
+            );
+        }
+        Ok(Some(seq))
+    }
 
-        let sequence_locs = self.seq_slice(seqloc, start..end);
-        Ok(Some(self.get_sequence_by_locs(&sequence_locs).unwrap()))
+    fn copy_sequence_window_from_seqloc(
+        &mut self,
+        seqloc: &SeqLoc,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<u8>, &'static str>
+    {
+        let want_len = end.saturating_sub(start) as usize;
+        let mut out = Vec::with_capacity(want_len);
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let block_size = self.get_block_size();
+        let store = self.sequenceblocks.as_mut().unwrap();
+
+        let mut remaining_start = start;
+        let mut remaining_len = end.saturating_sub(start);
+
+        let sequence_locs = seqloc.sequence_locs(block_size);
+        if sequence_locs.len() == 1 {
+            let loc = &sequence_locs[0];
+            let slice = Loc::new(
+                loc.block,
+                loc.start.saturating_add(start),
+                end.saturating_sub(start),
+            );
+            store.append_loc(&mut *buf, &slice, &mut out);
+            return Ok(out);
+        }
+
+        if sequence_locs.len() == 2 {
+            let first = &sequence_locs[0];
+            if remaining_start < first.len {
+                let take = remaining_len
+                    .min(first.len.saturating_sub(remaining_start));
+                let slice = Loc::new(
+                    first.block,
+                    first.start.saturating_add(remaining_start),
+                    take,
+                );
+                store.append_loc(&mut *buf, &slice, &mut out);
+                remaining_len = remaining_len.saturating_sub(take);
+                remaining_start = 0;
+            } else {
+                remaining_start = remaining_start.saturating_sub(first.len);
+            }
+
+            if remaining_len > 0 {
+                let second = &sequence_locs[1];
+                let slice = Loc::new(
+                    second.block,
+                    second.start.saturating_add(remaining_start),
+                    remaining_len,
+                );
+                store.append_loc(&mut *buf, &slice, &mut out);
+            }
+            return Ok(out);
+        }
+
+        for loc in &sequence_locs {
+            if remaining_len == 0 {
+                break;
+            }
+            if remaining_start >= loc.len {
+                remaining_start = remaining_start.saturating_sub(loc.len);
+                continue;
+            }
+
+            let take =
+                remaining_len.min(loc.len.saturating_sub(remaining_start));
+            let slice = Loc::new(
+                loc.block,
+                loc.start.saturating_add(remaining_start),
+                take,
+            );
+            store.append_loc(&mut *buf, &slice, &mut out);
+            remaining_len = remaining_len.saturating_sub(take);
+            remaining_start = 0;
+        }
+
+        Ok(out)
     }
 
     #[inline]

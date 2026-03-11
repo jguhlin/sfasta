@@ -335,6 +335,86 @@ impl Masking
             _ => {}
         }
     }
+
+    /// Apply masking to a subsequence window in place.
+    ///
+    /// `window_start` is the 0-based offset of `seq` within the full
+    /// source sequence represented by `loc`.
+    pub fn mask_sequence_slice<R>(
+        &mut self,
+        in_buf: &mut R,
+        loc: &[Loc],
+        window_start: u32,
+        seq: &mut [u8],
+    ) where
+        R: Read + Seek + Send + Sync,
+    {
+        if seq.is_empty() {
+            return;
+        }
+
+        let arch = Arch::new();
+
+        let mask_raw = self.inner.get(in_buf, loc);
+        let Some((&mode, payload)) = mask_raw.split_first() else {
+            return;
+        };
+
+        let window_end = window_start.saturating_add(seq.len() as u32);
+
+        match mode {
+            MASK_ENCODING_DENSE => {
+                let start = window_start as usize;
+                let end = start.saturating_add(seq.len());
+                let Some(mask_slice) = payload.get(start..end) else {
+                    return;
+                };
+                arch.dispatch(|| {
+                    for (i, m) in mask_slice.iter().enumerate() {
+                        if *m == 1 {
+                            seq[i] = seq[i].to_ascii_lowercase();
+                        }
+                    }
+                });
+            }
+            MASK_ENCODING_INTERVALS => {
+                let mut cursor = 0usize;
+                let total_seq_len =
+                    decode_varint_u32(payload, &mut cursor).unwrap_or(0);
+                let run_count = decode_varint_u32(payload, &mut cursor)
+                    .unwrap_or(0) as usize;
+                if total_seq_len < window_end {
+                    return;
+                }
+
+                let mut start = 0u32;
+                for _ in 0..run_count {
+                    let delta =
+                        decode_varint_u32(payload, &mut cursor).unwrap_or(0);
+                    let len =
+                        decode_varint_u32(payload, &mut cursor).unwrap_or(0);
+                    start = start.saturating_add(delta);
+                    let end = start.saturating_add(len);
+                    if end <= window_start {
+                        continue;
+                    }
+                    if start >= window_end {
+                        break;
+                    }
+
+                    let local_start =
+                        start.saturating_sub(window_start) as usize;
+                    let local_end =
+                        end.min(window_end).saturating_sub(window_start)
+                            as usize;
+                    for base in &mut seq[local_start..local_end] {
+                        *base = base.to_ascii_lowercase();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -464,5 +544,53 @@ mod tests
         // Print out as text
         println!("{}", std::str::from_utf8(&seq).unwrap());
         assert!(seq == test_seqs[0].as_bytes());
+    }
+
+    #[test]
+    fn test_mask_sequence_slice_dense()
+    {
+        let mut buffer = vec![0x0];
+        buffer.reserve(64 * 1024);
+        let output_buffer = Arc::new(std::sync::Mutex::new(Box::new(
+            std::io::Cursor::new(buffer),
+        )));
+
+        output_buffer
+            .lock()
+            .unwrap()
+            .seek(std::io::SeekFrom::Start(1))
+            .unwrap();
+
+        let mut output_worker = crate::io::worker::Worker::new(output_buffer)
+            .with_buffer_size(1024);
+        output_worker.start();
+
+        let output_queue = output_worker.get_queue();
+        let mut compression_workers = CompressionWorker::new()
+            .with_buffer_size(16)
+            .with_threads(1_u16)
+            .with_output_queue(Arc::clone(&output_queue));
+        compression_workers.start();
+        let compression_workers = Arc::new(compression_workers);
+
+        let mut masking = MaskingStoreBuilder::default()
+            .with_compression_worker(Arc::clone(&compression_workers));
+        let loc = masking.add(b"AAAAaaaaAAAA".to_vec());
+        masking
+            .finalize()
+            .expect("Failed to finalize masking store");
+        output_worker.shutdown();
+        let mut output_buffer = output_worker.into_inner();
+        masking
+            .write_block_locations(&mut output_buffer)
+            .expect("Failed to write block locations");
+        let pos = output_buffer.stream_position().unwrap();
+        masking.write_header(pos, &mut output_buffer);
+
+        let mut masking =
+            Masking::from_buffer(&mut output_buffer, pos).unwrap();
+        let mut seq = b"AAAAAAAA".to_vec();
+        masking.mask_sequence_slice(&mut output_buffer, &loc, 2, &mut seq);
+        assert_eq!(seq, b"AAaaaaAA");
     }
 }
