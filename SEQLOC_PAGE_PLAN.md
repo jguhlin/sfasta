@@ -44,17 +44,18 @@ For common FASTQ records (`id + seq + qual`), this is structurally expensive eve
 - `SeqLocsStore` now uses a first page-based internal layout:
   - top-level page directory
   - compressed page payloads
-  - page-local record offsets
+  - restart-only page offsets
+  - sequential record payloads with a small length prefix
   - stable external `get_seqloc(...)` API
 
 Current limitations of the landed page codec:
 
-- it still stores page-local offsets for every record
 - it still uses the existing raw `SeqLoc` record encoding inside each page
-- restart metadata is present, but decode is not yet exploiting sparse restart-only lookup
+- page-local records still carry a small length prefix each
+- page-local lookup still scans from the nearest restart within a page, so very sparse restart intervals can trade size for latency
 - the new `OrdinalIdStore` is page-based, but it still has room for page-shape tuning and larger-file benchmarking
 
-So this is the correct architectural move, but not the final compact form yet.
+So this is now a materially compact form, but not necessarily the final one.
 
 ## Core Changes
 

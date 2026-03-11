@@ -467,10 +467,12 @@ const FIXED_LAYOUTS_MAGIC: u32 = 0x5346_4c59; // "SFLY"
 const FIXED_LAYOUT_HEADER_BYTES: usize = 8;
 const FIXED_LAYOUT_ENTRY_BYTES: usize = 28;
 const SEQLOC_PAGE_DIR_MAGIC: u32 = 0x534c_5047; // "SLPG"
-const SEQLOC_PAGE_MAGIC: u32 = 0x534c_5041; // "SLPA"
+const SEQLOC_PAGE_LEGACY_MAGIC: u32 = 0x534c_5041; // "SLPA"
+const SEQLOC_PAGE_MAGIC: u32 = 0x534c_5032; // "SLP2"
 const SEQLOC_PAGE_DIR_HEADER_BYTES: usize = 20;
 const SEQLOC_PAGE_DIR_ENTRY_BYTES: usize = 20;
 const SEQLOC_PAGE_HEADER_BYTES: usize = 16;
+const SEQLOC_PAGE_RECORD_LEN_BYTES: usize = 2;
 const DEFAULT_SEQLOC_PAGE_TARGET_RECORDS: usize = 256;
 const DEFAULT_SEQLOC_PAGE_RESTART_INTERVAL: usize = 16;
 
@@ -500,6 +502,19 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
     let mut value = [0u8; 4];
     value.copy_from_slice(&bytes[offset..offset + 4]);
     u32::from_le_bytes(value)
+}
+
+#[inline]
+fn decode_u16_prefix(bytes: &[u8], offset: usize) -> Result<usize, &'static str>
+{
+    let end = offset
+        .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)
+        .ok_or("SeqLoc page length prefix overflow")?;
+    if end > bytes.len() {
+        return Err("SeqLoc page truncated");
+    }
+
+    Ok(usize::from(decode_u16_le(bytes, offset)))
 }
 
 #[inline]
@@ -724,26 +739,35 @@ fn encode_seqloc_page(
             .to_le_bytes(),
     );
 
-    let mut offsets = Vec::with_capacity(records.len() + 1);
+    let restart_step = restart_interval as usize;
+    let restart_count = records.len().div_ceil(restart_step);
+    let mut restart_offsets = Vec::with_capacity(restart_count);
     let mut cursor = 0u32;
-    for record in records {
-        offsets.push(cursor);
+    for (idx, record) in records.iter().enumerate() {
+        if idx % restart_step == 0 {
+            restart_offsets.push(cursor);
+        }
+        let record_len = u16::try_from(record.len())
+            .map_err(|_| "SeqLoc record too large for restart-coded page")?;
         cursor = cursor
-            .checked_add(
-                u32::try_from(record.len())
-                    .map_err(|_| "SeqLoc record too large")?,
-            )
+            .checked_add(u32::from(record_len))
+            .and_then(|value| {
+                value.checked_add(
+                    u32::try_from(SEQLOC_PAGE_RECORD_LEN_BYTES).unwrap(),
+                )
+            })
             .ok_or("SeqLoc page offset overflow")?;
     }
-    offsets.push(cursor);
 
-    for offset in &offsets {
+    for offset in &restart_offsets {
         raw.extend_from_slice(&offset.to_le_bytes());
     }
-    for restart_idx in (0..records.len()).step_by(restart_interval as usize) {
-        raw.extend_from_slice(&(restart_idx as u32).to_le_bytes());
-    }
     for record in records {
+        raw.extend_from_slice(
+            &u16::try_from(record.len())
+                .map_err(|_| "SeqLoc record too large for page")?
+                .to_le_bytes(),
+        );
         raw.extend_from_slice(record);
     }
 
@@ -760,7 +784,7 @@ fn encode_seqloc_page(
     Ok(page)
 }
 
-fn decode_seqloc_page(
+fn decode_seqloc_page_all(
     page_bytes: &[u8],
     compression: &CompressionConfig,
 ) -> Result<Vec<SeqLoc>, &'static str>
@@ -779,39 +803,114 @@ fn decode_seqloc_page(
     if raw.len() < SEQLOC_PAGE_HEADER_BYTES {
         return Err("SeqLoc page header too small");
     }
-    if decode_u32_le(&raw, 0) != SEQLOC_PAGE_MAGIC {
-        return Err("Invalid SeqLoc page magic");
+    match decode_u32_le(&raw, 0) {
+        SEQLOC_PAGE_MAGIC => {}
+        SEQLOC_PAGE_LEGACY_MAGIC => {
+            return Err("Unsupported legacy SeqLoc page format");
+        }
+        _ => return Err("Invalid SeqLoc page magic"),
     }
 
     let record_count = decode_u32_le(&raw, 4) as usize;
-    let restart_interval = decode_u32_le(&raw, 8).max(1) as usize;
+    let _restart_interval = decode_u32_le(&raw, 8).max(1) as usize;
     let restart_count = decode_u32_le(&raw, 12) as usize;
-    let offsets_start = SEQLOC_PAGE_HEADER_BYTES;
-    let offsets_len = (record_count + 1) * 4;
-    let restart_start = offsets_start + offsets_len;
+    let restart_start = SEQLOC_PAGE_HEADER_BYTES;
     let restart_len = restart_count * 4;
     let record_data_start = restart_start + restart_len;
     if raw.len() < record_data_start {
         return Err("SeqLoc page truncated");
     }
 
-    let _ = restart_interval;
-    let mut offsets = Vec::with_capacity(record_count + 1);
-    for i in 0..=record_count {
-        offsets.push(decode_u32_le(&raw, offsets_start + (i * 4)) as usize);
-    }
-
     let mut out = Vec::with_capacity(record_count);
-    for i in 0..record_count {
-        let start = record_data_start + offsets[i];
-        let end = record_data_start + offsets[i + 1];
-        if end < start || end > raw.len() {
-            return Err("Invalid SeqLoc page record offsets");
+    let mut cursor = record_data_start;
+    for _ in 0..record_count {
+        let record_len = decode_u16_prefix(&raw, cursor)?;
+        cursor = cursor
+            .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)
+            .ok_or("SeqLoc page cursor overflow")?;
+        let end = cursor
+            .checked_add(record_len)
+            .ok_or("SeqLoc page record length overflow")?;
+        if end > raw.len() {
+            return Err("SeqLoc page truncated");
         }
-        out.push(decode_seqloc_raw(&raw[start..end])?);
+        out.push(decode_seqloc_raw(&raw[cursor..end])?);
+        cursor = end;
     }
 
     Ok(out)
+}
+
+fn decode_seqloc_page_record(
+    page_bytes: &[u8],
+    compression: &CompressionConfig,
+    page_record_index: usize,
+) -> Result<SeqLoc, &'static str>
+{
+    if page_bytes.len() < 4 {
+        return Err("SeqLoc page too small");
+    }
+    let compressed_len = decode_u32_le(page_bytes, 0) as usize;
+    if page_bytes.len() != compressed_len + 4 {
+        return Err("SeqLoc page length mismatch");
+    }
+
+    let raw = compression
+        .decompress(&page_bytes[4..])
+        .map_err(|_| "Unable to decompress SeqLoc page")?;
+    if raw.len() < SEQLOC_PAGE_HEADER_BYTES {
+        return Err("SeqLoc page header too small");
+    }
+    match decode_u32_le(&raw, 0) {
+        SEQLOC_PAGE_MAGIC => {}
+        SEQLOC_PAGE_LEGACY_MAGIC => {
+            return Err("Unsupported legacy SeqLoc page format");
+        }
+        _ => return Err("Invalid SeqLoc page magic"),
+    }
+
+    let record_count = decode_u32_le(&raw, 4) as usize;
+    if page_record_index >= record_count {
+        return Err("SeqLoc page index out of bounds");
+    }
+    let restart_interval = decode_u32_le(&raw, 8).max(1) as usize;
+    let restart_count = decode_u32_le(&raw, 12) as usize;
+    let restart_start = SEQLOC_PAGE_HEADER_BYTES;
+    let restart_len = restart_count * 4;
+    let record_data_start = restart_start + restart_len;
+    if raw.len() < record_data_start {
+        return Err("SeqLoc page truncated");
+    }
+
+    let restart_slot = page_record_index / restart_interval;
+    if restart_slot >= restart_count {
+        return Err("SeqLoc restart slot out of bounds");
+    }
+    let restart_offset =
+        decode_u32_le(&raw, restart_start + (restart_slot * 4)) as usize;
+    let mut cursor = record_data_start
+        .checked_add(restart_offset)
+        .ok_or("SeqLoc page restart overflow")?;
+    let restart_record = restart_slot * restart_interval;
+
+    for current_record in restart_record..=page_record_index {
+        let record_len = decode_u16_prefix(&raw, cursor)?;
+        cursor = cursor
+            .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)
+            .ok_or("SeqLoc page cursor overflow")?;
+        let end = cursor
+            .checked_add(record_len)
+            .ok_or("SeqLoc page record length overflow")?;
+        if end > raw.len() {
+            return Err("SeqLoc page truncated");
+        }
+        if current_record == page_record_index {
+            return decode_seqloc_raw(&raw[cursor..end]);
+        }
+        cursor = end;
+    }
+
+    Err("Missing SeqLoc in page")
 }
 
 // NOTE: SeqLocsStoreBuilder can be extended with targeted tests.
@@ -1377,14 +1476,34 @@ impl SeqLocsStore
         log::info!("Prefetching SeqLocs");
         self.preloaded_data.clear();
 
-        let seqloc_count = self.count;
-        self.preloaded_data.reserve(seqloc_count);
+        self.preloaded_data.reserve(self.count);
 
-        for loc in 0..seqloc_count {
-            let seqloc = self
-                .get_seqloc(in_buf, loc as u32)
-                .and_then(|x| x.ok_or("Missing seqloc"))?;
-            self.preloaded_data.push(seqloc);
+        for page in &self.pages {
+            let mut data = vec![0u8; page.page_len as usize];
+            let data_offset = self.page_data_start + page.page_offset;
+            in_buf
+                .seek(SeekFrom::Start(data_offset))
+                .map_err(|_| "Unable to seek seqloc payload")?;
+            in_buf
+                .read_exact(&mut data)
+                .map_err(|_| "Unable to read seqloc payload")?;
+
+            let mut page_records = decode_seqloc_page_all(&data, &self.compression)
+                .map_err(|_| "Unable to decode seqloc page")?;
+            for seqloc in &mut page_records {
+                if let Some(layout_id) = seqloc.fixed_layout_id {
+                    let layout = self
+                        .fixed_layouts
+                        .get(layout_id as usize)
+                        .ok_or("Invalid fixed layout id")?;
+                    seqloc.resolve_fixed_layout(
+                        layout_id,
+                        seqloc.fixed_record_index,
+                        layout,
+                    );
+                }
+            }
+            self.preloaded_data.extend(page_records);
         }
 
         self.preloaded = true;
@@ -1421,14 +1540,13 @@ impl SeqLocsStore
             .read_exact(&mut data)
             .map_err(|_| "Unable to read seqloc payload")?;
 
-        let mut page_records = decode_seqloc_page(&data, &self.compression)
+        let mut seqloc = decode_seqloc_page_record(
+            &data,
+            &self.compression,
+            usize::try_from(loc.saturating_sub(page.first_ordinal))
+                .map_err(|_| "SeqLoc page index overflow")?,
+        )
             .map_err(|_| "Unable to decode seqloc page")?;
-        let page_idx = usize::try_from(loc.saturating_sub(page.first_ordinal))
-            .map_err(|_| "SeqLoc page index overflow")?;
-        let mut seqloc = page_records
-            .drain(page_idx..=page_idx)
-            .next()
-            .ok_or("Missing seqloc in page")?;
         if let Some(layout_id) = seqloc.fixed_layout_id {
             let layout = self
                 .fixed_layouts

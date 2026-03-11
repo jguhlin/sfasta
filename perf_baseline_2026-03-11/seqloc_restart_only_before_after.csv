@@ -1,0 +1,3 @@
+corpus,profile,before_file,after_file,before_size_bytes,after_size_bytes,delta_bytes,delta_percent,before_seqlocs_bytes,after_seqlocs_bytes,seqlocs_delta_bytes,seqlocs_delta_percent,before_faidx_mean_s,after_faidx_mean_s,faidx_delta_percent,before_convert_elapsed,after_convert_elapsed,convert_delta_percent
+uniprot_sprot,archive,/tmp/sfasta_restart_exp/uniprot_old.sfasta,/tmp/sfasta_restart_exp/uniprot_new.sfasta,65975589,64972185,-1003404,-1.5209,4354614,3351210,-1003404,-23.0427,19.71778144024,19.61867326784,-0.5026,86.90,61.95,-28.7112
+reads_100k_fastq,archive,/tmp/sfasta_restart_exp/reads100k_old.sfasta,/tmp/sfasta_restart_exp/reads100k_new.sfasta,4462109,4172387,-289722,-6.4928,529907,240185,-289722,-54.6736,8.04932128664,8.17190830884,1.5230,24.42,23.15,-5.2007
