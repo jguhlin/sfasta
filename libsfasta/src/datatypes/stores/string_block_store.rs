@@ -264,8 +264,10 @@ impl StringBlockStoreBuilder
             .add(input)
             .expect("Failed to add string to block store");
         if self.build_record_index {
-            let (offset, len) =
-                logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+            let (offset, len) = logical_offset_len_from_locs(
+                &locs,
+                self.inner.block_size as u32,
+            );
             self.record_index.push(offset);
             self.logical_end_offset = offset.saturating_add(u64::from(len));
         }
@@ -279,8 +281,10 @@ impl StringBlockStoreBuilder
             .add_bytes(input)
             .expect("Failed to add string to block store");
         if self.build_record_index {
-            let (offset, len) =
-                logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+            let (offset, len) = logical_offset_len_from_locs(
+                &locs,
+                self.inner.block_size as u32,
+            );
             self.record_index.push(offset);
             self.logical_end_offset = offset.saturating_add(u64::from(len));
         }

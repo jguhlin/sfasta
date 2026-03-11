@@ -170,8 +170,7 @@ impl SequenceTransformSample
                         self.ambiguous_bases.saturating_add(1);
                 }
                 _ => {
-                    self.other_bases =
-                        self.other_bases.saturating_add(1);
+                    self.other_bases = self.other_bases.saturating_add(1);
                 }
             }
         }
@@ -254,8 +253,7 @@ fn choose_smaller_store_codec(
         return current.clone();
     }
 
-    let improvement =
-        (baseline - best_size) as f64 / baseline.max(1) as f64;
+    let improvement = (baseline - best_size) as f64 / baseline.max(1) as f64;
     if improvement < min_improvement_ratio {
         return current.clone();
     }
@@ -1550,7 +1548,10 @@ impl Converter
             };
 
         let mut process_record =
-            |seqid: &[u8], seqheader: Option<&[u8]>, seq: &[u8], quals: Option<&[u8]>| {
+            |seqid: &[u8],
+             seqheader: Option<&[u8]>,
+             seq: &[u8],
+             quals: Option<&[u8]>| {
                 let score_locs = if let Some(quals) = quals {
                     let loc = scores.add_bytes(quals);
                     loc.unwrap()
@@ -1601,7 +1602,8 @@ impl Converter
                         if run.sequence_len == sequence_len
                             && run.scores_len == scores_len
                             && run.sequence_base_offset
-                                + (u64::try_from(run.records.len()).unwrap()
+                                + (u64::try_from(run.records.len())
+                                    .unwrap()
                                     * u64::from(run.sequence_len))
                                 == sequence_base_offset
                             && (run.scores_len == 0

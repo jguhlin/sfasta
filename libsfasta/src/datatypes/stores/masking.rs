@@ -296,23 +296,21 @@ impl Masking
         };
 
         match mode {
-            MASK_ENCODING_DENSE => {
-                arch.dispatch(|| {
-                    for (i, m) in payload.iter().enumerate() {
-                        seq[i] = if *m == 1 {
-                            seq[i].to_ascii_lowercase()
-                        } else {
-                            seq[i]
-                        };
-                    }
-                })
-            }
+            MASK_ENCODING_DENSE => arch.dispatch(|| {
+                for (i, m) in payload.iter().enumerate() {
+                    seq[i] = if *m == 1 {
+                        seq[i].to_ascii_lowercase()
+                    } else {
+                        seq[i]
+                    };
+                }
+            }),
             MASK_ENCODING_INTERVALS => {
                 let mut cursor = 0usize;
-                let seq_len =
-                    decode_varint_u32(payload, &mut cursor).unwrap_or(0) as usize;
-                let run_count =
-                    decode_varint_u32(payload, &mut cursor).unwrap_or(0) as usize;
+                let seq_len = decode_varint_u32(payload, &mut cursor)
+                    .unwrap_or(0) as usize;
+                let run_count = decode_varint_u32(payload, &mut cursor)
+                    .unwrap_or(0) as usize;
                 if seq_len != seq.len() {
                     return;
                 }

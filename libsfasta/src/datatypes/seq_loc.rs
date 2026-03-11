@@ -505,7 +505,8 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
 }
 
 #[inline]
-fn decode_u16_prefix(bytes: &[u8], offset: usize) -> Result<usize, &'static str>
+fn decode_u16_prefix(bytes: &[u8], offset: usize)
+-> Result<usize, &'static str>
 {
     let end = offset
         .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)
@@ -1488,8 +1489,9 @@ impl SeqLocsStore
                 .read_exact(&mut data)
                 .map_err(|_| "Unable to read seqloc payload")?;
 
-            let mut page_records = decode_seqloc_page_all(&data, &self.compression)
-                .map_err(|_| "Unable to decode seqloc page")?;
+            let mut page_records =
+                decode_seqloc_page_all(&data, &self.compression)
+                    .map_err(|_| "Unable to decode seqloc page")?;
             for seqloc in &mut page_records {
                 if let Some(layout_id) = seqloc.fixed_layout_id {
                     let layout = self
@@ -1546,7 +1548,7 @@ impl SeqLocsStore
             usize::try_from(loc.saturating_sub(page.first_ordinal))
                 .map_err(|_| "SeqLoc page index overflow")?,
         )
-            .map_err(|_| "Unable to decode seqloc page")?;
+        .map_err(|_| "Unable to decode seqloc page")?;
         if let Some(layout_id) = seqloc.fixed_layout_id {
             let layout = self
                 .fixed_layouts

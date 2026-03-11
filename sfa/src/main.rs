@@ -214,7 +214,8 @@ enum Commands
         /// Archive-oriented XZ compression profile
         #[clap(long)]
         archive_xz: bool,
-        /// Archive-oriented DNA compression profile using masked 2-bit packing
+        /// Archive-oriented DNA compression profile using masked
+        /// 2-bit packing
         #[clap(long)]
         archive_dna: bool,
         /// Archive-oriented compression profile

@@ -81,7 +81,8 @@ pub enum CompressionTransform
     None,
     /// Pack A/C/G/T into 2 bits.
     Pack2Bit,
-    /// Pack A/C/G/T densely and store sparse ambiguous bases separately.
+    /// Pack A/C/G/T densely and store sparse ambiguous bases
+    /// separately.
     Pack2BitMasked,
     /// Pack A/C/G/T/N/U into 3 bits.
     Pack3Bit,
@@ -272,7 +273,8 @@ const fn build_unpack2_quad_table() -> [[u8; 4]; 256]
 
 const PACK2_MASKED_CODE_TABLE: [u8; 256] = build_pack2_masked_code_table();
 const PACK2_MASKED_UPPER_TABLE: [u8; 256] = build_pack2_masked_upper_table();
-const PACK2_MASKED_ESCAPE_TABLE: [bool; 256] = build_pack2_masked_escape_table();
+const PACK2_MASKED_ESCAPE_TABLE: [bool; 256] =
+    build_pack2_masked_escape_table();
 const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table();
 
 const fn unpack_nucleotide_2bit(value: u8) -> u8
@@ -407,9 +409,8 @@ fn unpack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
     Ok(output)
 }
 
-fn pack_nucleotides_2bit_masked(
-    input: &[u8],
-) -> Result<Vec<u8>, std::io::Error>
+fn pack_nucleotides_2bit_masked(input: &[u8])
+-> Result<Vec<u8>, std::io::Error>
 {
     let mut output =
         Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
@@ -439,7 +440,10 @@ fn pack_nucleotides_2bit_masked(
 
     let mut prev_index = 0u32;
     for (idx, base) in escapes {
-        encode_varint_u64(u64::from(idx.saturating_sub(prev_index)), &mut output);
+        encode_varint_u64(
+            u64::from(idx.saturating_sub(prev_index)),
+            &mut output,
+        );
         output.push(base);
         prev_index = idx;
     }
@@ -520,19 +524,13 @@ fn pack_nucleotides_2bit_masked_chunked<const N: usize>(
     let mut base_index = 0usize;
     for chunk in chunks {
         pack_nucleotides_2bit_masked_scalar(
-            chunk,
-            base_index,
-            packed,
-            escapes,
+            chunk, base_index, packed, escapes,
         )?;
         base_index += N;
     }
     if !remainder.is_empty() {
         pack_nucleotides_2bit_masked_scalar(
-            remainder,
-            base_index,
-            packed,
-            escapes,
+            remainder, base_index, packed, escapes,
         )?;
     }
     Ok(())
@@ -603,14 +601,12 @@ fn unpack_nucleotides_2bit_masked(
     cursor += 4;
 
     let packed_len = len.div_ceil(4);
-    let packed_end = cursor
-        .checked_add(packed_len)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "masked 2-bit packed length overflow",
-            )
-        })?;
+    let packed_end = cursor.checked_add(packed_len).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "masked 2-bit packed length overflow",
+        )
+    })?;
     if packed_end + 4 > input.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -706,7 +702,8 @@ fn unpack_nucleotides_2bit_masked_fast(
             let (chunks, remainder) = pulp::as_arrays::<32, _>(packed);
             for chunk in chunks {
                 for &byte in chunk {
-                    output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+                    output
+                        .extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
                 }
             }
             for &byte in remainder {
