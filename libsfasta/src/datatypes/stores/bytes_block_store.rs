@@ -577,7 +577,10 @@ pub struct BytesBlockStore
     pub data: Option<Vec<u8>>, // Used for writing and reading...
 
     /// Cache of the last block to speed up accesses
-    cache: Option<(u32, Vec<u8>)>,
+    cache: Option<(u32, usize, Vec<u8>)>,
+
+    /// Scratch storage for compressed on-disk block bytes.
+    compressed_scratch: Vec<u8>,
 }
 
 impl BytesBlockStore
@@ -586,19 +589,67 @@ impl BytesBlockStore
     where
         R: Read + Seek + Send + Sync,
     {
-        if self.cache.is_some() && self.cache.as_ref().unwrap().0 == block {
-            return self.cache.as_ref().unwrap().1.clone();
-        } else {
+        self.ensure_block_cached(in_buf, block).to_vec()
+    }
+
+    fn ensure_block_cached<R>(&mut self, in_buf: &mut R, block: u32) -> &[u8]
+    where
+        R: Read + Seek + Send + Sync,
+    {
+        let cache_hit = self
+            .cache
+            .as_ref()
+            .is_some_and(|(cached_block, _, _)| *cached_block == block);
+        if !cache_hit {
             let mut cache = match self.cache.take() {
-                Some(x) => x,
-                None => (block, vec![0; self.block_size as usize]),
+                Some((_, _, data)) => (block, 0usize, data),
+                None => (
+                    block,
+                    0usize,
+                    Vec::with_capacity(self.block_size as usize),
+                ),
             };
             cache.0 = block;
-
-            self.get_block_uncached(in_buf, block, &mut cache.1);
+            self.read_block_uncached_into_vec(in_buf, block, &mut cache.2);
+            cache.1 = cache.2.len();
             self.cache = Some(cache);
-            return self.cache.as_ref().unwrap().1.clone();
         }
+
+        let (_, len, data) = self.cache.as_ref().expect("cache initialized");
+        &data[..*len]
+    }
+
+    fn read_block_uncached_into_vec<R>(
+        &mut self,
+        mut in_buf: &mut R,
+        block: u32,
+        buffer: &mut Vec<u8>,
+    ) where
+        R: Read + Seek + Send + Sync,
+    {
+        let block_location =
+            self.block_locations.lookup(block as u64).unwrap().offset();
+
+        in_buf.seek(SeekFrom::Start(block_location)).unwrap();
+        let compressed_len = read_u32_le(&mut in_buf).unwrap() as usize;
+        self.compressed_scratch.resize(compressed_len, 0);
+        in_buf
+            .read_exact(&mut self.compressed_scratch[..compressed_len])
+            .unwrap();
+        self.compression_config
+            .decompress_into(&self.compressed_scratch[..compressed_len], buffer)
+            .unwrap();
+    }
+
+    pub fn get_block_uncached_vec<R>(
+        &mut self,
+        mut in_buf: &mut R,
+        block: u32,
+        buffer: &mut Vec<u8>,
+    ) where
+        R: Read + Seek + Send + Sync,
+    {
+        self.read_block_uncached_into_vec(&mut in_buf, block, buffer);
     }
 
     pub fn get_block_uncached<R>(
@@ -609,22 +660,23 @@ impl BytesBlockStore
     ) where
         R: Read + Seek + Send + Sync,
     {
-        let block_location =
-            self.block_locations.lookup(block as u64).unwrap().offset();
+        let mut scratch = Vec::with_capacity(buffer.len());
+        self.read_block_uncached_into_vec(&mut in_buf, block, &mut scratch);
+        debug_assert!(scratch.len() <= buffer.len());
+        buffer[..scratch.len()].copy_from_slice(&scratch);
+    }
 
-        in_buf.seek(SeekFrom::Start(block_location)).unwrap();
-        let compressed_len = read_u32_le(&mut in_buf).unwrap() as usize;
-        let mut compressed_block = vec![0u8; compressed_len];
-        in_buf.read_exact(&mut compressed_block).unwrap();
-
-        let decompressed = self
-            .compression_config
-            .decompress(&compressed_block)
-            .unwrap();
-
-        debug_assert!(decompressed.len() <= buffer.len());
-
-        buffer[..decompressed.len()].copy_from_slice(&decompressed);
+    pub fn append_loc<R>(
+        &mut self,
+        in_buf: &mut R,
+        loc: &Loc,
+        out: &mut Vec<u8>,
+    ) where
+        R: Read + Seek + Send + Sync,
+    {
+        let block = self.ensure_block_cached(in_buf, loc.block);
+        let end = loc.start as usize + loc.len as usize;
+        out.extend_from_slice(&block[loc.start as usize..end]);
     }
 
     pub fn get<R>(&mut self, in_buf: &mut R, loc: &[Loc]) -> Vec<u8>
@@ -638,8 +690,9 @@ impl BytesBlockStore
         // until a dedicated length estimator is added.
         // let len = loc.iter().fold(0, |acc, x| acc + x.len as usize);
 
-        // let mut result = Vec::with_capacity(len + 8192);
-        let mut result = Vec::new();
+        let total_len =
+            loc.iter().fold(0usize, |acc, item| acc + item.len as usize);
+        let mut result = Vec::with_capacity(total_len);
 
         if self.data.is_some() {
             let loc0 = &loc[0];
@@ -657,15 +710,10 @@ impl BytesBlockStore
 
             result.extend_from_slice(&self.data.as_ref().unwrap()[start..end]);
         } else {
-            for l in loc.iter().map(|x| x) {
-                let block = self.get_block(in_buf, l.block);
-
+            for l in loc.iter() {
                 #[cfg(test)]
                 assert!(l.start + l.len <= block_size);
-
-                let end = l.start as usize + l.len as usize;
-
-                result.extend_from_slice(&block[l.start as usize..end]);
+                self.append_loc(in_buf, l, &mut result);
             }
         }
 
@@ -751,6 +799,7 @@ impl BytesBlockStore
             block_size,
             data: None,
             cache: None,
+            compressed_scratch: Vec::new(),
             compression_config,
         })
     }

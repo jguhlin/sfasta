@@ -1,0 +1,4 @@
+command,mean,stddev,median,user,system,min,max
+python /tmp/bench_ml_sampling.py --file /tmp/uniprot_ml_current.sfasta --mode serial_windows --count 2000 --window-len 256 --min-len 256 --seed 7 --threads 8,1.57999694016,0.02545383128497377,1.5899591797600001,1.4295543599999998,0.14999215999999999,1.54559519376,1.60706667776
+python /tmp/bench_ml_sampling.py --file /tmp/uniprot_ml_current.sfasta --mode parallel_windows --count 2000 --window-len 256 --min-len 256 --seed 7 --threads 8,0.69138767896,0.01882907647225579,0.6877651247600001,1.33840856,0.28349316,0.66396354376,0.71010128076
+python /tmp/bench_ml_sampling.py --file /tmp/uniprot_ml_current.sfasta --mode parallel_sample_fetch --count 2000 --window-len 256 --min-len 256 --seed 7 --threads 8,1.15806755896,0.0056043849715355235,1.15679183376,1.70566816,0.37351796,1.15134042876,1.1666088297600001

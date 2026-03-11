@@ -1434,6 +1434,54 @@ impl CompressionConfig
 
         self.pre_compression_transform.reverse(&decompressed)
     }
+
+    pub fn decompress_into(
+        &self,
+        bytes: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<(), std::io::Error>
+    {
+        match self.compression_type {
+            CompressionType::ZSTD => {
+                output.clear();
+                ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
+                    zstd_decompressor
+                        .decompress_to_buffer(bytes, output)
+                        .map(|_| ())
+                })?;
+                if !matches!(
+                    self.pre_compression_transform,
+                    CompressionTransform::None
+                ) {
+                    let reversed =
+                        self.pre_compression_transform.reverse(output)?;
+                    output.clear();
+                    output.extend_from_slice(&reversed);
+                }
+                Ok(())
+            }
+            CompressionType::NONE => {
+                output.clear();
+                output.extend_from_slice(bytes);
+                if !matches!(
+                    self.pre_compression_transform,
+                    CompressionTransform::None
+                ) {
+                    let reversed =
+                        self.pre_compression_transform.reverse(output)?;
+                    output.clear();
+                    output.extend_from_slice(&reversed);
+                }
+                Ok(())
+            }
+            _ => {
+                let decompressed = self.decompress(bytes)?;
+                output.clear();
+                output.extend_from_slice(&decompressed);
+                Ok(())
+            }
+        }
+    }
 }
 
 pub(crate) fn write_compression_config<W>(

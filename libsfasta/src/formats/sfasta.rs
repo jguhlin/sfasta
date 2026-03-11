@@ -957,8 +957,7 @@ impl IdIndex
                             pages,
                             *page_ids_contiguous,
                             page_id,
-                        )
-                        else {
+                        ) else {
                             state =
                                 crate::libcompression::SearchState::NotFound;
                             continue;
@@ -1121,8 +1120,7 @@ impl IdIndex
                             pages,
                             *page_ids_contiguous,
                             page_id,
-                        )
-                        else {
+                        ) else {
                             state =
                                 crate::libcompression::SearchState::NotFound;
                             continue;
@@ -1251,7 +1249,8 @@ impl IdIndex
             }
         }
 
-        pages.binary_search_by_key(&page_id, |entry| entry.page_id)
+        pages
+            .binary_search_by_key(&page_id, |entry| entry.page_id)
             .ok()
             .and_then(|idx| pages.get(idx))
     }
@@ -1989,18 +1988,17 @@ impl<'sfa> Sfasta<'sfa>
     {
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
 
-        let mut seq: Vec<u8> = Vec::new();
+        let total_len = seqloc
+            .iter()
+            .fold(0usize, |acc, loc| acc + loc.len as usize);
+        let mut seq: Vec<u8> = Vec::with_capacity(total_len);
 
-        seqloc.iter().for_each(|l| {
-            let seqblock = self
-                .sequenceblocks
+        for l in seqloc {
+            self.sequenceblocks
                 .as_mut()
                 .unwrap()
-                .get_block(&mut *buf, l.block);
-            seq.extend_from_slice(
-                &seqblock[l.start as usize..(l.start + l.len) as usize],
-            );
-        });
+                .append_loc(&mut *buf, l, &mut seq);
+        }
 
         if !maskingloc.is_empty() && self.masking.is_some() {
             let masking = self.masking.as_mut().unwrap();
@@ -2015,21 +2013,22 @@ impl<'sfa> Sfasta<'sfa>
         seqloc: &SeqLoc,
     ) -> Result<Vec<u8>, &'static str>
     {
-        let mut seq: Vec<u8> = Vec::new();
+        let locs = seqloc.sequence_locs(self.get_block_size());
+        let total_len =
+            locs.iter().fold(0usize, |acc, loc| acc + loc.len as usize);
+        let mut seq: Vec<u8> = Vec::with_capacity(total_len);
 
         assert!(seqloc.has_sequence());
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        let locs = seqloc.sequence_locs(self.get_block_size());
 
-        let mut buffer = vec![0u8; self.get_block_size() as usize];
+        let mut buffer = Vec::with_capacity(self.get_block_size() as usize);
 
         locs.iter().for_each(|l| {
-            self.sequenceblocks.as_mut().unwrap().get_block_uncached(
-                &mut *buf,
-                l.block,
-                &mut buffer,
-            );
+            self.sequenceblocks
+                .as_mut()
+                .unwrap()
+                .get_block_uncached_vec(&mut *buf, l.block, &mut buffer);
             seq.extend_from_slice(
                 &buffer[l.start as usize..(l.start + l.len) as usize],
             );
@@ -2050,20 +2049,17 @@ impl<'sfa> Sfasta<'sfa>
         locs: &[Loc],
     ) -> Result<Vec<u8>, &'static str>
     {
-        let mut seq: Vec<u8> = Vec::with_capacity(1024);
+        let total_len =
+            locs.iter().fold(0usize, |acc, loc| acc + loc.len as usize);
+        let mut seq: Vec<u8> = Vec::with_capacity(total_len);
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
 
-        // Once stabilized, use write_all_vectored
-        for l in locs.iter().map(|x| x) {
-            let seqblock = self
-                .sequenceblocks
+        for l in locs {
+            self.sequenceblocks
                 .as_mut()
                 .unwrap()
-                .get_block(&mut *buf, l.block);
-            seq.extend_from_slice(
-                &seqblock[l.start as usize..(l.start + l.len) as usize],
-            );
+                .append_loc(&mut *buf, l, &mut seq);
         }
 
         Ok(seq)
@@ -2075,18 +2071,20 @@ impl<'sfa> Sfasta<'sfa>
         locs: &[Loc],
     ) -> Result<Vec<u8>, &'static str>
     {
-        let mut seq: Vec<u8> = Vec::with_capacity(256);
+        let total_len =
+            locs.iter().fold(0usize, |acc, loc| acc + loc.len as usize);
+        let mut seq: Vec<u8> = Vec::with_capacity(total_len);
 
         let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-        let mut buffer =
-            vec![0u8; self.sequenceblocks.as_ref().unwrap().block_size()];
+        let mut buffer = Vec::with_capacity(
+            self.sequenceblocks.as_ref().unwrap().block_size(),
+        );
 
         locs.iter().for_each(|l| {
-            self.sequenceblocks.as_mut().unwrap().get_block_uncached(
-                &mut *buf,
-                l.block,
-                &mut buffer,
-            );
+            self.sequenceblocks
+                .as_mut()
+                .unwrap()
+                .get_block_uncached_vec(&mut *buf, l.block, &mut buffer);
             seq.extend_from_slice(
                 &buffer[l.start as usize..(l.start + l.len) as usize],
             );
