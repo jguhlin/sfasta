@@ -53,18 +53,30 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 `--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
 `--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 
+Preset geometry summary:
+
+| Preset | Paged metadata geometry | `id_index` geometry |
+| --- | --- | --- |
+| `fast` | `random` (`128 / 8`) | `256 / 256 / 8` |
+| `fastest` | `random` (`128 / 8`) | `256 / 256 / 8` |
+| `default` | `balanced` (`256 / 16`) | `256 / 256 / 16` |
+| `small` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
+| `smallest` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
+| `archive` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
+| `archive-xz` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
+
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```
 sfa convert -p myprofile.yml reads.fastq
 ```
 
-Custom profiles can also tune the on-disk ID index:
+Advanced tuning: custom profiles can also tune the on-disk ID index:
 
 - `id_index.order`
 - `id_index.branch_factor`
 - `id_index.front_coded_restart`
 
-The same controls are available directly on the CLI:
+The same advanced controls are available directly on the CLI:
 
 ```bash
 sfa convert \
@@ -138,6 +150,10 @@ sfa convert \
   --ordinal-id-restart-interval 32 \
   reads.fastq
 ```
+
+For most users, the built-in presets are the intended interface. The raw
+geometry and `id_index` flags are for benchmarking, custom profiles, and
+programmatic tuning.
 
 View a file:
 ```bash

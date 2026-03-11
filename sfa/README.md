@@ -77,6 +77,15 @@ Equivalent CLI flags are also available:
 
 `sfa convert --id-index-order 256 --id-index-branch-factor 256 --id-index-front-coded-restart 16 reads.fastq`
 
+Preset geometry summary:
+
+| Preset | Paged metadata | `id_index` |
+| --- | --- | --- |
+| `fast` / `fastest` | `128 / 8` | `256 / 256 / 8` |
+| `default` | `256 / 16` | `256 / 256 / 16` |
+| `small` / `smallest` | `1024 / 64` | `1024 / 1024 / 32` |
+| `archive` / `archive-xz` | `1024 / 64` | `4096 / 4096 / 64` |
+
 Paged `seqlocs` and ordinal-ID stores also support named geometry modes:
 
 `sfa convert --page-geometry balanced reads.fastq`
@@ -93,6 +102,9 @@ View a file:
 
 Archive presets use larger blocks and a wider on-disk ID index to reduce
 metadata footprint on large FASTA-heavy corpora.
+
+For most users, the preset flags are the intended interface. The raw
+geometry and `id_index` knobs are advanced tuning controls.
 
 Query a file by sequence ID:
 
