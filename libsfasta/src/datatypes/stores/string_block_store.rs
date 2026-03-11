@@ -93,6 +93,7 @@ pub struct StringBlockStoreBuilder
     record_index: Vec<u64>,
     logical_end_offset: u64,
     record_index_pos: u64,
+    build_record_index: bool,
 }
 
 impl Default for StringBlockStoreBuilder
@@ -111,6 +112,7 @@ impl Default for StringBlockStoreBuilder
             record_index: Vec::new(),
             logical_end_offset: 0,
             record_index_pos: 0,
+            build_record_index: true,
         }
     }
 }
@@ -212,6 +214,11 @@ impl StringBlockStoreBuilder
     {
         self.inner.write_block_locations(&mut out_buf)?;
 
+        if !self.build_record_index {
+            self.record_index_pos = 0;
+            return Ok(());
+        }
+
         let mut record_index = PagedArrayBuilder::<OffsetOnly>::new(
             STRING_RECORD_INDEX_PAGE_ITEMS,
         );
@@ -242,16 +249,26 @@ impl StringBlockStoreBuilder
         self
     }
 
+    pub fn without_record_index(mut self) -> Self
+    {
+        self.build_record_index = false;
+        self.record_index.clear();
+        self.logical_end_offset = 0;
+        self
+    }
+
     pub fn add(&mut self, input: Vec<u8>) -> Vec<Loc>
     {
         let locs = self
             .inner
             .add(input)
             .expect("Failed to add string to block store");
-        let (offset, len) =
-            logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
-        self.record_index.push(offset);
-        self.logical_end_offset = offset.saturating_add(u64::from(len));
+        if self.build_record_index {
+            let (offset, len) =
+                logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+            self.record_index.push(offset);
+            self.logical_end_offset = offset.saturating_add(u64::from(len));
+        }
         locs
     }
 
@@ -261,10 +278,12 @@ impl StringBlockStoreBuilder
             .inner
             .add_bytes(input)
             .expect("Failed to add string to block store");
-        let (offset, len) =
-            logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
-        self.record_index.push(offset);
-        self.logical_end_offset = offset.saturating_add(u64::from(len));
+        if self.build_record_index {
+            let (offset, len) =
+                logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+            self.record_index.push(offset);
+            self.logical_end_offset = offset.saturating_add(u64::from(len));
+        }
         locs
     }
 }
@@ -419,7 +438,6 @@ impl StringBlockStore
 mod tests
 {
     use super::*;
-
     #[test]
     fn test_add_id()
     {

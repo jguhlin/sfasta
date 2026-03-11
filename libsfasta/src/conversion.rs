@@ -1086,6 +1086,7 @@ impl Converter
 
         let mut headers = StringBlockStoreBuilder::default()
             .with_block_size(block_size as usize)
+            .without_record_index()
             .with_compression(self.compression_profile.data.headers.clone())
             .with_tree_compression(
                 self.compression_profile.index.headers.clone(),
