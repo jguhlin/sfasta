@@ -28,7 +28,7 @@ log = "0.4.29"
 env_logger = "0.11.9"
 crossbeam = "0.8.4"
 static_assertions = "1.1.0"
-bincode = { version = "2.0.0-rc.3" } #, features = ["serde"] }
+bincode = { version = "2.0.1" }
 bytelines = { version = "2.5", default-features = false }
 simdutf8 = {version = "0.1.5", features = ["aarch64_neon"] }
 itertools = "0.14"
@@ -46,7 +46,7 @@ bzip2 = { version = "0.6", features = ["static"] }
 binout = "0.3"
 rayon = "1.10.0"
 num = { version = "0.4.3", features = ["alloc", "libm"] }
-pulp = "0.22"
+pulp = { version = "0.22", optional = true }
 
 # getrandom = { version = "0.2.10", features = ["js"] }
 # bumpalo = "3.13.0"
@@ -65,8 +65,9 @@ futures = "0.3.31"
 nix = { version = "0.31.2", features = ["fs"] }
 
 [features]
-default = ["openzl"]
+default = ["openzl", "simd"]
 openzl = ["dep:rust-openzl", "dep:rust-openzl-sys"]
+simd = ["dep:pulp"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.114"

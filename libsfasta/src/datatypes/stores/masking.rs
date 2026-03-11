@@ -16,8 +16,6 @@ use crate::{
     libcompression::*,
 };
 
-use pulp::Arch;
-
 const MASK_ENCODING_DENSE: u8 = 0;
 const MASK_ENCODING_INTERVALS: u8 = 1;
 
@@ -225,9 +223,7 @@ impl MaskingStoreBuilder
 
     pub fn add_bytes(&mut self, seq: &[u8]) -> Vec<Loc>
     {
-        let arch = Arch::new();
-
-        if arch.dispatch(|| seq.iter().all(|x| !x.is_ascii_lowercase())) {
+        if seq.iter().all(|x| !x.is_ascii_lowercase()) {
             return Vec::new();
         }
 
@@ -288,15 +284,13 @@ impl Masking
     ) where
         R: Read + Seek + Send + Sync,
     {
-        let arch = Arch::new();
-
         let mask_raw = self.inner.get(in_buf, loc);
         let Some((&mode, payload)) = mask_raw.split_first() else {
             return;
         };
 
         match mode {
-            MASK_ENCODING_DENSE => arch.dispatch(|| {
+            MASK_ENCODING_DENSE => {
                 for (i, m) in payload.iter().enumerate() {
                     seq[i] = if *m == 1 {
                         seq[i].to_ascii_lowercase()
@@ -304,7 +298,7 @@ impl Masking
                         seq[i]
                     };
                 }
-            }),
+            }
             MASK_ENCODING_INTERVALS => {
                 let mut cursor = 0usize;
                 let seq_len = decode_varint_u32(payload, &mut cursor)
@@ -353,8 +347,6 @@ impl Masking
             return;
         }
 
-        let arch = Arch::new();
-
         let mask_raw = self.inner.get(in_buf, loc);
         let Some((&mode, payload)) = mask_raw.split_first() else {
             return;
@@ -369,13 +361,11 @@ impl Masking
                 let Some(mask_slice) = payload.get(start..end) else {
                     return;
                 };
-                arch.dispatch(|| {
-                    for (i, m) in mask_slice.iter().enumerate() {
-                        if *m == 1 {
-                            seq[i] = seq[i].to_ascii_lowercase();
-                        }
+                for (i, m) in mask_slice.iter().enumerate() {
+                    if *m == 1 {
+                        seq[i] = seq[i].to_ascii_lowercase();
                     }
-                });
+                }
             }
             MASK_ENCODING_INTERVALS => {
                 let mut cursor = 0usize;

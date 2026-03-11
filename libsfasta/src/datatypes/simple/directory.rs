@@ -1,7 +1,5 @@
 use std::num::NonZeroU64;
 
-use pulp::Arch;
-
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
 pub struct DirectoryOnDisk
 {
@@ -83,17 +81,14 @@ impl DirectoryOnDisk
             self.signals_loc,
         ];
 
-        let arch = Arch::new();
-        arch.dispatch(|| {
-            if values.iter().any(|&x| x > buffer_length) {
-                Err(format!(
-                    "Some location is outside of buffer: {:?} > {}",
-                    values, buffer_length
-                ))
-            } else {
-                Ok(())
-            }
-        })
+        if values.iter().any(|&x| x > buffer_length) {
+            Err(format!(
+                "Some location is outside of buffer: {:?} > {}",
+                values, buffer_length
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 

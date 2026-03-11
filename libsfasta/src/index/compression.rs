@@ -3,7 +3,6 @@ extern crate core_affinity;
 use serde::{Deserialize, Serialize};
 
 use std::{
-    ffi::CStr,
     io::{self, Read, Write},
     sync::{
         Arc,
@@ -13,6 +12,8 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
+#[cfg(feature = "openzl")]
+use std::ffi::CStr;
 
 use lz4_flex::block::{compress_prepend_size, decompress_size_prepended};
 
@@ -30,6 +31,7 @@ thread_local! {
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
+#[cfg(feature = "simd")]
 use pulp::{Arch, Simd, WithSimd};
 
 #[cfg(feature = "openzl")]
@@ -457,7 +459,7 @@ fn pack_nucleotides_2bit_masked_fast(
     escapes: &mut Vec<(u32, u8)>,
 ) -> Result<(), std::io::Error>
 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     {
         Arch::new().dispatch(Pack2BitMaskedOp {
             input,
@@ -466,12 +468,13 @@ fn pack_nucleotides_2bit_masked_fast(
         })
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(not(feature = "simd"), target_arch = "wasm32"))]
     {
         pack_nucleotides_2bit_masked_scalar(input, 0, packed, escapes)
     }
 }
 
+#[cfg(feature = "simd")]
 struct Pack2BitMaskedOp<'a>
 {
     input: &'a [u8],
@@ -479,6 +482,7 @@ struct Pack2BitMaskedOp<'a>
     escapes: &'a mut Vec<(u32, u8)>,
 }
 
+#[cfg(feature = "simd")]
 impl WithSimd for Pack2BitMaskedOp<'_>
 {
     type Output = Result<(), std::io::Error>;
@@ -514,6 +518,7 @@ impl WithSimd for Pack2BitMaskedOp<'_>
     }
 }
 
+#[cfg(feature = "simd")]
 fn pack_nucleotides_2bit_masked_chunked<const N: usize>(
     input: &[u8],
     packed: &mut Vec<u8>,
@@ -696,7 +701,7 @@ fn unpack_nucleotides_2bit_masked_fast(
     let packed = &input[4..];
     let mut output = Vec::with_capacity(len);
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     {
         Arch::new().dispatch(|| {
             let (chunks, remainder) = pulp::as_arrays::<32, _>(packed);
@@ -712,7 +717,7 @@ fn unpack_nucleotides_2bit_masked_fast(
         });
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(not(feature = "simd"), target_arch = "wasm32"))]
     {
         for &byte in packed {
             output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
