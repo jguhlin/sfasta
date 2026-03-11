@@ -109,7 +109,27 @@ fn default_id_index_branch_factor() -> usize
 
 fn default_id_index_front_coded_restart() -> usize
 {
-    2
+    16
+}
+
+fn default_seqloc_page_target_records() -> usize
+{
+    256
+}
+
+fn default_seqloc_restart_interval() -> usize
+{
+    16
+}
+
+fn default_ordinal_id_page_target_records() -> usize
+{
+    256
+}
+
+fn default_ordinal_id_restart_interval() -> usize
+{
+    16
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -146,7 +166,7 @@ impl IdIndexCompressionProfile
             compression,
             order: 256,
             branch_factor: 256,
-            front_coded_restart: 2,
+            front_coded_restart: 16,
         }
     }
 }
@@ -234,6 +254,12 @@ impl CompressionProfile
             data: DataCompressionProfile::splat(config.clone()),
             index: IndexCompressionProfile::splat(config.clone()),
             seqlocs: config.clone(),
+            seqloc_page_target_records: default_seqloc_page_target_records(),
+            seqloc_restart_interval: default_seqloc_restart_interval(),
+            ordinal_id_page_target_records:
+                default_ordinal_id_page_target_records(),
+            ordinal_id_restart_interval:
+                default_ordinal_id_restart_interval(),
             id_index: IdIndexCompressionProfile::from_compression(config),
         }
     }
@@ -280,6 +306,14 @@ pub struct CompressionProfile
     pub data: DataCompressionProfile,
     pub index: IndexCompressionProfile,
     pub seqlocs: CompressionConfig,
+    #[serde(default = "default_seqloc_page_target_records")]
+    pub seqloc_page_target_records: usize,
+    #[serde(default = "default_seqloc_restart_interval")]
+    pub seqloc_restart_interval: usize,
+    #[serde(default = "default_ordinal_id_page_target_records")]
+    pub ordinal_id_page_target_records: usize,
+    #[serde(default = "default_ordinal_id_restart_interval")]
+    pub ordinal_id_restart_interval: usize,
     pub id_index: IdIndexCompressionProfile,
 }
 
@@ -413,6 +447,12 @@ impl CompressionProfile
             data,
             index,
             seqlocs,
+            seqloc_page_target_records: default_seqloc_page_target_records(),
+            seqloc_restart_interval: default_seqloc_restart_interval(),
+            ordinal_id_page_target_records:
+                default_ordinal_id_page_target_records(),
+            ordinal_id_restart_interval:
+                default_ordinal_id_restart_interval(),
             id_index: IdIndexCompressionProfile {
                 compression: id_index_compression,
                 order: Self::read_u32_as_usize(order)?,

@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{datatypes::CompressionProfile, libcompression::CompressionConfig};
+use crate::index::paged_array::PagedArray;
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
 
@@ -53,6 +54,7 @@ pub struct BlockStoreStats
     pub header_bytes: u64,
     pub block_data_bytes: u64,
     pub block_index_bytes: u64,
+    pub record_index_bytes: u64,
     pub trailing_bytes: u64,
     pub block_count: usize,
     pub block_size: u32,
@@ -69,6 +71,9 @@ pub struct SeqLocStoreStats
     pub payload_bytes: u64,
     pub index_bytes: u64,
     pub entries: usize,
+    pub page_count: usize,
+    pub page_target_records: usize,
+    pub restart_interval: usize,
     pub compression: CompressionConfig,
     pub fixed_layouts: FixedLayoutStats,
 }
@@ -84,6 +89,16 @@ pub struct IdIndexStats
 }
 
 #[derive(Debug, Clone)]
+pub struct OrdinalIdStoreStats
+{
+    pub total_bytes: u64,
+    pub page_count: usize,
+    pub entries: usize,
+    pub page_target_records: usize,
+    pub restart_interval: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct SfastaFileStats
 {
     pub file_bytes: u64,
@@ -91,7 +106,7 @@ pub struct SfastaFileStats
     pub compression_profile: CompressionProfileKind,
     pub header_bytes: u64,
     pub sequences: Option<BlockStoreStats>,
-    pub ids: Option<BlockStoreStats>,
+    pub ids: Option<OrdinalIdStoreStats>,
     pub headers: Option<BlockStoreStats>,
     pub scores: Option<BlockStoreStats>,
     pub masking: Option<BlockStoreStats>,
@@ -421,10 +436,57 @@ where
         header_bytes,
         block_data_bytes,
         block_index_bytes,
+        record_index_bytes: 0,
         trailing_bytes: 0,
         block_count,
         block_size: store.block_size,
         compression: store.compression_config,
+    })
+}
+
+fn inspect_string_store<R>(
+    input: &mut R,
+    offset: u64,
+    stream_compression: &CompressionConfig,
+) -> Result<BlockStoreStats, String>
+where
+    R: Read + Seek + Send + Sync + BufRead,
+{
+    let mut stats = inspect_block_store(input, offset, stream_compression)?;
+    let store = StringBlockStore::from_buffer_with_compression_config(
+        input,
+        offset,
+        Some(stream_compression),
+    )?;
+    let record_index_bytes = if store.record_index_pos() > 0 {
+        let record_index = PagedArray::<crate::index::fixed_width::OffsetOnly>::from_buffer(
+            input,
+            store.record_index_pos(),
+        )
+        .map_err(|e| e.to_string())?;
+        record_index.encoded_total_len()
+    } else {
+        0
+    };
+    stats.record_index_bytes = record_index_bytes;
+    stats.total_bytes = stats.total_bytes.saturating_add(record_index_bytes);
+    Ok(stats)
+}
+
+fn inspect_ordinal_id_store<R>(
+    input: &mut R,
+    offset: u64,
+) -> Result<OrdinalIdStoreStats, String>
+where
+    R: Read + Seek + Send + Sync + BufRead,
+{
+    let store = OrdinalIdStore::from_buffer(offset, input)?;
+    Ok(OrdinalIdStoreStats {
+        total_bytes: store.encoded_total_len(),
+        page_count: store.page_count(),
+        entries: store.count(),
+        page_target_records: store.page_target_records(),
+        restart_interval: store.restart_interval(),
     })
 }
 
@@ -495,14 +557,14 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
 
     let ids = if directory.ids_loc > 0 {
         let offset = directory.ids_loc;
-        Some(inspect_block_store(&mut input, offset, &active_profile.data.ids)?)
+        Some(inspect_ordinal_id_store(&mut input, offset)?)
     } else {
         None
     };
 
     let headers = if directory.headers_loc > 0 {
         let offset = directory.headers_loc;
-        Some(inspect_block_store(
+        Some(inspect_string_store(
             &mut input,
             offset,
             &active_profile.data.headers,
@@ -544,6 +606,9 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
             payload_bytes: store.payload_len_bytes(),
             index_bytes: store.encoded_index_len(),
             entries: store.len(&mut input),
+            page_count: store.page_count(),
+            page_target_records: store.page_target_records(),
+            restart_interval: store.restart_interval(),
             compression: store.compression_config().clone(),
             fixed_layouts: store.fixed_layout_stats(parameters.block_size),
         })
@@ -1279,7 +1344,7 @@ pub struct Sfasta<'sfa>
     pub sequenceblocks: Option<BytesBlockStore>,
     pub seqlocs: Option<SeqLocsStore>,
     pub headers: Option<StringBlockStore>,
-    pub ids: Option<StringBlockStore>,
+    pub ids: Option<OrdinalIdStore>,
     pub masking: Option<Masking>,
 }
 
@@ -1353,21 +1418,15 @@ impl<'sfa> Sfasta<'sfa>
     pub fn get_sequence_by_id(
         &mut self,
         id: &str,
-    ) -> Result<Option<Sequence>, &str>
+    ) -> Result<Option<Sequence>, &'static str>
     {
-        let matches = self.find(id).expect("Unable to find entry");
-        if matches.is_none() {
+        let Some(ordinal) = self.lookup_ordinal(id)? else {
             return Ok(None);
-        }
-
-        let matches = matches.unwrap().clone();
-
-        let id = if matches.has_ids() {
-            Some(self.get_id(matches.get_ids()).unwrap().into_bytes())
-            // NOTE: id extraction only.
-        } else {
-            None
         };
+        let matches = self
+            .get_seqloc(ordinal as usize)?
+            .ok_or("Missing seqloc")?;
+        let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
 
         let header = if matches.has_headers() {
             Some(self.get_header(matches.get_headers()).unwrap().into())
@@ -1405,7 +1464,7 @@ impl<'sfa> Sfasta<'sfa>
     pub fn get_sequence_by_ids(
         &mut self,
         ids: &[&str],
-    ) -> Result<Vec<Option<Sequence>>, &str>
+    ) -> Result<Vec<Option<Sequence>>, &'static str>
     {
         assert!(self.index.is_some(), "Sfasta index not present");
 
@@ -1418,24 +1477,17 @@ impl<'sfa> Sfasta<'sfa>
         let mut out = Vec::with_capacity(ids.len());
         for maybe_loc in positions {
             match maybe_loc {
-                Some(location) => {
+                Some(ordinal) => {
                     let seqloc = {
                         let mut in_buf =
                             &mut *self.buf.as_ref().unwrap().write().unwrap();
                         self.seqlocs
                             .as_mut()
                             .unwrap()
-                            .get_seqloc(&mut in_buf, location)?
+                            .get_seqloc(&mut in_buf, ordinal)?
                     }
                     .ok_or("Missing seqloc")?;
-
-                    let id = if seqloc.has_ids() {
-                        Some(
-                            self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
-                        )
-                    } else {
-                        None
-                    };
+                    let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
                     let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
@@ -1485,7 +1537,7 @@ impl<'sfa> Sfasta<'sfa>
 
         assert!(seqloc.has_sequence());
 
-        self.get_sequence_by_seqloc(&seqloc)
+        self.get_sequence_by_seqloc_at(idx as u32, &seqloc)
     }
 
     pub fn get_sequence_by_seqloc(
@@ -1493,12 +1545,6 @@ impl<'sfa> Sfasta<'sfa>
         seqloc: &SeqLoc,
     ) -> Result<Option<Sequence>, &'static str>
     {
-        let id = if seqloc.has_ids() {
-            Some(self.get_id(seqloc.get_ids()).unwrap().into_bytes())
-        } else {
-            None
-        };
-
         let header = if seqloc.has_headers() {
             Some(self.get_header(seqloc.get_headers()).unwrap().into())
             // NOTE: header extraction only.
@@ -1522,6 +1568,39 @@ impl<'sfa> Sfasta<'sfa>
         // } else {
         // None
         // };
+
+        Ok(Some(Sequence {
+            sequence,
+            id: None,
+            header,
+            scores: None,
+            offset: 0,
+        }))
+    }
+
+    pub fn get_sequence_by_seqloc_at(
+        &mut self,
+        ordinal: u32,
+        seqloc: &SeqLoc,
+    ) -> Result<Option<Sequence>, &'static str>
+    {
+        let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
+
+        let header = if seqloc.has_headers() {
+            Some(self.get_header(seqloc.get_headers()).unwrap().into())
+        } else {
+            None
+        };
+
+        let sequence = if seqloc.has_sequence() {
+            let sequence_locs = seqloc.sequence_locs(self.get_block_size());
+            Some(
+                self.get_sequence(&sequence_locs, seqloc.get_masking())
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
 
         Ok(Some(Sequence {
             sequence,
@@ -1724,6 +1803,32 @@ impl<'sfa> Sfasta<'sfa>
         }
     }
 
+    pub fn find_with_ordinal(
+        &mut self,
+        x: &str,
+    ) -> Result<Option<(u32, SeqLoc)>, &'static str>
+    {
+        let Some(ordinal) = self.lookup_ordinal(x)? else {
+            return Ok(None);
+        };
+        let seqloc = self
+            .get_seqloc(ordinal as usize)?
+            .ok_or("Missing seqloc")?;
+        Ok(Some((ordinal, seqloc)))
+    }
+
+    pub fn lookup_ordinal(
+        &mut self,
+        x: &str,
+    ) -> Result<Option<u32>, &'static str>
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        Ok(idx.find_in_buffer(&mut buf, x))
+    }
+
     pub async fn find_async<F, Fut>(
         &mut self,
         x: &str,
@@ -1760,7 +1865,7 @@ impl<'sfa> Sfasta<'sfa>
     pub fn find_many(
         &mut self,
         ids: &[&str],
-    ) -> Result<Vec<Option<SeqLoc>>, &str>
+    ) -> Result<Vec<Option<SeqLoc>>, &'static str>
     {
         assert!(self.index.is_some(), "Sfasta index not present");
 
@@ -1776,6 +1881,18 @@ impl<'sfa> Sfasta<'sfa>
                 None => Ok(None),
             })
             .collect()
+    }
+
+    pub fn lookup_ordinals(
+        &mut self,
+        ids: &[&str],
+    ) -> Result<Vec<Option<u32>>, &'static str>
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        Ok(idx.find_many_in_buffer(&mut buf, ids))
     }
 
     pub async fn find_many_async<F, Fut>(
@@ -1805,6 +1922,21 @@ impl<'sfa> Sfasta<'sfa>
             .collect()
     }
 
+    pub async fn lookup_ordinals_async<F, Fut>(
+        &mut self,
+        ids: &[&str],
+        fetch_page: &mut F,
+    ) -> Result<Vec<Option<u32>>, &'static str>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
+    {
+        assert!(self.index.is_some(), "Sfasta index not present");
+
+        let idx = self.index.as_ref().unwrap();
+        Ok(idx.find_many_in_buffer_async(ids, fetch_page).await)
+    }
+
     pub async fn get_sequence_by_ids_async<F, Fut>(
         &mut self,
         ids: &[&str],
@@ -1822,24 +1954,17 @@ impl<'sfa> Sfasta<'sfa>
         let mut out = Vec::with_capacity(ids.len());
         for maybe_loc in positions {
             match maybe_loc {
-                Some(location) => {
+                Some(ordinal) => {
                     let seqloc = {
                         let mut in_buf =
                             &mut *self.buf.as_ref().unwrap().write().unwrap();
                         self.seqlocs
                             .as_mut()
                             .unwrap()
-                            .get_seqloc(&mut in_buf, location)?
+                            .get_seqloc(&mut in_buf, ordinal)?
                     }
                     .ok_or("Missing seqloc")?;
-
-                    let id = if seqloc.has_ids() {
-                        Some(
-                            self.get_id(seqloc.get_ids()).unwrap().into_bytes(),
-                        )
-                    } else {
-                        None
-                    };
+                    let id = Some(self.get_id_by_ordinal(ordinal)?.into_bytes());
                     let header = if seqloc.has_headers() {
                         Some(
                             self.get_header(seqloc.get_headers())
@@ -1885,16 +2010,24 @@ impl<'sfa> Sfasta<'sfa>
 
     pub fn get_id(&mut self, locs: &[Loc]) -> Result<String, &'static str>
     {
+        let _ = locs;
+        Err("Direct id-by-loc access is no longer supported; use get_id_by_ordinal")
+    }
+
+    pub fn get_id_by_ordinal(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<String, &'static str>
+    {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         let ids = self.ids.as_mut().unwrap();
-        Ok(ids.get(&mut buf, &locs))
+        ids.get_by_ordinal(&mut buf, ordinal)
     }
 
     pub fn get_id_loaded(&self, locs: &[Loc]) -> Result<String, &'static str>
     {
-        let ids = self.ids.as_ref().unwrap();
-
-        Ok(ids.get_loaded(&locs))
+        let _ = locs;
+        Err("Direct loaded id-by-loc access is no longer supported")
     }
 
     pub fn len(&mut self) -> usize
@@ -2197,19 +2330,15 @@ impl<'sfa> SfastaParser<'sfa>
 
         log::info!("Opening IDs");
         if sfasta.directory.ids_loc.is_some() {
-            let ids =
-                match StringBlockStore::from_buffer_with_compression_config(
-                    &mut in_buf,
-                    sfasta.directory.ids_loc.unwrap().get(),
-                    Some(&active_profile.data.ids),
-                ) {
-                    Ok(x) => x,
-                    Err(y) => {
-                        return Result::Err(format!(
-                            "Error reading SFASTA ids: {y}"
-                        ));
-                    }
-                };
+            let ids = match OrdinalIdStore::from_buffer(
+                sfasta.directory.ids_loc.unwrap().get(),
+                &mut in_buf,
+            ) {
+                Ok(x) => x,
+                Err(y) => {
+                    return Result::Err(format!("Error reading SFASTA ids: {y}"));
+                }
+            };
             sfasta.ids = Some(ids);
         }
 
@@ -2553,8 +2682,12 @@ impl<'sfa> Iterator for Sequences<'sfa>
             .clone();
 
         let id = if self.with_ids {
-            Some(self.sfasta.get_id(seqloc.get_ids()).unwrap().into_bytes())
-            // NOTE: prefetch and cache are handled at iterator level.
+            Some(
+                self.sfasta
+                    .get_id_by_ordinal(self.cur_idx as u32)
+                    .unwrap()
+                    .into_bytes(),
+            )
         } else {
             None
         };
@@ -2889,11 +3022,12 @@ mod tests
 
         let mut expected = Vec::with_capacity(ids.len());
         for id in ids {
-            let seqloc = sfasta.find(id).expect("Unable to find id");
-            match seqloc {
-                Some(loc) => {
-                    expected.push(sfasta.get_sequence_by_seqloc(&loc).unwrap())
-                }
+            let record =
+                sfasta.find_with_ordinal(id).expect("Unable to find id");
+            match record {
+                Some((ordinal, loc)) => expected.push(
+                    sfasta.get_sequence_by_seqloc_at(ordinal, &loc).unwrap(),
+                ),
                 None => expected.push(None),
             }
         }

@@ -46,6 +46,13 @@ index:
 seqlocs:
   compression_type: XZ
   compression_level: 9
+seqloc_page_target_records: 1024
+seqloc_restart_interval: 64
+ordinal_id_page_target_records: 1024
+ordinal_id_restart_interval: 64
 id_index:
   compression_type: XZ
   compression_level: 9
+  order: 1024
+  branch_factor: 1024
+  front_coded_restart: 32

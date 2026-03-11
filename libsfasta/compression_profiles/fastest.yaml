@@ -46,6 +46,13 @@ index:
 seqlocs:
   compression_type: ZSTD
   compression_level: -3
+seqloc_page_target_records: 128
+seqloc_restart_interval: 8
+ordinal_id_page_target_records: 128
+ordinal_id_restart_interval: 8
 id_index:
   compression_type: ZSTD
   compression_level: -3
+  order: 256
+  branch_factor: 256
+  front_coded_restart: 8

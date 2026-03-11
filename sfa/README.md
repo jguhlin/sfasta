@@ -67,6 +67,22 @@ Inspect resulting size accounting with:
 
 `sfa stats reads.sfasta`
 
+Custom profile YAML can also tune the on-disk ID index with:
+
+- `id_index.order`
+- `id_index.branch_factor`
+- `id_index.front_coded_restart`
+
+Paged `seqlocs` and ordinal-ID stores also support named geometry modes:
+
+`sfa convert --page-geometry balanced reads.fastq`
+`sfa convert --page-geometry random reads.fastq`
+`sfa convert --page-geometry archive reads.fastq`
+
+Explicit numeric overrides take precedence:
+
+`sfa convert --page-geometry archive --seqlocs-page-target-records 512 --seqlocs-restart-interval 32 --ordinal-id-page-target-records 512 --ordinal-id-restart-interval 32 reads.fastq`
+
 View a file:
 
 `sfa view MyFile.sfasta`

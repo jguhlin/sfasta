@@ -46,6 +46,35 @@ pub struct Converter
     metadata: Option<Metadata>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagedStoreGeometry
+{
+    Random,
+    Balanced,
+    Archive,
+}
+
+impl PagedStoreGeometry
+{
+    pub const fn seqloc_geometry(self) -> (usize, usize)
+    {
+        match self {
+            Self::Random => (128, 8),
+            Self::Balanced => (256, 16),
+            Self::Archive => (1024, 64),
+        }
+    }
+
+    pub const fn ordinal_id_geometry(self) -> (usize, usize)
+    {
+        match self {
+            Self::Random => (128, 8),
+            Self::Balanced => (256, 16),
+            Self::Archive => (1024, 64),
+        }
+    }
+}
+
 const DEFAULT_ID_INDEX_CHUNK_RECORDS: usize = 1_000_000;
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const SMALL_FILE_ID_INDEX_CHUNK_RECORDS: usize = 10_000_000;
@@ -652,6 +681,68 @@ impl Converter
         self
     }
 
+    pub fn with_seqloc_page_geometry(
+        &mut self,
+        page_target_records: usize,
+        restart_interval: usize,
+    ) -> &mut Self
+    {
+        self.compression_profile.seqloc_page_target_records =
+            page_target_records.max(1);
+        self.compression_profile.seqloc_restart_interval =
+            restart_interval.max(1);
+        self
+    }
+
+    pub fn with_ordinal_id_page_geometry(
+        &mut self,
+        page_target_records: usize,
+        restart_interval: usize,
+    ) -> &mut Self
+    {
+        self.compression_profile.ordinal_id_page_target_records =
+            page_target_records.max(1);
+        self.compression_profile.ordinal_id_restart_interval =
+            restart_interval.max(1);
+        self
+    }
+
+    pub fn seqloc_page_geometry(&self) -> (usize, usize)
+    {
+        (
+            self.compression_profile.seqloc_page_target_records,
+            self.compression_profile.seqloc_restart_interval,
+        )
+    }
+
+    pub fn ordinal_id_page_geometry(&self) -> (usize, usize)
+    {
+        (
+            self.compression_profile.ordinal_id_page_target_records,
+            self.compression_profile.ordinal_id_restart_interval,
+        )
+    }
+
+    pub fn with_paged_store_geometry(
+        &mut self,
+        geometry: PagedStoreGeometry,
+    ) -> &mut Self
+    {
+        let (seqloc_page_target_records, seqloc_restart_interval) =
+            geometry.seqloc_geometry();
+        let (ordinal_id_page_target_records, ordinal_id_restart_interval) =
+            geometry.ordinal_id_geometry();
+        self.with_seqloc_page_geometry(
+            seqloc_page_target_records,
+            seqloc_restart_interval,
+        );
+        self.with_ordinal_id_page_geometry(
+            ordinal_id_page_target_records,
+            ordinal_id_restart_interval,
+        );
+        self
+    }
+
     /// Configure the parse reader buffer size in bytes.
     pub fn with_parse_reader_buffer_bytes(
         &mut self,
@@ -941,7 +1032,6 @@ impl Converter
 
         // Some defaults
         let headers_location;
-        let ids_location;
         let masking_location;
         let sequences_location;
         let scores_location;
@@ -960,8 +1050,14 @@ impl Converter
         let compression_workers_thread = Arc::clone(&compression_workers);
 
         let mut seqlocs = SeqLocsStoreBuilder::default();
-        seqlocs =
-            seqlocs.with_compression(self.compression_profile.seqlocs.clone());
+        seqlocs = seqlocs
+            .with_compression(self.compression_profile.seqlocs.clone())
+            .with_page_target_records(
+                self.compression_profile.seqloc_page_target_records,
+            )
+            .with_restart_interval(
+                self.compression_profile.seqloc_restart_interval,
+            );
 
         // NOTE: lots of clones below...
 
@@ -973,11 +1069,14 @@ impl Converter
             )
             .with_compression_worker(Arc::clone(&compression_workers_thread));
 
-        let mut ids = StringBlockStoreBuilder::default()
-            .with_block_size(block_size as usize)
+        let mut ids = OrdinalIdStoreBuilder::default()
             .with_compression(self.compression_profile.data.ids.clone())
-            .with_tree_compression(self.compression_profile.index.ids.clone())
-            .with_compression_worker(Arc::clone(&compression_workers_thread));
+            .with_page_target_records(
+                self.compression_profile.ordinal_id_page_target_records,
+            )
+            .with_restart_interval(
+                self.compression_profile.ordinal_id_restart_interval,
+            );
 
         let mut masking = MaskingStoreBuilder::default()
             .with_compression_worker(Arc::clone(&compression_workers_thread))
@@ -1003,10 +1102,6 @@ impl Converter
             .with_compression_worker(Arc::clone(&compression_workers_thread));
 
         if self.dict {
-            ids = ids
-                .with_dict()
-                .with_dict_samples(self.dict_samples)
-                .with_dict_size(self.dict_size);
             headers = headers
                 .with_dict()
                 .with_dict_samples(self.dict_samples)
@@ -1145,7 +1240,7 @@ impl Converter
                     let loc = sequences.add_ascii_uppercase_bytes(&seq);
                     let sequence_locs = loc.unwrap();
 
-                    let id_locs = ids.add_bytes(seqid);
+                    ids.add_bytes(seqid);
 
                     let headers_loc = if let Some(x) = seqheader {
                         headers.add_bytes(x)
@@ -1155,7 +1250,7 @@ impl Converter
 
                     let mut seqloc = SeqLoc::new();
                     seqloc.add_locs(
-                        &id_locs,
+                        &[],
                         &sequence_locs,
                         &masking_locs,
                         &score_locs,
@@ -1260,7 +1355,6 @@ impl Converter
 
         // Wait for all the workers to finish...
         headers.finalize();
-        ids.finalize();
         masking
             .finalize()
             .expect("Unable to finalize masking store");
@@ -1304,15 +1398,19 @@ impl Converter
         log::info!("Headers block index size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
-        let mut ids = match ids.write_block_locations(&mut *out_buffer) {
-            Ok(_) => Some(ids),
-            Err(x) => match x {
-                BlockStoreError::Empty => None,
-                _ => panic!("Error writing ids: {:?}", x),
-            },
+        let ids_location = if ids.count() > 0 {
+            Some(
+                NonZeroU64::new(
+                    ids.write_to_buffer(&mut *out_buffer)
+                        .expect("Error writing ordinal ids"),
+                )
+                .expect("ordinal id location must be non-zero"),
+            )
+        } else {
+            None
         };
         let end = out_buffer.stream_position().unwrap();
-        log::info!("IDs block index size: {}", formatter(end - start));
+        log::info!("IDs store size: {}", formatter(end - start));
 
         let start = out_buffer.stream_position().unwrap();
         let mut masking = match masking.write_block_locations(&mut *out_buffer)
@@ -1361,19 +1459,6 @@ impl Converter
             );
         } else {
             headers_location = None;
-        }
-
-        if ids.is_some() {
-            let x = ids.as_mut().unwrap();
-            ids_location =
-                NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header_with_profile_id(
-                ids_location.unwrap().get(),
-                &mut *out_buffer,
-                0,
-            );
-        } else {
-            ids_location = None;
         }
 
         if masking.is_some() {
@@ -1832,6 +1917,10 @@ mod tests
                 modifications: rle.clone(),
             },
             seqlocs: rle.clone(),
+            seqloc_page_target_records: 256,
+            seqloc_restart_interval: 16,
+            ordinal_id_page_target_records: 256,
+            ordinal_id_restart_interval: 16,
             id_index: IdIndexCompressionProfile {
                 compression: rle.clone(),
                 order: 128,

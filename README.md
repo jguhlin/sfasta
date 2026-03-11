@@ -58,6 +58,12 @@ You can specify your own profile, using a template from [GitHub](https://github.
 sfa convert -p myprofile.yml reads.fastq
 ```
 
+Custom profiles can also tune the on-disk ID index:
+
+- `id_index.order`
+- `id_index.branch_factor`
+- `id_index.front_coded_restart`
+
 You can use other compression schemes. The software automatically detects which is used and decompresses accordingly.
 
 ```bash
@@ -97,6 +103,31 @@ RUST_LOG=debug sfa convert reads.fastq
 `sfa stats` now reports fixed-layout coverage in the `seqlocs` section,
 including the number of fixed layouts, records covered, stored fixed refs,
 and explicit `Loc` bytes avoided.
+
+Paged `seqlocs` and ordinal-ID stores support named geometry modes:
+
+```bash
+# balanced is the default
+sfa convert --page-geometry balanced reads.fastq
+
+# smaller pages and denser restart points for random lookup
+sfa convert --page-geometry random reads.fastq
+
+# larger pages and sparser restart points for smaller metadata
+sfa convert --page-geometry archive reads.fastq
+```
+
+Explicit numeric overrides take precedence over the named mode:
+
+```bash
+sfa convert \
+  --page-geometry archive \
+  --seqlocs-page-target-records 512 \
+  --seqlocs-restart-interval 32 \
+  --ordinal-id-page-target-records 512 \
+  --ordinal-id-restart-interval 32 \
+  reads.fastq
+```
 
 View a file:
 ```bash

@@ -25,9 +25,10 @@ use std::{
     process::Command,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 
+use libsfasta::conversion::PagedStoreGeometry;
 use libsfasta::prelude::*;
 
 // const GIT_VERSION: &str = git_version!();
@@ -127,6 +128,14 @@ struct Cli
     command: Commands,
 }
 
+#[derive(Clone, Debug, ValueEnum)]
+enum PageGeometryMode
+{
+    Random,
+    Balanced,
+    Archive,
+}
+
 #[derive(Subcommand)]
 enum Commands
 {
@@ -221,6 +230,27 @@ enum Commands
         /// SeqLoc compaction is used. Set to 0 to disable.
         #[clap(long, default_value_t = 32)]
         fixed_layout_min_run: usize,
+
+        /// Named page-geometry policy for SeqLoc and ordinal-ID paged stores.
+        /// Explicit numeric page/restart flags override this.
+        #[clap(long, value_enum)]
+        page_geometry: Option<PageGeometryMode>,
+
+        /// SeqLoc page target in records.
+        #[clap(long)]
+        seqlocs_page_target_records: Option<usize>,
+
+        /// SeqLoc restart interval in records.
+        #[clap(long)]
+        seqlocs_restart_interval: Option<usize>,
+
+        /// Ordinal ID page target in records.
+        #[clap(long)]
+        ordinal_id_page_target_records: Option<usize>,
+
+        /// Ordinal ID restart interval in records.
+        #[clap(long)]
+        ordinal_id_restart_interval: Option<usize>,
 
         /// Zstandard compression for all. Prefer to use a profile
         #[clap(long)]
@@ -362,6 +392,11 @@ fn main()
             lz4,
             parse_buffer_kb,
             fixed_layout_min_run,
+            page_geometry,
+            seqlocs_page_target_records,
+            seqlocs_restart_interval,
+            ordinal_id_page_target_records,
+            ordinal_id_restart_interval,
         } => convert(
             &input,
             threads as usize,
@@ -390,6 +425,11 @@ fn main()
             metadata,
             parse_buffer_kb,
             fixed_layout_min_run,
+            page_geometry,
+            seqlocs_page_target_records,
+            seqlocs_restart_interval,
+            ordinal_id_page_target_records,
+            ordinal_id_restart_interval,
         ),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
         Commands::Stats { input } => stats(&input),
@@ -749,6 +789,14 @@ fn stats(input: &str)
             store.total_bytes,
             None,
         );
+        if store.record_index_bytes > 0 {
+            print_line(
+                "  rec_index",
+                store.record_index_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
         if store.trailing_bytes > 0 {
             print_line(
                 "  trailing",
@@ -765,20 +813,30 @@ fn stats(input: &str)
     if let Some(store) = &stats.scores {
         print_store("scores", store, stats.file_bytes);
     }
-    if let Some(store) = &stats.ids {
-        print_store("ids", store, stats.file_bytes);
-    }
     if let Some(store) = &stats.headers {
         print_store("headers", store, stats.file_bytes);
     }
     if let Some(store) = &stats.masking {
         print_store("masking", store, stats.file_bytes);
     }
+    if let Some(store) = &stats.ids {
+        let detail = format!(
+            "entries={} pages={} page_target={} restart={}",
+            store.entries,
+            store.page_count,
+            store.page_target_records,
+            store.restart_interval
+        );
+        print_line("ids", store.total_bytes, stats.file_bytes, Some(&detail));
+    }
 
     if let Some(store) = &stats.seqlocs {
         let detail = format!(
-            "entries={} compression={:?} fixed_layouts={} covered={}",
+            "entries={} pages={} page_target={} restart={} compression={:?} fixed_layouts={} covered={}",
             store.entries,
+            store.page_count,
+            store.page_target_records,
+            store.restart_interval,
             store.compression.compression_type,
             store.fixed_layouts.layout_count,
             store.fixed_layouts.records_covered,
@@ -866,11 +924,12 @@ fn log_sfasta_stats_debug(path: &Path)
 
     let log_store = |label: &str, store: &BlockStoreStats| {
         log::debug!(
-            "  {} total={} payload={} blk_index={} header={} blocks={} block_size={} compression={:?}",
+            "  {} total={} payload={} blk_index={} rec_index={} header={} blocks={} block_size={} compression={:?}",
             label,
             store.total_bytes,
             store.block_data_bytes,
             store.block_index_bytes,
+            store.record_index_bytes,
             store.header_bytes,
             store.block_count,
             store.block_size,
@@ -884,22 +943,32 @@ fn log_sfasta_stats_debug(path: &Path)
     if let Some(store) = &stats.scores {
         log_store("scores", store);
     }
-    if let Some(store) = &stats.ids {
-        log_store("ids", store);
-    }
     if let Some(store) = &stats.headers {
         log_store("headers", store);
     }
     if let Some(store) = &stats.masking {
         log_store("masking", store);
     }
+    if let Some(store) = &stats.ids {
+        log::debug!(
+            "  ids total={} entries={} page_count={} page_target={} restart_interval={}",
+            store.total_bytes,
+            store.entries,
+            store.page_count,
+            store.page_target_records,
+            store.restart_interval
+        );
+    }
     if let Some(store) = &stats.seqlocs {
         log::debug!(
-            "  seqlocs total={} payload={} index={} entries={} compression={:?} fixed_layouts={} covered={} table_bytes={} ref_bytes={} avoided_loc_bytes={}",
+            "  seqlocs total={} payload={} index={} entries={} page_count={} page_target={} restart_interval={} compression={:?} fixed_layouts={} covered={} table_bytes={} ref_bytes={} avoided_loc_bytes={}",
             store.total_bytes,
             store.payload_bytes,
             store.index_bytes,
             store.entries,
+            store.page_count,
+            store.page_target_records,
+            store.restart_interval,
             store.compression.compression_type,
             store.fixed_layouts.layout_count,
             store.fixed_layouts.records_covered,
@@ -1103,7 +1172,7 @@ fn view(input: &str, strict: bool)
             continue;
         };
 
-        let Some(sequence) = sfasta.get_sequence_by_seqloc(&seqloc).unwrap()
+        let Some(sequence) = sfasta.get_sequence_by_seqloc_at(i as u32, &seqloc).unwrap()
         else {
             continue;
         };
@@ -1165,13 +1234,13 @@ fn list(input: &str, strict: bool)
     }
 
     for i in 0..sfasta.len() {
-        let seqloc = match sfasta.get_seqloc(i) {
+        let _seqloc = match sfasta.get_seqloc(i) {
             Ok(Some(x)) => x,
             Ok(None) => panic!("No SeqLoc found"),
             Err(_) => panic!("Unable to fetch seqloc"),
         }
         .clone();
-        let id = &sfasta.get_id(seqloc.get_ids()).unwrap();
+        let id = &sfasta.get_id_by_ordinal(i as u32).unwrap();
         println!("{}", id);
     }
 }
@@ -1207,6 +1276,11 @@ fn convert(
     metadata: Option<String>,
     parse_buffer_kb: Option<usize>,
     fixed_layout_min_run: usize,
+    page_geometry: Option<PageGeometryMode>,
+    seqlocs_page_target_records: Option<usize>,
+    seqlocs_restart_interval: Option<usize>,
+    ordinal_id_page_target_records: Option<usize>,
+    ordinal_id_restart_interval: Option<usize>,
 )
 {
     let fs_metadata =
@@ -1272,6 +1346,54 @@ fn convert(
             serde_yml::from_str(&profile).expect("Unable to parse profile");
         converter.with_compression_profile(profile);
     }
+
+    if let Some(page_geometry) = page_geometry {
+        let geometry = match page_geometry {
+            PageGeometryMode::Random => PagedStoreGeometry::Random,
+            PageGeometryMode::Balanced => PagedStoreGeometry::Balanced,
+            PageGeometryMode::Archive => PagedStoreGeometry::Archive,
+        };
+        converter.with_paged_store_geometry(geometry);
+    }
+
+    if let Some(page_target_records) = seqlocs_page_target_records {
+        let (_, default_restart_interval) = converter.seqloc_page_geometry();
+        let restart_interval =
+            seqlocs_restart_interval.unwrap_or(default_restart_interval);
+        converter.with_seqloc_page_geometry(page_target_records, restart_interval);
+    } else if let Some(restart_interval) = seqlocs_restart_interval {
+        let (page_target_records, _) = converter.seqloc_page_geometry();
+        converter.with_seqloc_page_geometry(page_target_records, restart_interval);
+    }
+
+    if let Some(page_target_records) = ordinal_id_page_target_records {
+        let (_, default_restart_interval) = converter.ordinal_id_page_geometry();
+        let restart_interval =
+            ordinal_id_restart_interval.unwrap_or(default_restart_interval);
+        converter.with_ordinal_id_page_geometry(
+            page_target_records,
+            restart_interval,
+        );
+    } else if let Some(restart_interval) = ordinal_id_restart_interval {
+        let (page_target_records, _) = converter.ordinal_id_page_geometry();
+        converter.with_ordinal_id_page_geometry(page_target_records, restart_interval);
+    }
+
+    let (seqloc_page_target_records, seqloc_restart_interval) =
+        converter.seqloc_page_geometry();
+    let (ordinal_id_page_target_records, ordinal_id_restart_interval) =
+        converter.ordinal_id_page_geometry();
+
+    log::info!(
+        "SeqLoc page geometry: target_records={} restart_interval={}",
+        seqloc_page_target_records,
+        seqloc_restart_interval
+    );
+    log::info!(
+        "Ordinal ID page geometry: target_records={} restart_interval={}",
+        ordinal_id_page_target_records,
+        ordinal_id_restart_interval
+    );
 
     if metadata.is_some() {
         let metadata = metadata.as_ref().unwrap();

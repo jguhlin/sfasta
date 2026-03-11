@@ -10,12 +10,89 @@ use crate::{
     datatypes::{
         BlockStoreError, BytesBlockStore, BytesBlockStoreBuilder, Loc,
     },
+    index::{
+        fixed_width::OffsetOnly,
+        paged_array::{PagedArray, PagedArrayBuilder},
+    },
     libcompression::*,
 };
+
+const STRING_RECORD_INDEX_PAGE_ITEMS: usize = 1024;
+const INLINE_COMPRESSION_HEADER: u8 = 0xFF;
+
+fn read_u8_le<R: Read>(input: &mut R) -> std::io::Result<u8>
+{
+    let mut value = [0u8; 1];
+    input.read_exact(&mut value)?;
+    Ok(value[0])
+}
+
+fn read_u32_le<R: Read>(input: &mut R) -> std::io::Result<u32>
+{
+    let mut value = [0u8; 4];
+    input.read_exact(&mut value)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+fn read_u64_le<R: Read>(input: &mut R) -> std::io::Result<u64>
+{
+    let mut value = [0u8; 8];
+    input.read_exact(&mut value)?;
+    Ok(u64::from_le_bytes(value))
+}
+
+fn logical_offset_len_from_locs(locs: &[Loc], block_size: u32) -> (u64, u32)
+{
+    assert!(!locs.is_empty(), "string locs must not be empty");
+
+    let logical_offset = (u64::from(locs[0].block) * u64::from(block_size))
+        .saturating_add(u64::from(locs[0].start));
+    let logical_len = locs
+        .iter()
+        .fold(0u64, |acc, loc| acc.saturating_add(u64::from(loc.len)));
+
+    (
+        logical_offset,
+        u32::try_from(logical_len).expect("string length exceeds u32"),
+    )
+}
+
+fn logical_offset_len_to_locs(
+    logical_offset: u64,
+    logical_len: u32,
+    block_size: u32,
+) -> Vec<Loc>
+{
+    if logical_len == 0 {
+        return Vec::new();
+    }
+
+    let mut remaining = logical_len;
+    let mut offset = logical_offset;
+    let block_size_u64 = u64::from(block_size);
+    let mut out = Vec::new();
+
+    while remaining > 0 {
+        let block =
+            u32::try_from(offset / block_size_u64).expect("block overflow");
+        let start =
+            u32::try_from(offset % block_size_u64).expect("start overflow");
+        let available = block_size.saturating_sub(start);
+        let take = remaining.min(available);
+        out.push(Loc::new(block, start, take));
+        remaining -= take;
+        offset = offset.saturating_add(u64::from(take));
+    }
+
+    out
+}
 
 pub struct StringBlockStoreBuilder
 {
     inner: BytesBlockStoreBuilder,
+    record_index: Vec<u64>,
+    logical_end_offset: u64,
+    record_index_pos: u64,
 }
 
 impl Default for StringBlockStoreBuilder
@@ -31,6 +108,9 @@ impl Default for StringBlockStoreBuilder
                     pre_compression_transform: CompressionTransform::None,
                     compression_dict: None,
                 }),
+            record_index: Vec::new(),
+            logical_end_offset: 0,
+            record_index_pos: 0,
         }
     }
 }
@@ -102,7 +182,7 @@ impl StringBlockStoreBuilder
     where
         W: Write + Seek,
     {
-        self.inner.write_header(pos, &mut out_buf);
+        self.write_header_with_profile_id(pos, &mut out_buf, 0);
     }
 
     pub fn write_header_with_profile_id<W>(
@@ -113,11 +193,11 @@ impl StringBlockStoreBuilder
     ) where
         W: Write + Seek,
     {
-        self.inner.write_header_with_profile_id(
-            pos,
-            &mut out_buf,
-            Some(profile_id),
-        );
+        self.inner
+            .write_header_with_profile_id(pos, &mut out_buf, Some(profile_id));
+        out_buf
+            .write_all(&self.record_index_pos.to_le_bytes())
+            .expect("Unable to write string record index location");
     }
 
     pub fn write_block_locations<W>(
@@ -127,7 +207,18 @@ impl StringBlockStoreBuilder
     where
         W: Write + Seek,
     {
-        self.inner.write_block_locations(&mut out_buf)
+        self.inner.write_block_locations(&mut out_buf)?;
+
+        let mut record_index =
+            PagedArrayBuilder::<OffsetOnly>::new(STRING_RECORD_INDEX_PAGE_ITEMS);
+        for offset in &self.record_index {
+            record_index.push(OffsetOnly::new(*offset));
+        }
+        record_index.push(OffsetOnly::new(self.logical_end_offset));
+        self.record_index_pos = record_index
+            .write_to_disk(&mut out_buf)
+            .map_err(|_| BlockStoreError::Other("Unable to write string record index"))?;
+        Ok(())
     }
 
     pub fn block_len(&self) -> usize
@@ -148,22 +239,36 @@ impl StringBlockStoreBuilder
 
     pub fn add(&mut self, input: Vec<u8>) -> Vec<Loc>
     {
-        self.inner
+        let locs = self
+            .inner
             .add(input)
-            .expect("Failed to add string to block store")
+            .expect("Failed to add string to block store");
+        let (offset, len) =
+            logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+        self.record_index.push(offset);
+        self.logical_end_offset = offset.saturating_add(u64::from(len));
+        locs
     }
 
     pub fn add_bytes(&mut self, input: &[u8]) -> Vec<Loc>
     {
-        self.inner
+        let locs = self
+            .inner
             .add_bytes(input)
-            .expect("Failed to add string to block store")
+            .expect("Failed to add string to block store");
+        let (offset, len) =
+            logical_offset_len_from_locs(&locs, self.inner.block_size as u32);
+        self.record_index.push(offset);
+        self.logical_end_offset = offset.saturating_add(u64::from(len));
+        locs
     }
 }
 
 pub struct StringBlockStore
 {
     inner: BytesBlockStore,
+    record_index: Option<PagedArray<OffsetOnly>>,
+    record_index_pos: u64,
 }
 
 impl StringBlockStore
@@ -199,7 +304,37 @@ impl StringBlockStore
             Err(e) => return Err(e),
         };
 
-        let store = StringBlockStore { inner };
+        in_buf.seek(std::io::SeekFrom::Start(starting_pos)).unwrap();
+        let profile_id = read_u8_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding string store profile id: {e}"))?;
+        if profile_id == INLINE_COMPRESSION_HEADER {
+            read_compression_config(&mut in_buf).map_err(|e| {
+                format!("Error decoding inline string store config: {e}")
+            })?;
+        }
+        read_u64_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding string block location: {e}"))?;
+        read_u32_le(&mut in_buf)
+            .map_err(|e| format!("Error decoding string block size: {e}"))?;
+
+        let record_index_pos = match read_u64_le(&mut in_buf) {
+            Ok(pos) => pos,
+            Err(_) => 0,
+        };
+        let record_index = if record_index_pos > 0 {
+            Some(
+                PagedArray::from_buffer(&mut in_buf, record_index_pos)
+                    .map_err(|e| format!("Error decoding string record index: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let store = StringBlockStore {
+            inner,
+            record_index,
+            record_index_pos,
+        };
         Ok(store)
     }
 
@@ -236,6 +371,38 @@ impl StringBlockStore
     {
         let string_as_bytes = self.inner.get_loaded(loc);
         from_utf8(&string_as_bytes).unwrap().to_string()
+    }
+
+    pub fn get_by_ordinal<R>(
+        &mut self,
+        in_buf: &mut R,
+        ordinal: u32,
+    ) -> Result<String, &'static str>
+    where
+        R: Read + Seek + Send + Sync,
+    {
+        let record_index = self
+            .record_index
+            .as_ref()
+            .ok_or("String store record index not available")?;
+        let locator = record_index
+            .lookup(u64::from(ordinal))
+            .ok_or("String store ordinal out of bounds")?;
+        let next = record_index
+            .lookup(u64::from(ordinal) + 1)
+            .ok_or("String store ordinal sentinel missing")?;
+        let locs = logical_offset_len_to_locs(
+            locator.offset(),
+            u32::try_from(next.offset().saturating_sub(locator.offset()))
+                .map_err(|_| "String length overflow")?,
+            self.inner.block_size,
+        );
+        Ok(self.get(in_buf, &locs))
+    }
+
+    pub fn record_index_pos(&self) -> u64
+    {
+        self.record_index_pos
     }
 }
 
