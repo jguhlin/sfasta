@@ -189,6 +189,18 @@ class TestSfastaBindings(unittest.TestCase):
         self.assertEqual(ids[1], "test2")
         self.assertIsNone(ids[2])
 
+        eligible = self.file.eligible_indices_by_min_len(12)
+        self.assertEqual(eligible[:4], [0, 1, 2, 3])
+        self.assertTrue(all(i >= 0 for i in eligible))
+
+        sampled = self.file.sample_windows_by_length(8, 4, min_len=8, seed=7)
+        self.assertEqual(len(sampled), 8)
+        for ordinal, start, end in sampled:
+            seqlen = self.file.sequence_len_by_index(ordinal)
+            self.assertIsNotNone(seqlen)
+            self.assertLessEqual(end, seqlen)
+            self.assertEqual(end - start, 4)
+
     def test_multiple_list_ids_after_other_calls(self):
         # Ensure preloaded seqloc state is idempotent and repeated calls are safe.
         _ = self.file.get_sequence_record("test")

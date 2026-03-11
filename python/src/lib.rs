@@ -120,6 +120,62 @@ impl PySfasta
         })
     }
 
+    /// Return ordinals whose sequence length is at least `min_len`.
+    pub fn eligible_indices_by_min_len(
+        &self,
+        py: Python<'_>,
+        min_len: usize,
+    ) -> PyResult<Vec<usize>>
+    {
+        let min_len = u32::try_from(min_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
+        })?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta
+                .eligible_ordinals_by_min_len(min_len)
+                .map(|ordinals| ordinals.into_iter().map(|x| x as usize).collect())
+                .map_err(map_err)
+        })
+    }
+
+    /// Sample random `(ordinal, start, end)` windows using only length metadata.
+    #[pyo3(signature = (count, window_len, min_len=0, seed=0))]
+    pub fn sample_windows_by_length(
+        &self,
+        py: Python<'_>,
+        count: usize,
+        window_len: usize,
+        min_len: usize,
+        seed: u64,
+    ) -> PyResult<Vec<(usize, usize, usize)>>
+    {
+        let window_len = u32::try_from(window_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("window_len exceeds u32")
+        })?;
+        let min_len = u32::try_from(min_len).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
+        })?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta
+                .sample_windows_by_length(count, window_len, min_len, seed)
+                .map(|requests| {
+                    requests
+                        .into_iter()
+                        .map(|r| {
+                            (
+                                r.ordinal as usize,
+                                r.start as usize,
+                                r.end as usize,
+                            )
+                        })
+                        .collect()
+                })
+                .map_err(map_err)
+        })
+    }
+
     /// Return just the sequence bytes for an ID.
     pub fn get_sequence(
         &self,

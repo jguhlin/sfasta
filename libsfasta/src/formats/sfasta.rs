@@ -1742,6 +1742,63 @@ impl<'sfa> Sfasta<'sfa>
         self.sequence_slice_bytes_from_seqloc(&seqloc, start, end)
     }
 
+    pub fn eligible_ordinals_by_min_len(
+        &mut self,
+        min_len: u32,
+    ) -> Result<Vec<u32>, &'static str>
+    {
+        let total = self.sequence_count();
+        let mut out = Vec::new();
+        for ordinal in 0..total {
+            let ordinal_u32 =
+                u32::try_from(ordinal).map_err(|_| "ordinal exceeds u32")?;
+            if let Some(len) = self.sequence_len_by_ordinal(ordinal_u32)? {
+                if len >= min_len as usize {
+                    out.push(ordinal_u32);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn sample_windows_by_length(
+        &mut self,
+        count: usize,
+        window_len: u32,
+        min_len: u32,
+        seed: u64,
+    ) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
+    {
+        let required_len = window_len.max(min_len);
+        let eligible = self.eligible_ordinals_by_min_len(required_len)?;
+        if eligible.is_empty() || count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ordinal = *eligible
+                .choose(&mut rng)
+                .ok_or("no eligible ordinals available")?;
+            let len = self
+                .sequence_len_by_ordinal(ordinal)?
+                .ok_or("eligible ordinal missing length")? as u32;
+            let max_start = len.saturating_sub(window_len);
+            let start = if max_start == 0 {
+                0
+            } else {
+                rng.random_range(0..=max_start)
+            };
+            out.push(OrdinalSequenceSliceRequest {
+                ordinal,
+                start,
+                end: start.saturating_add(window_len),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn get_sequence_by_index(
         &mut self,
         idx: usize,
@@ -4336,5 +4393,19 @@ mod tests
             .sequence
             .expect("missing sequence payload");
         assert_eq!(window, full[1..5].to_vec());
+
+        let eligible = sfasta.eligible_ordinals_by_min_len(10).unwrap();
+        assert_eq!(eligible, vec![0]);
+
+        let sampled = sfasta.sample_windows_by_length(4, 4, 8, 7).unwrap();
+        assert_eq!(sampled.len(), 4);
+        for request in sampled {
+            let len = sfasta
+                .sequence_len_by_ordinal(request.ordinal)
+                .unwrap()
+                .unwrap() as u32;
+            assert_eq!(request.end - request.start, 4);
+            assert!(request.end <= len);
+        }
     }
 }
