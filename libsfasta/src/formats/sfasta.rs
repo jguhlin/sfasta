@@ -1729,6 +1729,19 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    pub fn get_sequence_window_by_ordinal(
+        &mut self,
+        ordinal: u32,
+        start: u32,
+        end: u32,
+    ) -> Result<Option<Vec<u8>>, &'static str>
+    {
+        let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
+            return Ok(None);
+        };
+        self.sequence_slice_bytes_from_seqloc(&seqloc, start, end)
+    }
+
     pub fn get_sequence_by_index(
         &mut self,
         idx: usize,
@@ -2266,10 +2279,32 @@ impl<'sfa> Sfasta<'sfa>
         ids.get_by_ordinal(&mut buf, ordinal)
     }
 
+    pub fn get_ids_by_ordinals(
+        &mut self,
+        ordinals: &[u32],
+    ) -> Result<Vec<Option<String>>, &'static str>
+    {
+        let mut out = Vec::with_capacity(ordinals.len());
+        for &ordinal in ordinals {
+            let exists = self.get_seqloc(ordinal as usize)?.is_some();
+            if !exists {
+                out.push(None);
+                continue;
+            }
+            out.push(Some(self.get_id_by_ordinal(ordinal)?));
+        }
+        Ok(out)
+    }
+
     pub fn get_id_loaded(&self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let _ = locs;
         Err("Direct loaded id-by-loc access is no longer supported")
+    }
+
+    pub fn sequence_count(&mut self) -> usize
+    {
+        self.len()
     }
 
     pub fn len(&mut self) -> usize
@@ -2284,8 +2319,31 @@ impl<'sfa> Sfasta<'sfa>
         if seqloc.has_fixed_sequence() {
             seqloc.fixed_sequence_len as usize
         } else {
-            seqloc.len()
+            seqloc.get_sequence().iter().map(|loc| loc.len as usize).sum()
         }
+    }
+
+    pub fn sequence_len_by_ordinal(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<Option<usize>, &'static str>
+    {
+        let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.seqloc_len(&seqloc)))
+    }
+
+    pub fn sequence_lens_by_ordinals(
+        &mut self,
+        ordinals: &[u32],
+    ) -> Result<Vec<Option<usize>>, &'static str>
+    {
+        let mut out = Vec::with_capacity(ordinals.len());
+        for &ordinal in ordinals {
+            out.push(self.sequence_len_by_ordinal(ordinal)?);
+        }
+        Ok(out)
     }
 
     // Get length from SeqLoc (only for sequence)
@@ -4232,5 +4290,51 @@ mod tests
         let decoded = read_metadata(&mut input).unwrap();
 
         assert_eq!(decoded, metadata);
+    }
+
+    #[test]
+    fn test_ordinal_metadata_accessors()
+    {
+        let mut in_buf = std::io::BufReader::new(std::io::Cursor::new(
+            b">test alpha header\nACGTACGTACGT\n>test2 beta header\nGGGTTTAAA\n".to_vec(),
+        ));
+        let mut converter = crate::conversion::Converter::default();
+        converter.with_threads(1).with_index();
+        let mut out_buf = converter.convert(
+            &mut in_buf,
+            Box::new(std::io::Cursor::new(Vec::new())),
+        );
+        out_buf
+            .seek(std::io::SeekFrom::Start(0))
+            .expect("Unable to rewind converted buffer");
+        let mut sfasta = SfastaParser::open_from_buffer(out_buf)
+            .expect("Unable to open converted sfasta");
+        sfasta.index_load().expect("Unable to load index");
+
+        assert_eq!(sfasta.sequence_count(), 2);
+        assert_eq!(sfasta.sequence_len_by_ordinal(0).unwrap(), Some(12));
+        assert_eq!(sfasta.sequence_len_by_ordinal(999).unwrap(), None);
+
+        let lens = sfasta.sequence_lens_by_ordinals(&[0, 1, 999]).unwrap();
+        assert_eq!(lens[0], Some(12));
+        assert_eq!(lens[1], Some(9));
+        assert_eq!(lens[2], None);
+
+        let ids = sfasta.get_ids_by_ordinals(&[0, 1, 999]).unwrap();
+        assert_eq!(ids[0].as_deref(), Some("test"));
+        assert_eq!(ids[1].as_deref(), Some("test2"));
+        assert_eq!(ids[2], None);
+
+        let window = sfasta
+            .get_sequence_window_by_ordinal(0, 1, 5)
+            .expect("window lookup failed")
+            .expect("missing ordinal 0");
+        let full = sfasta
+            .get_sequence_by_index(0)
+            .expect("sequence lookup failed")
+            .expect("missing sequence")
+            .sequence
+            .expect("missing sequence payload");
+        assert_eq!(window, full[1..5].to_vec());
     }
 }

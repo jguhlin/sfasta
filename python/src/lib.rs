@@ -74,6 +74,52 @@ impl PySfasta
         Ok(sfasta.len())
     }
 
+    /// Number of sequence entries in the file.
+    pub fn sequence_count(&self) -> PyResult<usize>
+    {
+        let mut sfasta = self.inner.sfasta.lock().unwrap();
+        Ok(sfasta.sequence_count())
+    }
+
+    /// Return the sequence length for a 0-based ordinal without fetching IDs.
+    pub fn sequence_len_by_index(
+        &self,
+        py: Python<'_>,
+        idx: usize,
+    ) -> PyResult<Option<usize>>
+    {
+        let ordinal = u32::try_from(idx).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
+        })?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.sequence_len_by_ordinal(ordinal).map_err(map_err)
+        })
+    }
+
+    /// Return sequence lengths for many 0-based ordinals without fetching IDs.
+    pub fn sequence_lens_by_index(
+        &self,
+        py: Python<'_>,
+        indices: Vec<usize>,
+    ) -> PyResult<Vec<Option<usize>>>
+    {
+        let ordinals = indices
+            .into_iter()
+            .map(|idx| {
+                u32::try_from(idx).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "ordinal exceeds u32",
+                    )
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.sequence_lens_by_ordinals(&ordinals).map_err(map_err)
+        })
+    }
+
     /// Return just the sequence bytes for an ID.
     pub fn get_sequence(
         &self,
@@ -239,6 +285,27 @@ impl PySfasta
             let mut sfasta = self.inner.sfasta.lock().unwrap();
             sfasta
                 .get_sequence_slices_by_ordinals(&normalized)
+                .map_err(map_err)
+        })
+    }
+
+    /// Return one sequence window by 0-based ordinal without ID lookup.
+    pub fn get_sequence_window_by_index(
+        &self,
+        py: Python<'_>,
+        ordinal: usize,
+        start: usize,
+        end: usize,
+    ) -> PyResult<Option<Vec<u8>>>
+    {
+        let ordinal = u32::try_from(ordinal).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
+        })?;
+        let range = normalize_range(start, end)?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta
+                .get_sequence_window_by_ordinal(ordinal, range.start, range.end)
                 .map_err(map_err)
         })
     }
@@ -434,6 +501,29 @@ impl PySfasta
                 );
             }
             Ok(ids)
+        })
+    }
+
+    /// Return UTF-8 IDs for many 0-based ordinals.
+    pub fn get_ids_by_index(
+        &self,
+        py: Python<'_>,
+        indices: Vec<usize>,
+    ) -> PyResult<Vec<Option<String>>>
+    {
+        let ordinals = indices
+            .into_iter()
+            .map(|idx| {
+                u32::try_from(idx).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "ordinal exceeds u32",
+                    )
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(|| {
+            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            sfasta.get_ids_by_ordinals(&ordinals).map_err(map_err)
         })
     }
 

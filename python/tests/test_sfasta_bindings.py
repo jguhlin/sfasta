@@ -1,6 +1,8 @@
 import importlib.util
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -50,13 +52,48 @@ def load_sfasta_module():
 
 
 class TestSfastaBindings(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        tmpdir = pathlib.Path(cls._tmpdir.name)
+        cls.source_fasta = tmpdir / "test_sequences.fasta"
+        cls.source_fasta.write_text(
+            ">test alpha header\nACGTACGTACGT\n>test2 beta header\nGGGTTTAAACCC\n"
+            ">test3 gamma header\nTTTTCCCCAAAA\n>test4 delta header\nAACCGGTTAACC\n"
+            ">test5 epsilon header\nGATTACA\n>test6 zeta header\nCCCCGGGG\n"
+            ">test7 eta header\nATATATATAT\n>test8 theta header\nGGGGAAAATTTT\n"
+            ">test9 iota header\nACACACAC\n>test10 kappa header\nTGTGTGTG\n",
+            encoding="utf-8",
+        )
+        cls.sfasta_path = tmpdir / "test_sequences.sfasta"
+        crate_root = pathlib.Path(__file__).resolve().parents[2]
+        sfa_bin = crate_root / "target" / "release" / "sfa"
+        if not sfa_bin.exists():
+            subprocess.run(
+                ["cargo", "build", "-p", "sfasta", "--release"],
+                cwd=crate_root,
+                check=True,
+            )
+        subprocess.run(
+            [str(sfa_bin), "convert", str(cls.source_fasta)],
+            cwd=crate_root,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmpdir.cleanup()
+
     def setUp(self):
         mod = load_sfasta_module()
         self.mod = mod
-        self.file = mod.Sfasta("libsfasta/test_data/test_sequence_conversion.sfasta")
+        self.file = mod.Sfasta(str(self.sfasta_path))
 
     def test_loads_and_reads_sequence(self):
         self.assertEqual(len(self.file), 10)
+        self.assertEqual(self.file.sequence_count(), 10)
         seq = self.file.get_sequence("test")
         self.assertIsNotNone(seq)
         self.assertIsInstance(seq, (bytes, bytearray))
@@ -130,6 +167,27 @@ class TestSfastaBindings(unittest.TestCase):
             self.file.get_kmers_by_index_parallel([(0, [0, 1, 2], 3)], threads=2),
             [kmers],
         )
+
+    def test_ordinal_metadata_apis(self):
+        seq0 = self.file.get_sequence("test")
+        seq1 = self.file.get_sequence("test2")
+        self.assertEqual(self.file.sequence_len_by_index(0), len(seq0))
+        self.assertEqual(self.file.sequence_len_by_index(1), len(seq1))
+        self.assertIsNone(self.file.sequence_len_by_index(999))
+
+        lens = self.file.sequence_lens_by_index([0, 1, 999])
+        self.assertEqual(lens[0], len(seq0))
+        self.assertEqual(lens[1], len(seq1))
+        self.assertIsNone(lens[2])
+
+        window = self.file.get_sequence_window_by_index(0, 1, 5)
+        self.assertEqual(window, seq0[1:5])
+        self.assertIsNone(self.file.get_sequence_window_by_index(999, 0, 3))
+
+        ids = self.file.get_ids_by_index([0, 1, 999])
+        self.assertEqual(ids[0], "test")
+        self.assertEqual(ids[1], "test2")
+        self.assertIsNone(ids[2])
 
     def test_multiple_list_ids_after_other_calls(self):
         # Ensure preloaded seqloc state is idempotent and repeated calls are safe.
