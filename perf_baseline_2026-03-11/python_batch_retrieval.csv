@@ -1,3 +1,5 @@
 workload,old_pattern,new_api,old_mean_s,new_mean_s,relative_speedup
 batch_id_retrieval,get_sequence loop,get_sequences,5.929,4.635,1.28
 random_window_extraction,get_sequence_record_by_index loop,get_sequence_slices_by_index,0.646,0.323,2.00
+parallel_batch_id_retrieval,get_sequences,get_sequences_parallel,9.717,3.412,2.85
+parallel_random_window_extraction,get_sequence_slices_by_index,get_sequence_slices_by_index_parallel,1.274,0.575,2.22

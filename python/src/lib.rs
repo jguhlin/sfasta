@@ -104,6 +104,28 @@ impl PySfasta
         })
     }
 
+    /// Return sequence bytes for a batch of IDs using per-thread readers.
+    #[pyo3(signature = (ids, threads=4, async_mode=false))]
+    pub fn get_sequences_parallel(
+        &self,
+        py: Python<'_>,
+        ids: Vec<String>,
+        threads: usize,
+        async_mode: bool,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            libsfasta::prelude::SfastaParser::get_sequence_bytes_by_ids_parallel(
+                path,
+                &ids,
+                threads,
+                async_mode,
+            )
+            .map_err(map_err)
+        })
+    }
+
     /// Return a sequence slice `[start:end]` by ID.
     pub fn get_sequence_slice(
         &self,
@@ -183,6 +205,40 @@ impl PySfasta
             sfasta
                 .get_sequence_slices_by_ordinals(&normalized)
                 .map_err(map_err)
+        })
+    }
+
+    /// Return many sequence slices `(ordinal, start, end)` using per-thread readers.
+    #[pyo3(signature = (requests, threads=4))]
+    pub fn get_sequence_slices_by_index_parallel(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(usize, usize, usize)>,
+        threads: usize,
+    ) -> PyResult<Vec<Option<Vec<u8>>>>
+    {
+        let mut normalized = Vec::with_capacity(requests.len());
+        for (ordinal, start, end) in requests {
+            let ordinal = u32::try_from(ordinal).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "ordinal exceeds u32",
+                )
+            })?;
+            let range = normalize_range(start, end)?;
+            normalized.push(OrdinalSequenceSliceRequest {
+                ordinal,
+                start: range.start,
+                end: range.end,
+            });
+        }
+        let path = self.inner.path.clone();
+        py.detach(|| {
+            libsfasta::prelude::SfastaParser::get_sequence_slices_by_ordinals_parallel(
+                path,
+                &normalized,
+                threads,
+            )
+            .map_err(map_err)
         })
     }
 
