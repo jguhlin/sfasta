@@ -5,6 +5,7 @@ members = [
 	"sfa",
 	"preload",
 	"python",
+	"xtask",
 ]
 
 [patch.crates-io]
