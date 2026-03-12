@@ -3918,8 +3918,21 @@ mod tests
         env, fs,
         fs::File,
         io::{BufReader, Cursor},
+        path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    fn persist_temp_sfasta(bytes: &[u8], prefix: &str) -> PathBuf
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = env::temp_dir()
+            .join(format!("{prefix}-{now}-{}.sfasta", std::process::id()));
+        fs::write(&path, bytes).expect("Unable to persist temporary sfasta");
+        path
+    }
 
     #[test]
     pub fn test_sfasta_find_and_retrieve_sequence()
@@ -4342,6 +4355,103 @@ mod tests
             sfasta.get_sequence_by_ids(&ids).expect("batch sync failed");
 
         assert_eq!(batch_async, batch_sync);
+    }
+
+    #[test]
+    pub fn test_sync_async_lookup_and_window_paths_stay_in_parity()
+    {
+        let mut in_buf = BufReader::new(
+            File::open("test_data/test_convert.fasta")
+                .expect("Unable to open testing file"),
+        );
+
+        let mut converter = Converter::default();
+        converter
+            .with_threads(4)
+            .with_block_size(8 * 1024)
+            .with_index();
+
+        let out_buf =
+            converter.convert(&mut in_buf, Box::new(Cursor::new(Vec::new())));
+        let bytes = out_buf.into_inner();
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
+        sfasta.index_load().expect("Unable to load index");
+
+        let pages = match &sfasta.index.as_ref().unwrap().storage {
+            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
+            _ => panic!("expected on-disk index"),
+        };
+
+        let mut fetch_page = {
+            let data = bytes.clone();
+            let page_meta = pages.clone();
+            move |page_id| {
+                let data: std::sync::Arc<Vec<u8>> =
+                    std::sync::Arc::new(data.clone());
+                let page_meta = page_meta.clone();
+                async move {
+                    let Some(page_meta) =
+                        page_meta.iter().find(|entry| entry.page_id == page_id)
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown page id",
+                        ));
+                    };
+
+                    let start = page_meta.byte_offset as usize;
+                    let end = start.saturating_add(page_meta.byte_len);
+                    if end > data.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "page bytes out of bounds",
+                        ));
+                    }
+
+                    Ok(data[start..end].to_vec())
+                }
+            }
+        };
+
+        let ids = ["needle", "needle_last", "does-not-exist"];
+        let sync_ordinals = sfasta.lookup_ordinals(&ids).expect("sync ordinals");
+        let async_ordinals = block_on(
+            sfasta.lookup_ordinals_async(&ids, &mut fetch_page),
+        )
+        .expect("async ordinals");
+        assert_eq!(sync_ordinals, async_ordinals);
+
+        let sync_bytes =
+            sfasta.get_sequence_bytes_by_ids(&ids).expect("sync bytes");
+        let async_bytes = block_on(
+            sfasta.get_sequence_bytes_by_ids_async(&ids, &mut fetch_page),
+        )
+        .expect("async bytes");
+        assert_eq!(sync_bytes, async_bytes);
+
+        let ordinals: Vec<u32> =
+            sync_ordinals.iter().flatten().copied().collect();
+        let requests: Vec<OrdinalSequenceSliceRequest> = ordinals
+            .iter()
+            .map(|ordinal| OrdinalSequenceSliceRequest {
+                ordinal: *ordinal,
+                start: 2,
+                end: 13,
+            })
+            .collect();
+        let sync_windows = sfasta
+            .get_sequence_slices_by_ordinals(&requests)
+            .expect("sync windows");
+        let path = persist_temp_sfasta(&bytes, "sfasta-sync-async-parity");
+        let parallel_windows =
+            SfastaParser::get_sequence_slices_by_ordinals_parallel(
+                &path, &requests, 2,
+            )
+            .expect("parallel windows");
+        let _ = fs::remove_file(&path);
+        assert_eq!(sync_windows, parallel_windows);
     }
 
     #[test]
