@@ -4416,11 +4416,11 @@ mod tests
         };
 
         let ids = ["needle", "needle_last", "does-not-exist"];
-        let sync_ordinals = sfasta.lookup_ordinals(&ids).expect("sync ordinals");
-        let async_ordinals = block_on(
-            sfasta.lookup_ordinals_async(&ids, &mut fetch_page),
-        )
-        .expect("async ordinals");
+        let sync_ordinals =
+            sfasta.lookup_ordinals(&ids).expect("sync ordinals");
+        let async_ordinals =
+            block_on(sfasta.lookup_ordinals_async(&ids, &mut fetch_page))
+                .expect("async ordinals");
         assert_eq!(sync_ordinals, async_ordinals);
 
         let sync_bytes =

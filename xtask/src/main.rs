@@ -49,7 +49,8 @@ fn temp_dir(prefix: &str) -> Result<PathBuf, String>
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
-    let dir = env::temp_dir().join(format!("{prefix}-{}-{now}", std::process::id()));
+    let dir =
+        env::temp_dir().join(format!("{prefix}-{}-{now}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -105,7 +106,10 @@ fn ensure_local_binaries() -> Result<(PathBuf, PathBuf), String>
     Ok((sfa, preload))
 }
 
-fn make_dna_fixture(dir: &Path, sfa: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String>
+fn make_dna_fixture(
+    dir: &Path,
+    sfa: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), String>
 {
     let fasta = dir.join("ref.fasta");
     let sfasta = dir.join("ref.sfasta");
@@ -154,7 +158,8 @@ fn make_protein_fixture(
             .arg("1")
             .arg(fasta.as_os_str()),
     )?;
-    fs::rename(dir.join("protein.sfasta"), &sfasta).map_err(|e| e.to_string())?;
+    fs::rename(dir.join("protein.sfasta"), &sfasta)
+        .map_err(|e| e.to_string())?;
     fs::copy(&sfasta, &compat_path).map_err(|e| e.to_string())?;
     Ok((fasta, compat_path, missing_gz, dir.join("query.faa")))
 }
@@ -162,7 +167,9 @@ fn make_protein_fixture(
 fn compat_samtools() -> Result<(), String>
 {
     if !tool_exists("samtools") {
-        eprintln!("xtask: skipping samtools compatibility check (not installed)");
+        eprintln!(
+            "xtask: skipping samtools compatibility check (not installed)"
+        );
         return Ok(());
     }
 
@@ -179,7 +186,7 @@ fn compat_samtools() -> Result<(), String>
             .arg("--")
             .arg("samtools")
             .arg("dict")
-            .arg(missing_gz.as_os_str())
+            .arg(missing_gz.as_os_str()),
     )?;
     if !stdout.contains("@SQ\tSN:seq1") {
         return Err(format!("unexpected samtools output: {stdout}"));
@@ -192,7 +199,9 @@ fn compat_samtools() -> Result<(), String>
 fn compat_minimap2() -> Result<(), String>
 {
     if !tool_exists("minimap2") {
-        eprintln!("xtask: skipping minimap2 compatibility check (not installed)");
+        eprintln!(
+            "xtask: skipping minimap2 compatibility check (not installed)"
+        );
         return Ok(());
     }
 
@@ -231,13 +240,16 @@ fn compat_minimap2() -> Result<(), String>
 fn compat_diamond() -> Result<(), String>
 {
     if !tool_exists("diamond") {
-        eprintln!("xtask: skipping diamond compatibility check (not installed)");
+        eprintln!(
+            "xtask: skipping diamond compatibility check (not installed)"
+        );
         return Ok(());
     }
 
     let (sfa, preload) = ensure_local_binaries()?;
     let dir = temp_dir("sfasta-compat-diamond")?;
-    let (_fasta, sfasta_path, missing_gz, query) = make_protein_fixture(&dir, &sfa)?;
+    let (_fasta, sfasta_path, missing_gz, query) =
+        make_protein_fixture(&dir, &sfa)?;
     fs::copy(&sfasta_path, &missing_gz).map_err(|e| e.to_string())?;
     let db = dir.join("diamond_db");
 

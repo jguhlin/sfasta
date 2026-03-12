@@ -1,8 +1,14 @@
 use mimalloc::MiMalloc;
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, CString},
     io::{self, Read},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, OnceLock,
+    },
+    thread::{self, JoinHandle},
 };
 
 use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
@@ -72,9 +78,58 @@ enum GzMode
     Passthrough,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FadviseMode
+{
+    Random,
+    Sequential,
+    Off,
+}
+
+#[derive(Clone, Debug)]
+struct PreloadConfig
+{
+    decode_threads: usize,
+    prefetch_records: usize,
+    path_fallback: bool,
+    fadvise: FadviseMode,
+}
+
+impl Default for PreloadConfig
+{
+    fn default() -> Self
+    {
+        Self {
+            decode_threads: 4,
+            prefetch_records: 16,
+            path_fallback: true,
+            fadvise: FadviseMode::Random,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PrefetchedRecord
+{
+    index: usize,
+    payload: io::Result<Vec<u8>>,
+}
+
+enum ReaderBackend
+{
+    Direct(Sfasta<'static>),
+    Parallel
+    {
+        next_fetch_index: usize,
+        receiver: Receiver<PrefetchedRecord>,
+        pending: BTreeMap<usize, io::Result<Vec<u8>>>,
+        handles: Vec<JoinHandle<()>>,
+    },
+}
+
 struct SfastaVirtualReader
 {
-    sfasta: Sfasta<'static>,
+    backend: ReaderBackend,
     next_index: usize,
     total: usize,
     cursor: usize,
@@ -86,12 +141,46 @@ impl SfastaVirtualReader
 {
     fn open(path: &str) -> io::Result<Self>
     {
-        let mut sfasta = SfastaParser::open(path)
+        let metadata = std::fs::metadata(path)?;
+        if metadata.len() < 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file too small to be a valid SFASTA",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        let reader = std::io::BufReader::new(file);
+        let mut sfasta = SfastaParser::open_from_buffer(reader)
             .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
         let total = sfasta.len();
+        let config = preload_config();
+        let backend = if config.decode_threads <= 1 || total <= 1 {
+            ReaderBackend::Direct(sfasta)
+        } else {
+            let (sender, receiver) =
+                mpsc::sync_channel(config.prefetch_records.max(1));
+            let next = Arc::new(AtomicUsize::new(0));
+            let path = Arc::new(path.to_string());
+            let mut handles = Vec::with_capacity(config.decode_threads);
+            for _ in 0..config.decode_threads {
+                let sender = sender.clone();
+                let next = Arc::clone(&next);
+                let path = Arc::clone(&path);
+                handles.push(thread::spawn(move || {
+                    worker_decode_loop(path, total, next, sender);
+                }));
+            }
+            drop(sender);
+            ReaderBackend::Parallel {
+                next_fetch_index: 0,
+                receiver,
+                pending: BTreeMap::new(),
+                handles,
+            }
+        };
 
         Ok(Self {
-            sfasta,
+            backend,
             next_index: 0,
             total,
             cursor: 0,
@@ -109,42 +198,10 @@ impl SfastaVirtualReader
         while self.next_index < self.total {
             let idx = self.next_index;
             self.next_index = self.next_index.saturating_add(1);
-
-            let sequence = match self.sfasta.get_sequence_by_index(idx) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(x) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Error reading sequence #{idx}: {x}"),
-                    ))
-                }
+            self.buffer = match self.fetch_record(idx)? {
+                Some(record) => record,
+                None => continue,
             };
-
-            let id = sequence
-                .id
-                .unwrap_or_else(|| format!("seq{idx}").into_bytes());
-            self.buffer.extend_from_slice(b">");
-            self.buffer.extend_from_slice(&id);
-
-            if let Some(header) = sequence.header {
-                if !header.is_empty() {
-                    self.buffer.extend_from_slice(b" ");
-                    self.buffer.extend_from_slice(&header);
-                }
-            }
-
-            self.buffer.push(b'\n');
-
-            if let Some(seq) = sequence.sequence {
-                self.buffer.extend_from_slice(&seq);
-                if !seq.ends_with(b"\n") {
-                    self.buffer.push(b'\n');
-                }
-            } else {
-                self.buffer.push(b'\n');
-            }
-
             return Ok(true);
         }
 
@@ -177,6 +234,48 @@ impl SfastaVirtualReader
 
         Ok(filled)
     }
+
+    fn fetch_record(&mut self, idx: usize) -> io::Result<Option<Vec<u8>>>
+    {
+        match &mut self.backend {
+            ReaderBackend::Direct(sfasta) => format_record(sfasta, idx),
+            ReaderBackend::Parallel {
+                next_fetch_index,
+                receiver,
+                pending,
+                ..
+            } => loop {
+                if let Some(result) = pending.remove(next_fetch_index) {
+                    *next_fetch_index = next_fetch_index.saturating_add(1);
+                    return result.map(Some);
+                }
+
+                match receiver.recv() {
+                    Ok(record) => {
+                        if record.index == usize::MAX {
+                            return record.payload.map(Some);
+                        }
+                        pending.insert(record.index, record.payload);
+                    }
+                    Err(_) => {
+                        return Ok(None);
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl Drop for SfastaVirtualReader
+{
+    fn drop(&mut self)
+    {
+        if let ReaderBackend::Parallel { handles, .. } = &mut self.backend {
+            for handle in handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 pub struct GzFile
@@ -191,11 +290,16 @@ impl GzFile
 {
     pub fn open(path: *const c_char, mode: *const c_char) -> *mut Self
     {
+        if path.is_null() || mode.is_null() {
+            return core::ptr::null_mut();
+        }
+
         let path_str = unsafe { CStr::from_ptr(path).to_string_lossy() };
         let mode_str = unsafe { CStr::from_ptr(mode).to_string_lossy() };
         let resolved_path = resolve_sfasta_path(&path_str, &mode_str);
-        let fallback_path = CString::new(resolved_path.clone())
-            .expect("preload: invalid path bytes");
+        let Ok(fallback_path) = CString::new(resolved_path.clone()) else {
+            return core::ptr::null_mut();
+        };
 
         let is_read = is_read_mode(&mode_str);
         let is_sfasta = should_treat_as_sfasta(&resolved_path);
@@ -203,11 +307,8 @@ impl GzFile
         let file = if is_read && is_sfasta {
             match SfastaVirtualReader::open(&resolved_path) {
                 Ok(reader) => {
-                    #[cfg(unix)]
-                    {
-                        if let Ok(file) = std::fs::File::open(&*resolved_path) {
-                            let _ = fadvise_random(&file);
-                        }
+                    if let Ok(file) = std::fs::File::open(&*resolved_path) {
+                        let _ = apply_fadvise(&file);
                     }
 
                     GzFile {
@@ -664,21 +765,183 @@ fn resolve_sfasta_path(original: &str, mode: &str) -> String
         return original.to_string();
     }
 
-    fallback_sfasta_path(original).unwrap_or_else(|| original.to_string())
+    if preload_config().path_fallback {
+        fallback_sfasta_path(original).unwrap_or_else(|| original.to_string())
+    } else {
+        original.to_string()
+    }
 }
 
 #[cfg(unix)]
-fn fadvise_random(file: &std::fs::File) -> io::Result<()>
+fn apply_fadvise(file: &std::fs::File) -> io::Result<()>
 {
-    fcntl::posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_RANDOM)
+    let advice = match preload_config().fadvise {
+        FadviseMode::Random => PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        FadviseMode::Sequential => PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
+        FadviseMode::Off => return Ok(()),
+    };
+    fcntl::posix_fadvise(file, 0, 0, advice)
         .map(|_| ())
         .map_err(io::Error::other)
 }
 
 #[cfg(not(unix))]
-fn fadvise_random(_: &std::fs::File) -> io::Result<()>
+fn apply_fadvise(_: &std::fs::File) -> io::Result<()>
 {
     Ok(())
+}
+
+fn parse_bool_value(value: Option<String>, default: bool) -> bool
+{
+    match value {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => default,
+    }
+}
+
+fn parse_usize_value(
+    value: Option<String>,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> usize
+{
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn parse_fadvise_value(value: Option<String>) -> FadviseMode
+{
+    match value
+        .unwrap_or_else(|| "random".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "none" | "0" => FadviseMode::Off,
+        "sequential" | "seq" => FadviseMode::Sequential,
+        _ => FadviseMode::Random,
+    }
+}
+
+fn build_preload_config<F>(mut get: F) -> PreloadConfig
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    PreloadConfig {
+        decode_threads: parse_usize_value(
+            get("SFASTA_PRELOAD_THREADS"),
+            4,
+            1,
+            64,
+        ),
+        prefetch_records: parse_usize_value(
+            get("SFASTA_PRELOAD_PREFETCH_RECORDS"),
+            16,
+            1,
+            1024,
+        ),
+        path_fallback: !parse_bool_value(
+            get("SFASTA_PRELOAD_DISABLE_FALLBACK"),
+            false,
+        ),
+        fadvise: parse_fadvise_value(get("SFASTA_PRELOAD_FADVISE")),
+    }
+}
+
+fn preload_config() -> &'static PreloadConfig
+{
+    static CONFIG: OnceLock<PreloadConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| build_preload_config(|key| std::env::var(key).ok()))
+}
+
+fn format_record(
+    sfasta: &mut Sfasta<'static>,
+    idx: usize,
+) -> io::Result<Option<Vec<u8>>>
+{
+    let sequence = match sfasta.get_sequence_by_index(idx) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(None),
+        Err(x) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Error reading sequence #{idx}: {x}"),
+            ))
+        }
+    };
+
+    let mut out = Vec::new();
+    let id = sequence
+        .id
+        .unwrap_or_else(|| format!("seq{idx}").into_bytes());
+    out.extend_from_slice(b">");
+    out.extend_from_slice(&id);
+
+    if let Some(header) = sequence.header {
+        if !header.is_empty() {
+            out.extend_from_slice(b" ");
+            out.extend_from_slice(&header);
+        }
+    }
+
+    out.push(b'\n');
+
+    if let Some(seq) = sequence.sequence {
+        out.extend_from_slice(&seq);
+        if !seq.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    } else {
+        out.push(b'\n');
+    }
+
+    Ok(Some(out))
+}
+
+fn worker_decode_loop(
+    path: Arc<String>,
+    total: usize,
+    next: Arc<AtomicUsize>,
+    sender: SyncSender<PrefetchedRecord>,
+)
+{
+    let mut sfasta = match SfastaParser::open(path.as_str()) {
+        Ok(sfasta) => sfasta,
+        Err(err) => {
+            let _ = sender.send(PrefetchedRecord {
+                index: usize::MAX,
+                payload: Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+            });
+            return;
+        }
+    };
+
+    loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= total {
+            break;
+        }
+        let payload = format_record(&mut sfasta, idx).and_then(|record| {
+            record.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "missing record")
+            })
+        });
+        if sender
+            .send(PrefetchedRecord {
+                index: idx,
+                payload,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 fn resolve_gzopen() -> GzOpenFn
@@ -1288,6 +1551,9 @@ pub extern "C" fn bgzf_read(
     len: libc::size_t,
 ) -> libc::ssize_t
 {
+    if file.is_null() || (buf.is_null() && len != 0) {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     match gz_file.mode {
         GzMode::Passthrough => {
@@ -1314,6 +1580,9 @@ pub extern "C" fn bgzf_write(
     len: libc::size_t,
 ) -> libc::ssize_t
 {
+    if file.is_null() || (buf.is_null() && len != 0) {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     match gz_file.mode {
         GzMode::Passthrough => {
@@ -1332,6 +1601,9 @@ pub extern "C" fn bgzf_write(
 #[no_mangle]
 pub extern "C" fn bgzf_close(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { Box::from_raw(file) };
     match gz_file.mode {
         GzMode::Passthrough => {
@@ -1354,6 +1626,9 @@ pub extern "C" fn bgzf_seek(
     whence: c_int,
 ) -> i64
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     if let GzMode::Passthrough = gz_file.mode {
         if let Some(handle) = gz_file.passthrough_handle {
@@ -1366,6 +1641,9 @@ pub extern "C" fn bgzf_seek(
 #[no_mangle]
 pub extern "C" fn bgzf_tell(file: *mut GzFile) -> i64
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     if let GzMode::Passthrough = gz_file.mode {
         if let Some(handle) = gz_file.passthrough_handle {
@@ -1381,9 +1659,20 @@ pub extern "C" fn bgzf_tell(file: *mut GzFile) -> i64
 #[no_mangle]
 pub extern "C" fn bgzf_flush(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     match gz_file.mode {
-        GzMode::Passthrough => unsafe { real_bgzf_flush()(file as RawGzFile) },
+        GzMode::Passthrough => {
+            let handle =
+                gz_file.passthrough_handle.unwrap_or(core::ptr::null_mut());
+            if handle.is_null() {
+                -1
+            } else {
+                unsafe { real_bgzf_flush()(handle) }
+            }
+        }
         GzMode::Sfasta => 0,
     }
 }
@@ -1404,6 +1693,9 @@ pub extern "C" fn gzread(
     len: c_uint,
 ) -> c_int
 {
+    if file.is_null() || (buf.is_null() && len != 0) {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     let buffer =
         unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
@@ -1417,6 +1709,9 @@ pub extern "C" fn gzwrite(
     len: c_uint,
 ) -> c_int
 {
+    if file.is_null() || (buf.is_null() && len != 0) {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     let buffer =
         unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
@@ -1426,6 +1721,9 @@ pub extern "C" fn gzwrite(
 #[no_mangle]
 pub extern "C" fn gzclose(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { Box::from_raw(file) };
     gz_file.close()
 }
@@ -1437,6 +1735,9 @@ pub extern "C" fn gzseek(
     whence: c_int,
 ) -> c_long
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.seek(offset, whence)
 }
@@ -1444,6 +1745,9 @@ pub extern "C" fn gzseek(
 #[no_mangle]
 pub extern "C" fn gztell(file: *mut GzFile) -> c_long
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.tell()
 }
@@ -1451,6 +1755,9 @@ pub extern "C" fn gztell(file: *mut GzFile) -> c_long
 #[no_mangle]
 pub extern "C" fn gzrewind(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.rewind()
 }
@@ -1462,6 +1769,9 @@ pub extern "C" fn gzgets(
     len: c_int,
 ) -> *mut c_char
 {
+    if file.is_null() {
+        return core::ptr::null_mut();
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.gets(buf, len)
 }
@@ -1469,6 +1779,9 @@ pub extern "C" fn gzgets(
 #[no_mangle]
 pub extern "C" fn gzputc(file: *mut GzFile, c: c_int) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.putc(c)
 }
@@ -1476,6 +1789,9 @@ pub extern "C" fn gzputc(file: *mut GzFile, c: c_int) -> c_int
 #[no_mangle]
 pub extern "C" fn gzputs(file: *mut GzFile, s: *const c_char) -> c_int
 {
+    if file.is_null() || s.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.puts(s)
 }
@@ -1483,6 +1799,9 @@ pub extern "C" fn gzputs(file: *mut GzFile, s: *const c_char) -> c_int
 #[no_mangle]
 pub extern "C" fn gzgetc(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.getc()
 }
@@ -1490,6 +1809,9 @@ pub extern "C" fn gzgetc(file: *mut GzFile) -> c_int
 #[no_mangle]
 pub extern "C" fn gzungetc(c: c_int, file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.ungetc(c)
 }
@@ -1497,6 +1819,9 @@ pub extern "C" fn gzungetc(c: c_int, file: *mut GzFile) -> c_int
 #[no_mangle]
 pub extern "C" fn gzeof(file: *mut GzFile) -> c_int
 {
+    if file.is_null() {
+        return 1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.eof()
 }
@@ -1507,6 +1832,14 @@ pub extern "C" fn gzerror(
     errnum: *mut c_int,
 ) -> *const c_char
 {
+    if file.is_null() {
+        if !errnum.is_null() {
+            unsafe {
+                *errnum = libc::EINVAL;
+            }
+        }
+        return core::ptr::null();
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.error(errnum)
 }
@@ -1514,6 +1847,9 @@ pub extern "C" fn gzerror(
 #[no_mangle]
 pub extern "C" fn gzclearerr(file: *mut GzFile)
 {
+    if file.is_null() {
+        return;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.clear_err();
 }
@@ -1521,6 +1857,9 @@ pub extern "C" fn gzclearerr(file: *mut GzFile)
 #[no_mangle]
 pub extern "C" fn gzoffset(file: *mut GzFile) -> c_long
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.offset()
 }
@@ -1528,6 +1867,9 @@ pub extern "C" fn gzoffset(file: *mut GzFile) -> c_long
 #[no_mangle]
 pub extern "C" fn gzbuffer(file: *mut GzFile, size: c_uint) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.buffer(size.try_into().unwrap_or(c_int::MAX))
 }
@@ -1539,6 +1881,9 @@ pub extern "C" fn gzsetparams(
     strategy: c_int,
 ) -> c_int
 {
+    if file.is_null() {
+        return -1;
+    }
     let gz_file = unsafe { &mut *file };
     gz_file.setparams(level, strategy)
 }
@@ -1589,7 +1934,10 @@ pub extern "C" fn gzdopen(fd: c_int, mode: *const c_char) -> *mut GzFile
 #[no_mangle]
 pub extern "C" fn gzclose_r(file: *mut GzFile) -> c_int
 {
-    let gz_file = unsafe { &mut *file };
+    if file.is_null() {
+        return -1;
+    }
+    let gz_file = unsafe { Box::from_raw(file) };
     match gz_file.mode {
         GzMode::Passthrough => {
             if let Some(handle) = gz_file.passthrough_handle {
@@ -1605,7 +1953,10 @@ pub extern "C" fn gzclose_r(file: *mut GzFile) -> c_int
 #[no_mangle]
 pub extern "C" fn gzclose_w(file: *mut GzFile) -> c_int
 {
-    let gz_file = unsafe { &mut *file };
+    if file.is_null() {
+        return -1;
+    }
+    let gz_file = unsafe { Box::from_raw(file) };
     match gz_file.mode {
         GzMode::Passthrough => {
             if let Some(handle) = gz_file.passthrough_handle {
@@ -1742,5 +2093,31 @@ mod tests
         let resolved = resolve_sfasta_path(fgz.to_str().expect("path"), "rb");
         assert_eq!(resolved, sfasta.to_str().expect("path"));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preload_config_parsing_clamps_and_defaults()
+    {
+        let config = build_preload_config(|key| match key {
+            "SFASTA_PRELOAD_THREADS" => Some("999".to_string()),
+            "SFASTA_PRELOAD_PREFETCH_RECORDS" => Some("0".to_string()),
+            "SFASTA_PRELOAD_DISABLE_FALLBACK" => Some("true".to_string()),
+            "SFASTA_PRELOAD_FADVISE" => Some("sequential".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(config.decode_threads, 64);
+        assert_eq!(config.prefetch_records, 1);
+        assert!(!config.path_fallback);
+        assert_eq!(config.fadvise, FadviseMode::Sequential);
+    }
+
+    #[test]
+    fn null_gz_pointers_fail_closed()
+    {
+        assert!(gzopen(core::ptr::null(), core::ptr::null()).is_null());
+        assert_eq!(gzread(core::ptr::null_mut(), core::ptr::null_mut(), 0), -1);
+        assert_eq!(gzclose(core::ptr::null_mut()), -1);
+        assert_eq!(bgzf_close(core::ptr::null_mut()), -1);
     }
 }

@@ -117,7 +117,9 @@ int main(int argc, char **argv) {
     fn sfa_run_preload_serves_missing_gz_from_sfasta()
     {
         let Some(preload_lib) = build_preload_lib() else {
-            eprintln!("skipping preload integration: preload library not available");
+            eprintln!(
+                "skipping preload integration: preload library not available"
+            );
             return;
         };
 
@@ -140,10 +142,15 @@ int main(int argc, char **argv) {
 
         fs::rename(&converted, &sfasta).expect("rename converted sfasta");
         assert!(sfasta.exists(), "converted sfasta missing");
-        assert!(!missing_gz.exists(), "missing gz fixture should stay absent");
+        assert!(
+            !missing_gz.exists(),
+            "missing gz fixture should stay absent"
+        );
 
         let Some(helper) = compile_zlib_reader(&dir) else {
-            eprintln!("skipping preload integration: gcc/zlib toolchain unavailable");
+            eprintln!(
+                "skipping preload integration: gcc/zlib toolchain unavailable"
+            );
             let _ = fs::remove_dir_all(dir);
             return;
         };

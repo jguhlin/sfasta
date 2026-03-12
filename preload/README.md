@@ -51,3 +51,27 @@ LD_PRELOAD=$PWD/target/release/libsfasta_translator.so \
 - mmap and munmap are passthrough to the system `libc`
 - read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
+
+## Runtime environment
+
+The preload shim reads its runtime configuration once, at first use. It does not
+re-read environment variables on hot paths.
+
+- `SFASTA_PRELOAD_THREADS`
+  - Number of decode worker threads used for linear FASTA emission from `.sfasta`
+  - Default: `4`
+  - Range: `1..64`
+
+- `SFASTA_PRELOAD_PREFETCH_RECORDS`
+  - Bounded number of prefetched records buffered between decode workers and the reader
+  - Default: `16`
+  - Range: `1..1024`
+
+- `SFASTA_PRELOAD_DISABLE_FALLBACK`
+  - Disable filename substitution from missing `.fa.gz`/`.fasta.gz`/`.bgz`-like paths to `.sfasta`
+  - Default: unset / fallback enabled
+  - Set to `1`, `true`, `yes`, or `on` to disable
+
+- `SFASTA_PRELOAD_FADVISE`
+  - `random` (default), `sequential`, or `off`
+  - Controls the advisory access pattern applied when the shim opens `.sfasta` files directly
