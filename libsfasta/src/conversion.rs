@@ -21,7 +21,8 @@ use std::{
 use crate::{datatypes::*, formats::*, libcompression::*};
 use std::cmp::Reverse;
 
-/// Main conversion struct
+/// Main conversion entry point for building `.sfasta` files from
+/// FASTA/FASTQ input.
 ///
 /// Follows a builder style pattern, with default settings
 /// ```rust
@@ -47,15 +48,22 @@ pub struct Converter
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// High-level page-shape presets for paged metadata stores used
+/// during conversion.
 pub enum PagedStoreGeometry
 {
+    /// Favor small pages and lower lookup latency.
     Random,
+    /// Balance random access speed and on-disk size.
     Balanced,
+    /// Favor larger pages and smaller metadata footprint.
     Archive,
 }
 
 impl PagedStoreGeometry
 {
+    /// Returns `(page_target_records, restart_interval)` for `SeqLoc`
+    /// pages.
     pub const fn seqloc_geometry(self) -> (usize, usize)
     {
         match self {
@@ -65,6 +73,8 @@ impl PagedStoreGeometry
         }
     }
 
+    /// Returns `(page_target_records, restart_interval)` for
+    /// ordinal-ID pages.
     pub const fn ordinal_id_geometry(self) -> (usize, usize)
     {
         match self {

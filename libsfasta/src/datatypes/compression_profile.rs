@@ -8,6 +8,7 @@ use crate::libcompression::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+/// Names the built-in compression presets understood by SFASTA.
 pub enum CompressionProfileKind
 {
     Default = 0,
@@ -23,11 +24,13 @@ pub enum CompressionProfileKind
 
 impl CompressionProfileKind
 {
+    /// Returns the stable on-disk preset discriminator.
     pub const fn to_u8(self) -> u8
     {
         self as u8
     }
 
+    /// Decodes a stored preset discriminator.
     pub const fn from_u8(value: u8) -> Self
     {
         match value {
@@ -43,6 +46,8 @@ impl CompressionProfileKind
         }
     }
 
+    /// Describes which reader features are guaranteed for this preset
+    /// kind.
     pub const fn compatibility_matrix(self) -> CompressionProfileCompatibility
     {
         match self {
@@ -70,11 +75,14 @@ impl CompressionProfileKind
         }
     }
 
+    /// Returns `true` when the preset is a built-in profile the
+    /// reader can decode directly.
     pub const fn is_supported(self) -> bool
     {
         self.compatibility_matrix().decode_supported
     }
 
+    /// Returns the user-facing preset name used in CLI and docs.
     pub const fn short_name(self) -> &'static str
     {
         match self {
@@ -92,12 +100,20 @@ impl CompressionProfileKind
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Summarizes what runtime features remain valid for a stored profile
+/// kind.
 pub struct CompressionProfileCompatibility
 {
+    /// Whether blocks encoded with this profile can be decoded.
     pub decode_supported: bool,
+    /// Whether the built-in ID index reader can be used.
     pub id_index_lookup_supported: bool,
+    /// Whether async lookup paths are supported.
     pub async_lookup_supported: bool,
+    /// Whether this profile came from a non-built-in custom
+    /// definition.
     pub custom_profile: bool,
+    /// Short human-readable explanation of the compatibility result.
     pub description: &'static str,
 }
 
@@ -137,14 +153,19 @@ fn default_ordinal_id_restart_interval() -> usize
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Compression settings specific to the string ID B+ tree.
 pub struct IdIndexCompressionProfile
 {
+    /// Codec used for B+ tree pages.
     #[serde(flatten)]
     pub compression: CompressionConfig,
+    /// Maximum records per leaf page during bulk construction.
     #[serde(default = "default_id_index_order")]
     pub order: usize,
+    /// Maximum child pointers per internal page.
     #[serde(default = "default_id_index_branch_factor")]
     pub branch_factor: usize,
+    /// Restart spacing for front-coded strings inside leaf pages.
     #[serde(default = "default_id_index_front_coded_restart")]
     pub front_coded_restart: usize,
 }
@@ -164,6 +185,7 @@ impl Default for IdIndexCompressionProfile
 
 impl IdIndexCompressionProfile
 {
+    /// Builds an ID-index profile from a single page codec.
     pub const fn from_compression(compression: CompressionConfig) -> Self
     {
         Self {
@@ -217,46 +239,57 @@ impl CompressionProfile
         }
     }
 
+    /// Returns the built-in default preset.
     pub fn preset_default() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("default")).unwrap()
     }
 
+    /// Returns the low-latency preset.
     pub fn fast() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("fast")).unwrap()
     }
 
+    /// Returns the minimum-compression, maximum-throughput preset.
     pub fn fastest() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("fastest")).unwrap()
     }
 
+    /// Returns the smaller-on-disk preset.
     pub fn small() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("small")).unwrap()
     }
 
+    /// Returns the size-first preset used before full archival mode.
     pub fn smallest() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("smallest")).unwrap()
     }
 
+    /// Returns the general archival preset.
     pub fn archive() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("archive")).unwrap()
     }
 
+    /// Returns the archival preset that prefers XZ in more places.
     pub fn archive_xz() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("archive_xz")).unwrap()
     }
 
+    /// Returns the archival preset specialized for mostly-DNA
+    /// sequence data.
     pub fn archive_dna() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("archive_dna")).unwrap()
     }
 
+    /// Builds a profile that uses the same codec family across all
+    /// stores.
     pub fn set_global(ct: CompressionType, level: i8) -> Self
     {
         let config = CompressionConfig::new()
@@ -276,6 +309,8 @@ impl CompressionProfile
         }
     }
 
+    /// Classifies this profile as one of the built-in kinds when
+    /// possible.
     pub fn kind(&self) -> CompressionProfileKind
     {
         if *self == Self::preset_default() {
@@ -315,20 +350,30 @@ impl Default for CompressionProfile
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Complete compression policy for a single `.sfasta` file.
 pub struct CompressionProfile
 {
+    /// Logical sequence block size in KiB.
     pub block_size: u32,
+    /// Compression policy for payload-bearing data stores.
     pub data: DataCompressionProfile,
+    /// Compression policy for index-like auxiliary stores.
     pub index: IndexCompressionProfile,
+    /// Compression policy for paged `SeqLoc` records.
     pub seqlocs: CompressionConfig,
+    /// Target record count per `SeqLoc` page.
     #[serde(default = "default_seqloc_page_target_records")]
     pub seqloc_page_target_records: usize,
+    /// Restart spacing inside each `SeqLoc` page.
     #[serde(default = "default_seqloc_restart_interval")]
     pub seqloc_restart_interval: usize,
+    /// Target record count per ordinal-ID page.
     #[serde(default = "default_ordinal_id_page_target_records")]
     pub ordinal_id_page_target_records: usize,
+    /// Restart spacing inside each ordinal-ID page.
     #[serde(default = "default_ordinal_id_restart_interval")]
     pub ordinal_id_restart_interval: usize,
+    /// Compression policy for the string ID B+ tree.
     pub id_index: IdIndexCompressionProfile,
 }
 
@@ -480,14 +525,22 @@ impl CompressionProfile
 }
 
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Per-store codecs for data payloads.
 pub struct DataCompressionProfile
 {
+    /// Record ID payload store.
     pub ids: CompressionConfig,
+    /// Header/comment payload store.
     pub headers: CompressionConfig,
+    /// Sequence base payload store.
     pub sequence: CompressionConfig,
+    /// Masking payload store.
     pub masking: CompressionConfig,
+    /// FASTQ quality payload store.
     pub quality: CompressionConfig,
+    /// Optional signal payload store.
     pub signals: CompressionConfig,
+    /// Optional modification payload store.
     pub modifications: CompressionConfig,
 }
 
@@ -508,14 +561,22 @@ impl DataCompressionProfile
 }
 
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Per-store codecs for secondary indexes and side structures.
 pub struct IndexCompressionProfile
 {
+    /// Index structures associated with IDs.
     pub ids: CompressionConfig,
+    /// Index structures associated with headers.
     pub headers: CompressionConfig,
+    /// Index structures associated with sequences.
     pub sequence: CompressionConfig,
+    /// Index structures associated with masking.
     pub masking: CompressionConfig,
+    /// Index structures associated with qualities.
     pub quality: CompressionConfig,
+    /// Index structures associated with signals.
     pub signals: CompressionConfig,
+    /// Index structures associated with modifications.
     pub modifications: CompressionConfig,
 }
 

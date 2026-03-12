@@ -1,3 +1,5 @@
+//! Commonly used `libsfasta` imports for applications and bindings.
+
 pub use crate::conversion::Converter; // generic_open_file,
 pub use crate::{
     datatypes::{Sequence, compression_profile::*, simple::Metadata},

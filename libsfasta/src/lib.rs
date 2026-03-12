@@ -1,5 +1,8 @@
 // #![feature(byte_slice_trim_ascii)]
 
+//! Core Rust library for reading, writing, and querying `.sfasta`
+//! files.
+
 pub mod conversion;
 pub mod datastructures;
 pub mod datatypes;

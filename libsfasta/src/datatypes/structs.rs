@@ -3,19 +3,26 @@ use std::{any::Any, io::prelude::*};
 use crate::libcompression::*;
 
 // SuperTrait -- needed for pyO3
+/// Object-safe trait alias for readers that support buffered seeking.
 pub trait ReadAndSeek: Read + Seek + BufRead {}
 impl<T: Read + Seek + BufRead> ReadAndSeek for T {}
 
+/// Object-safe trait alias for seekable readers that can cross
+/// threads.
 pub trait ReadAndSeekAndSend: Read + Seek {}
 impl<T: Read + Seek> ReadAndSeekAndSend for T {}
 
+/// Object-safe trait alias for writable seekable sinks.
 pub trait WriteAndSeek: Write + Seek {}
 impl<T: Write + Seek + Any> WriteAndSeek for T {}
 
+/// Internal object-safety shim used where `Any` is required.
 pub trait T: Any {}
 impl T for dyn WriteAndSeek {}
 
 #[derive(PartialEq, Eq)]
+/// Controls whether sequence consumers should optimize for linear or
+/// random access patterns.
 pub enum SeqMode
 {
     Linear,
@@ -23,20 +30,30 @@ pub enum SeqMode
 }
 
 #[derive(PartialEq, Eq, Debug, Clone)]
+/// Structured header metadata used by a few high-level APIs.
 pub struct Header
 {
+    /// Primary record identifier.
     pub id: Option<String>,
+    /// Remaining defline text or user comment.
     pub comment: Option<String>,
+    /// Optional citation text associated with the record.
     pub citation: Option<String>,
+    /// Codec used when the header was serialized.
     pub compression_type: CompressionType,
 }
 
 #[derive(PartialEq, Eq, Clone, Debug, Default)]
+/// In-memory sequence record returned by high-level read APIs.
 pub struct Sequence
 {
+    /// Sequence bases.
     pub sequence: Option<Vec<u8>>,
+    /// FASTQ quality values, if present.
     pub scores: Option<Vec<u8>>,
+    /// Header/comment bytes, excluding the leading identifier token.
     pub header: Option<Vec<u8>>,
+    /// Primary identifier bytes.
     pub id: Option<Vec<u8>>,
     /// Primarily used downstream, but when used for random access
     /// this is the offset from the start of the sequence
@@ -45,6 +62,7 @@ pub struct Sequence
 
 impl Sequence
 {
+    /// Splits the record into `(id, header, sequence, scores)`.
     pub fn into_parts(
         self,
     ) -> (
@@ -57,6 +75,7 @@ impl Sequence
         (self.id, self.header, self.sequence, self.scores)
     }
 
+    /// Builds a sequence record from its optional components.
     pub fn new(
         sequence: Option<Vec<u8>>,
         id: Option<Vec<u8>>,
@@ -73,21 +92,25 @@ impl Sequence
         }
     }
 
+    /// Returns the sequence length in bases.
     pub fn len(&self) -> usize
     {
         self.sequence.as_ref().unwrap().len()
     }
 
+    /// Uppercases the sequence in place.
     pub fn make_uppercase(&mut self)
     {
         self.sequence.as_mut().unwrap().make_ascii_uppercase();
     }
 
+    /// Lowercases the sequence in place.
     pub fn make_lowercase(&mut self)
     {
         self.sequence.as_mut().unwrap().make_ascii_lowercase();
     }
 
+    /// Returns `true` when the sequence payload is empty.
     pub fn is_empty(&self) -> bool
     {
         self.sequence.as_ref().unwrap().is_empty()

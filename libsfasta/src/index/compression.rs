@@ -2,6 +2,8 @@ extern crate core_affinity;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "openzl")]
+use std::ffi::CStr;
 use std::{
     io::{self, Read, Write},
     sync::{
@@ -12,8 +14,6 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-#[cfg(feature = "openzl")]
-use std::ffi::CStr;
 
 use lz4_flex::block::{compress_prepend_size, decompress_size_prepended};
 
@@ -49,6 +49,7 @@ use rust_openzl_sys as openzl_sys;
     Deserialize,
 )]
 #[non_exhaustive]
+/// Supported block codecs for `.sfasta` payloads and indexes.
 pub enum CompressionType
 {
     ZSTD,     // 1 should be default compression ratio
@@ -77,6 +78,7 @@ pub enum CompressionType
 )]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
+/// Optional reversible transform applied before block compression.
 pub enum CompressionTransform
 {
     /// No pre-compression transform.
@@ -100,6 +102,7 @@ impl Default for CompressionTransform
 
 impl CompressionTransform
 {
+    /// Returns the stable on-disk transform identifier.
     pub fn code(self) -> u8
     {
         match self {
@@ -110,6 +113,7 @@ impl CompressionTransform
         }
     }
 
+    /// Decodes a stored transform identifier.
     pub fn from_code(code: u8) -> std::io::Result<Self>
     {
         Ok(match code {
@@ -1151,9 +1155,12 @@ fn decompress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
 }
 
 #[derive(Debug, Clone)]
+/// Output produced by background compression workers.
 pub struct OutputBlock
 {
+    /// Encoded block payload.
     pub data: Vec<u8>,
+    /// Shared location slot updated when the block is written out.
     pub location: Arc<AtomicU64>,
 }
 
@@ -1169,11 +1176,15 @@ pub struct OutputBlock
 )]
 pub struct CompressionConfig
 {
+    /// Compression codec used after any pre-transform.
     pub compression_type: CompressionType,
+    /// Codec-specific compression level.
     pub compression_level: i8,
+    /// Optional reversible transform applied before compression.
     #[serde(default)]
     pub pre_compression_transform: CompressionTransform,
 
+    /// Optional codec dictionary bytes.
     #[serde(skip)]
     pub compression_dict: Option<Vec<u8>>,
 }
@@ -1188,6 +1199,7 @@ impl Default for CompressionConfig
 
 impl CompressionConfig
 {
+    /// Returns the library default compression config.
     pub const fn new() -> Self
     {
         Self {
@@ -1198,6 +1210,7 @@ impl CompressionConfig
         }
     }
 
+    /// Sets the codec family.
     pub const fn with_compression_type(
         mut self,
         compression_type: CompressionType,
@@ -1207,6 +1220,8 @@ impl CompressionConfig
         self
     }
 
+    /// Sets the codec level, clamping invalid levels to the codec
+    /// range.
     pub fn with_compression_level(mut self, compression_level: i8) -> Self
     {
         self.compression_level = compression_level;
@@ -1225,6 +1240,7 @@ impl CompressionConfig
         self
     }
 
+    /// Attaches an optional codec dictionary.
     pub fn with_compression_dict(
         mut self,
         compression_dict: Option<Vec<u8>>,
@@ -1234,6 +1250,7 @@ impl CompressionConfig
         self
     }
 
+    /// Sets the transform applied before compression.
     pub fn with_pre_compression_transform(
         mut self,
         pre_compression_transform: CompressionTransform,
@@ -1243,6 +1260,7 @@ impl CompressionConfig
         self
     }
 
+    /// Validates the configured codec level for the current codec.
     pub fn check_compression_level(&self) -> Result<(), i8>
     {
         let (min, max) = self.compression_type.compression_level_range();
@@ -1258,6 +1276,8 @@ impl CompressionConfig
     /// Currently used by index/store block compression paths.
     /// NOTE: transform/compression behavior is validated by caller
     /// contracts.
+    ///
+    /// Returns a newly allocated encoded block.
     pub fn compress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
         let transformed = self.pre_compression_transform.apply(bytes)?;
@@ -1342,11 +1362,9 @@ impl CompressionConfig
                     &mut output,
                     bzip2::Compression::new(self.compression_level as u32),
                 );
-                compressor
-                    .write_all(&transformed)
-                    .map_err(|err| {
-                        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
-                    })?;
+                compressor.write_all(&transformed).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+                })?;
                 compressor.finish().map_err(|err| {
                     io::Error::new(io::ErrorKind::InvalidData, err.to_string())
                 })?;
@@ -1366,6 +1384,7 @@ impl CompressionConfig
         }
     }
 
+    /// Decodes an encoded block into a freshly allocated buffer.
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
         let decompressed = match self.compression_type {
@@ -1443,6 +1462,7 @@ impl CompressionConfig
         self.pre_compression_transform.reverse(&decompressed)
     }
 
+    /// Decodes an encoded block into a caller-provided buffer.
     pub fn decompress_into(
         &self,
         bytes: &[u8],
@@ -1668,19 +1688,28 @@ pub fn zstd_decompressor<'a>(
 
 pub enum CompressorWork
 {
+    /// Compress an input block and send the encoded result to the
+    /// writer queue.
     Compress(CompressionBlock),
+    /// Decompress an encoded block and send the decoded result to the
+    /// writer queue.
     Decompress(CompressionBlock),
 }
 
+/// Unit of work submitted to the background compression worker pool.
 pub struct CompressionBlock
 {
+    /// Input bytes to compress or decompress.
     pub input: Vec<u8>,
+    /// Shared completion slot updated by the writer side.
     pub location: Arc<AtomicU64>,
+    /// Codec configuration to apply.
     pub compression_config: Arc<CompressionConfig>,
 }
 
 impl CompressionBlock
 {
+    /// Builds a work item from input bytes and a codec configuration.
     pub fn new(
         input: Vec<u8>,
         compression_config: Arc<CompressionConfig>,
@@ -1693,20 +1722,27 @@ impl CompressionBlock
         }
     }
 
+    /// Returns the shared location slot for this block.
     pub fn get_location(&self) -> Arc<AtomicU64>
     {
         Arc::clone(&self.location)
     }
 
+    /// Returns `true` once the block has been processed and assigned
+    /// a location.
     pub fn is_complete(&self) -> bool
     {
         self.location.load(Ordering::Relaxed) != 0_u64
     }
 }
 
+/// Background worker pool used during conversion for block
+/// compression.
 pub struct CompressionWorker
 {
+    /// Number of worker threads to spawn.
     pub threads: u16,
+    /// Bounded input queue size.
     pub buffer_size: usize,
     handles: Vec<JoinHandle<()>>,
     queue: Option<Arc<ArrayQueue<CompressorWork>>>, // Input
@@ -1732,23 +1768,27 @@ impl Default for CompressionWorker
 
 impl CompressionWorker
 {
+    /// Builds a worker pool with default settings.
     pub fn new() -> Self
     {
         Self::default()
     }
 
+    /// Sets the number of worker threads.
     pub fn with_threads(mut self, threads: u16) -> Self
     {
         self.threads = threads;
         self
     }
 
+    /// Sets the bounded work queue capacity.
     pub fn with_buffer_size(mut self, buffer_size: usize) -> Self
     {
         self.buffer_size = buffer_size;
         self
     }
 
+    /// Sets the output queue used to forward processed blocks.
     pub fn with_output_queue(
         mut self,
         writer: Arc<flume::Sender<OutputBlock>>,

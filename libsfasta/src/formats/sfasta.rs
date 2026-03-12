@@ -43,6 +43,8 @@ struct IdIndexPageIndex
     byte_len: usize,
 }
 
+/// Byte-range information for a top-level section in an `.sfasta`
+/// file.
 #[derive(Debug, Clone)]
 pub struct SfastaSectionStats
 {
@@ -51,6 +53,7 @@ pub struct SfastaSectionStats
     pub len: u64,
 }
 
+/// Size/accounting details for a block-backed store.
 #[derive(Debug, Clone)]
 pub struct BlockStoreStats
 {
@@ -65,6 +68,7 @@ pub struct BlockStoreStats
     pub compression: CompressionConfig,
 }
 
+/// Size/accounting details for the `SeqLocsStore`.
 #[derive(Debug, Clone)]
 pub struct SeqLocStoreStats
 {
@@ -82,6 +86,7 @@ pub struct SeqLocStoreStats
     pub fixed_layouts: FixedLayoutStats,
 }
 
+/// Size/accounting details for the on-disk ID index.
 #[derive(Debug, Clone)]
 pub struct IdIndexStats
 {
@@ -92,6 +97,7 @@ pub struct IdIndexStats
     pub entries: usize,
 }
 
+/// Size/accounting details for the ordinal-addressed ID store.
 #[derive(Debug, Clone)]
 pub struct OrdinalIdStoreStats
 {
@@ -102,6 +108,7 @@ pub struct OrdinalIdStoreStats
     pub restart_interval: usize,
 }
 
+/// A request for a sequence window addressed by sequence ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequenceSliceRequest<'a>
 {
@@ -110,6 +117,7 @@ pub struct SequenceSliceRequest<'a>
     pub end: u32,
 }
 
+/// A request for a sequence window addressed by ordinal position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrdinalSequenceSliceRequest
 {
@@ -118,6 +126,7 @@ pub struct OrdinalSequenceSliceRequest
     pub end: u32,
 }
 
+/// A grouped k-mer/window request for a single ordinal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrdinalKmerGroupRequest
 {
@@ -126,6 +135,7 @@ pub struct OrdinalKmerGroupRequest
     pub k: u32,
 }
 
+/// An ordinal paired with its sequence length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrdinalLength
 {
@@ -133,6 +143,7 @@ pub struct OrdinalLength
     pub len: u32,
 }
 
+/// Aggregate size/accounting information for an `.sfasta` file.
 #[derive(Debug, Clone)]
 pub struct SfastaFileStats
 {
@@ -506,6 +517,10 @@ where
     })
 }
 
+/// Read high-level accounting information from an `.sfasta` file.
+///
+/// This validates the top-level header and directory layout before
+/// collecting per-store size information.
 pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
     path: P,
 ) -> Result<SfastaFileStats, String>
@@ -780,6 +795,7 @@ where
     read_manual_metadata(input)
 }
 
+/// In-memory or on-disk ID index used for sequence lookup.
 #[derive(Debug, Clone)]
 pub struct IdIndex
 {
@@ -798,6 +814,8 @@ impl Default for IdIndex
 
 impl IdIndex
 {
+    /// Build an in-memory index from sorted or unsorted `(id,
+    /// ordinal)` pairs.
     pub fn from_records(entries: Vec<(Vec<u8>, u32)>) -> Self
     {
         Self {
@@ -805,6 +823,7 @@ impl IdIndex
         }
     }
 
+    /// Sort pending in-memory records by ID bytes.
     pub fn sort_by_id(&mut self)
     {
         if let IdIndexStorage::Pending(entries) = &mut self.storage {
@@ -812,6 +831,7 @@ impl IdIndex
         }
     }
 
+    /// Return the number of indexed records.
     pub fn len(&self) -> usize
     {
         match &self.storage {
@@ -831,11 +851,13 @@ impl IdIndex
         }
     }
 
+    /// Look up an ID in the in-memory form of the index.
     pub fn find(&self, key: &str) -> Option<u32>
     {
         self.find_bytes(key.as_bytes())
     }
 
+    /// Look up a single ID in the on-disk form of the index.
     pub fn find_in_buffer<R>(&self, input: &mut R, key: &str) -> Option<u32>
     where
         R: Read + Seek,
@@ -846,6 +868,9 @@ impl IdIndex
             .flatten()
     }
 
+    /// Look up many IDs in the on-disk form of the index.
+    ///
+    /// Results are returned in the same order as `keys`.
     pub fn find_many_in_buffer<R>(
         &self,
         input: &mut R,
@@ -1342,7 +1367,7 @@ impl IdIndex
     }
 }
 
-/// Main Sfasta struct
+/// Opened SFASTA file with access to indexes and block-backed stores.
 pub struct Sfasta<'sfa>
 {
     pub version: u64, /* I'm going to regret this, but
@@ -1384,6 +1409,7 @@ impl<'sfa> Default for Sfasta<'sfa>
 
 impl<'sfa> Sfasta<'sfa>
 {
+    /// Prepare an instance for conversion output rather than reading.
     pub fn conversion(mut self) -> Self
     {
         self.parameters = Some(Parameters::default());
@@ -1391,8 +1417,8 @@ impl<'sfa> Sfasta<'sfa>
         self
     }
 
-    /// Use for after cloning(primarily for multiple threads), give
-    /// the object a new read buffer
+    /// Attach a new backing reader, typically after cloning for
+    /// parallel work.
     pub fn with_buffer<R>(mut self, buf: R) -> Self
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
@@ -1401,17 +1427,20 @@ impl<'sfa> Sfasta<'sfa>
         self
     }
 
+    /// Set the logical block size in KiB for conversion output.
     pub fn block_size(mut self, block_size: u32) -> Self
     {
         self.parameters.as_mut().unwrap().block_size = block_size;
         self
     }
 
+    /// Return the configured block size in bytes.
     pub fn get_block_size(&self) -> u32
     {
         self.parameters.as_ref().unwrap().block_size * 1024
     }
 
+    /// Compute the sequence `Loc` slices for a subsequence range.
     pub fn seq_slice(
         &mut self,
         seqloc: &SeqLoc,
@@ -1492,8 +1521,9 @@ impl<'sfa> Sfasta<'sfa>
             while remaining_len > 0 {
                 let block = u32::try_from(logical_offset / block_size_u64)
                     .map_err(|_| "fixed sequence block overflow")?;
-                let block_start = u32::try_from(logical_offset % block_size_u64)
-                    .map_err(|_| "fixed sequence start overflow")?;
+                let block_start =
+                    u32::try_from(logical_offset % block_size_u64)
+                        .map_err(|_| "fixed sequence start overflow")?;
                 let available = block_size.saturating_sub(block_start);
                 let take = remaining_len.min(available);
                 let slice = Loc::new(block, block_start, take);
@@ -1602,11 +1632,10 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
-    /// Get a Sequence object by ID.
-    /// Convenience function. Not optimized for speed. If you don't
-    /// need the header, scores, or masking, it's better to call
-    /// more performant functions.
-    // NOTE: function currently returns the first match only.
+    /// Retrieve a full `Sequence` by ID.
+    ///
+    /// This is a convenience API. For high-throughput callers, prefer
+    /// the byte- or window-oriented batch methods.
     pub fn get_sequence_by_id(
         &mut self,
         id: &str,
@@ -1652,6 +1681,9 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
+    /// Retrieve full `Sequence` records for many IDs.
+    ///
+    /// Results are returned in the same order as `ids`.
     pub fn get_sequence_by_ids(
         &mut self,
         ids: &[&str],
@@ -1718,6 +1750,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve only sequence bytes for many IDs.
     pub fn get_sequence_bytes_by_ids(
         &mut self,
         ids: &[&str],
@@ -1745,6 +1778,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve subsequence windows for many ID-addressed requests.
     pub fn get_sequence_slices_by_ids(
         &mut self,
         requests: &[SequenceSliceRequest<'_>],
@@ -1777,6 +1811,8 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve subsequence windows for many ordinal-addressed
+    /// requests.
     pub fn get_sequence_slices_by_ordinals(
         &mut self,
         requests: &[OrdinalSequenceSliceRequest],
@@ -1798,6 +1834,8 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve grouped k-mer windows for ordinals without repeated
+    /// full lookup.
     pub fn get_kmers_by_ordinals_grouped(
         &mut self,
         requests: &[OrdinalKmerGroupRequest],
@@ -1819,6 +1857,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve a single subsequence window by ordinal.
     pub fn get_sequence_window_by_ordinal(
         &mut self,
         ordinal: u32,
@@ -1832,6 +1871,8 @@ impl<'sfa> Sfasta<'sfa>
         self.sequence_slice_bytes_from_seqloc(&seqloc, start, end)
     }
 
+    /// Return all ordinals whose sequence length is at least
+    /// `min_len`.
     pub fn eligible_ordinals_by_min_len(
         &mut self,
         min_len: u32,
@@ -1844,6 +1885,8 @@ impl<'sfa> Sfasta<'sfa>
             .collect())
     }
 
+    /// Return all `(ordinal, len)` pairs whose sequence length is at
+    /// least `min_len`.
     pub fn eligible_ordinal_lengths_by_min_len(
         &mut self,
         min_len: u32,
@@ -1873,6 +1916,8 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Sample random fixed-width windows from sequences meeting
+    /// `min_len`.
     pub fn sample_windows_by_length(
         &mut self,
         count: usize,
@@ -1887,6 +1932,7 @@ impl<'sfa> Sfasta<'sfa>
         sample_windows_from_eligible_lengths(&eligible, count, window_len, seed)
     }
 
+    /// Retrieve a full `Sequence` by ordinal index.
     pub fn get_sequence_by_index(
         &mut self,
         idx: usize,
@@ -1904,6 +1950,7 @@ impl<'sfa> Sfasta<'sfa>
         self.get_sequence_by_seqloc_at(idx as u32, &seqloc)
     }
 
+    /// Build a `Sequence` from a known `SeqLoc`.
     pub fn get_sequence_by_seqloc(
         &mut self,
         seqloc: &SeqLoc,
@@ -1942,6 +1989,7 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
+    /// Build a `Sequence` from a known `SeqLoc` and ordinal.
     pub fn get_sequence_by_seqloc_at(
         &mut self,
         ordinal: u32,
@@ -1975,6 +2023,7 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
+    /// Retrieve sequence bytes only from a known `SeqLoc`.
     pub fn get_sequence_only_by_seqloc(
         &mut self,
         seqloc: &SeqLoc,
@@ -2004,6 +2053,7 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
+    /// Retrieve sequence bytes only from a set of `Loc` ranges.
     pub fn get_sequence_only_by_locs(
         &mut self,
         locs: &[Loc],
@@ -2030,6 +2080,7 @@ impl<'sfa> Sfasta<'sfa>
     /// Gets the sequence specified with seqloc, and applies masking
     /// specified with maskingloc.. To have no masking just pass a
     /// blank slice.
+    /// Retrieve sequence bytes and apply masking if present.
     pub fn get_sequence(
         &mut self,
         seqloc: &[Loc],
@@ -2058,6 +2109,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(seq)
     }
 
+    /// Retrieve sequence bytes without using the block cache.
     pub fn get_sequence_nocache(
         &mut self,
         seqloc: &SeqLoc,
@@ -2094,6 +2146,8 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     // No masking is possible here...
+    /// Retrieve sequence bytes from explicit `Loc` ranges and
+    /// optional masking.
     pub fn get_sequence_by_locs(
         &mut self,
         locs: &[Loc],
@@ -2116,6 +2170,8 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     // No masking is possible here...
+    /// Retrieve sequence bytes from explicit `Loc` ranges without the
+    /// block cache.
     pub fn get_sequence_by_locs_nocache(
         &mut self,
         locs: &[Loc],
@@ -2143,6 +2199,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(seq)
     }
 
+    /// Resolve an ID to its `SeqLoc`.
     pub fn find(&mut self, x: &str) -> Result<Option<SeqLoc>, &str>
     {
         assert!(self.index.is_some(), "Sfasta index not present");
@@ -2166,6 +2223,7 @@ impl<'sfa> Sfasta<'sfa>
         }
     }
 
+    /// Resolve an ID to both its ordinal and `SeqLoc`.
     pub fn find_with_ordinal(
         &mut self,
         x: &str,
@@ -2179,6 +2237,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(Some((ordinal, seqloc)))
     }
 
+    /// Resolve an ID to its ordinal.
     pub fn lookup_ordinal(
         &mut self,
         x: &str,
@@ -2224,6 +2283,7 @@ impl<'sfa> Sfasta<'sfa>
         }
     }
 
+    /// Resolve many IDs to `SeqLoc` values.
     pub fn find_many(
         &mut self,
         ids: &[&str],
@@ -2245,6 +2305,7 @@ impl<'sfa> Sfasta<'sfa>
             .collect()
     }
 
+    /// Resolve many IDs to ordinals in input order.
     pub fn lookup_ordinals(
         &mut self,
         ids: &[&str],
@@ -2397,6 +2458,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Decode a header string from header `Loc`s.
     pub fn get_header(&mut self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let headers = self.headers.as_mut().unwrap();
@@ -2405,6 +2467,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(headers.get(&mut buf, &locs))
     }
 
+    /// Decode an ID string from ID `Loc`s.
     pub fn get_id(&mut self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let _ = locs;
@@ -2413,6 +2476,7 @@ impl<'sfa> Sfasta<'sfa>
         )
     }
 
+    /// Decode an ID by ordinal without using the B+ tree.
     pub fn get_id_by_ordinal(
         &mut self,
         ordinal: u32,
@@ -2423,6 +2487,7 @@ impl<'sfa> Sfasta<'sfa>
         ids.get_by_ordinal(&mut buf, ordinal)
     }
 
+    /// Decode many IDs by ordinal without using the B+ tree.
     pub fn get_ids_by_ordinals(
         &mut self,
         ordinals: &[u32],
@@ -2440,17 +2505,20 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Decode an ID from already-loaded bytes.
     pub fn get_id_loaded(&self, locs: &[Loc]) -> Result<String, &'static str>
     {
         let _ = locs;
         Err("Direct loaded id-by-loc access is no longer supported")
     }
 
+    /// Return the total number of sequences in the file.
     pub fn sequence_count(&mut self) -> usize
     {
         self.len()
     }
 
+    /// Alias for [`Sfasta::sequence_count`].
     pub fn len(&mut self) -> usize
     {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
@@ -2458,6 +2526,7 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     // Get length from SeqLoc (only for sequence)
+    /// Return the sequence length for a `SeqLoc`.
     pub fn seqloc_len(&self, seqloc: &SeqLoc) -> usize
     {
         if seqloc.has_fixed_sequence() {
@@ -2471,6 +2540,7 @@ impl<'sfa> Sfasta<'sfa>
         }
     }
 
+    /// Return the sequence length for one ordinal.
     pub fn sequence_len_by_ordinal(
         &mut self,
         ordinal: u32,
@@ -2482,6 +2552,7 @@ impl<'sfa> Sfasta<'sfa>
         Ok(Some(self.seqloc_len(&seqloc)))
     }
 
+    /// Return the sequence lengths for many ordinals.
     pub fn sequence_lens_by_ordinals(
         &mut self,
         ordinals: &[u32],
@@ -2507,6 +2578,7 @@ impl<'sfa> Sfasta<'sfa>
     // }
 
     /// Get the ith seqloc in the file
+    /// Retrieve a single `SeqLoc` by ordinal index.
     pub fn get_seqloc(
         &mut self,
         i: usize,
@@ -2523,6 +2595,7 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     /// Get all seqlocs
+    /// Preload all `SeqLoc`s into memory.
     pub fn get_seqlocs(&mut self) -> Result<(), &'static str>
     {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
@@ -2530,6 +2603,7 @@ impl<'sfa> Sfasta<'sfa>
     }
 
     /// This is more expensive than getting it from the seqlocs
+    /// Return the number of entries in the ID index.
     pub fn index_len(&self) -> Result<usize, &'static str>
     {
         if self.index.is_none() {
@@ -2542,6 +2616,7 @@ impl<'sfa> Sfasta<'sfa>
     /// Returns page-id-based offsets for on-disk ID index pages.
     /// This supports async page loaders that resolve bytes by page
     /// id.
+    /// Return raw on-disk page metadata for the ID index.
     pub fn id_index_pages(&self) -> Option<Vec<(u64, u64, usize)>>
     {
         self.index.as_ref().and_then(|index| match &index.storage {
@@ -2555,6 +2630,7 @@ impl<'sfa> Sfasta<'sfa>
         })
     }
 
+    /// Load the ID index into memory if it is not already present.
     pub fn index_load(&mut self) -> Result<(), &'static str>
     {
         if self.index.is_none() {
@@ -2567,6 +2643,8 @@ impl<'sfa> Sfasta<'sfa>
     }
 }
 
+/// Convenience entry points for opening files and running parallel
+/// read helpers.
 pub struct SfastaParser<'sfa>
 {
     pub sfasta: Sfasta<'sfa>,
@@ -2580,6 +2658,7 @@ impl<'sfa> SfastaParser<'sfa>
     /// # use libsfasta::prelude::*;
     /// let sfasta = SfastaParser::open("myfile.sfasta").unwrap();
     /// ```
+    /// Open an `.sfasta` file from disk.
     pub fn open<P: AsRef<std::path::Path>>(
         path: P,
     ) -> Result<Sfasta<'sfa>, String>
@@ -2601,6 +2680,7 @@ impl<'sfa> SfastaParser<'sfa>
     }
 
     // NOTE: parallel load path can be revisited if needed.
+    /// Open an `.sfasta` reader from any `Read + Seek` buffer.
     pub fn open_from_buffer<R>(mut in_buf: R) -> Result<Sfasta<'sfa>, String>
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
@@ -2796,6 +2876,7 @@ impl<'sfa> SfastaParser<'sfa>
     /// reader handle per worker thread so internal mutable caches
     /// (sequence block cache, seqloc index page cache, etc.) stay
     /// thread-local.
+    /// Parallel full-sequence byte retrieval by ID.
     pub fn get_sequence_bytes_by_ids_parallel<P, I>(
         path: P,
         ids: &[I],
@@ -2856,6 +2937,8 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    /// Sample and fetch random windows in parallel from a file on
+    /// disk.
     pub fn sample_sequence_windows_by_length_parallel<P>(
         path: P,
         count: usize,
@@ -2896,6 +2979,8 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(requests.into_iter().zip(sequences).collect())
     }
 
+    /// Sample and fetch random windows in parallel from a precomputed
+    /// eligible pool.
     pub fn sample_sequence_windows_from_eligible_lengths_parallel<P>(
         path: P,
         eligible: &[OrdinalLength],
@@ -2918,6 +3003,8 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(requests.into_iter().zip(sequences).collect())
     }
 
+    /// Parallel ordinal-addressed window retrieval from a file on
+    /// disk.
     pub fn get_sequence_slices_by_ordinals_parallel<P>(
         path: P,
         requests: &[OrdinalSequenceSliceRequest],
@@ -2968,6 +3055,7 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    /// Parallel ID-addressed window retrieval from a file on disk.
     pub fn get_sequence_slices_by_ids_parallel<P>(
         path: P,
         requests: &[SequenceSliceRequest<'_>],
@@ -3026,6 +3114,7 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    /// Parallel grouped k-mer retrieval from a file on disk.
     pub fn get_kmers_by_ordinals_grouped_parallel<P>(
         path: P,
         requests: &[OrdinalKmerGroupRequest],
@@ -3079,6 +3168,7 @@ impl<'sfa> SfastaParser<'sfa>
         Ok(output)
     }
 
+    /// Parallel full `Sequence` retrieval by ID from a file on disk.
     pub fn get_sequence_by_ids_parallel<P, I>(
         path: P,
         ids: &[I],
@@ -3593,6 +3683,7 @@ fn sfasta_ordinal_kmer_group_worker(
     Ok(out)
 }
 
+/// Iteration mode for [`Sequences`].
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum SeqMode
 {
@@ -3608,6 +3699,7 @@ impl Default for SeqMode
     }
 }
 
+/// Iterator-style wrapper around an open [`Sfasta`] reader.
 pub struct Sequences<'sfa>
 {
     sfasta: Sfasta<'sfa>,
@@ -3624,6 +3716,8 @@ pub struct Sequences<'sfa>
 #[allow(dead_code)]
 impl<'sfa> Sequences<'sfa>
 {
+    /// Construct a sequence iterator from an opened [`Sfasta`]
+    /// reader.
     pub fn new(sfasta: Sfasta) -> Sequences
     {
         Sequences {
@@ -3639,7 +3733,7 @@ impl<'sfa> Sequences<'sfa>
         }
     }
 
-    // Resets the iterator to the beginning of the sequences
+    /// Reset the iterator and switch iteration mode.
     pub fn set_mode(&mut self, mode: SeqMode)
     {
         self.mode = mode;
@@ -3647,55 +3741,63 @@ impl<'sfa> Sequences<'sfa>
         self.cur_idx = 0;
     }
 
-    /// Convenience function. Likely to be less performant. Prefetch
-    /// is off by default.
+    /// Open a file and construct a [`Sequences`] iterator.
     pub fn from_file(path: String) -> Sequences<'sfa>
     {
         Sequences::new(SfastaParser::open(path).expect("Unable to open file"))
     }
 
+    /// Include FASTA/FASTQ headers in yielded [`Sequence`] values.
     pub fn with_header(mut self) -> Sequences<'sfa>
     {
         self.with_header = true;
         self
     }
 
+    /// Exclude FASTA/FASTQ headers from yielded [`Sequence`] values.
     pub fn without_header(mut self) -> Sequences<'sfa>
     {
         self.with_header = false;
         self
     }
 
+    /// Include quality scores in yielded [`Sequence`] values when
+    /// available.
     pub fn with_scores(mut self) -> Sequences<'sfa>
     {
         self.with_scores = true;
         self
     }
 
+    /// Exclude quality scores from yielded [`Sequence`] values.
     pub fn without_scores(mut self) -> Sequences<'sfa>
     {
         self.with_scores = false;
         self
     }
 
+    /// Set the RNG seed used by random iteration mode.
     pub fn with_seed(mut self, seed: u64) -> Sequences<'sfa>
     {
         self.seed = Some(seed);
         self
     }
 
+    /// Include IDs in yielded [`Sequence`] values.
     pub fn with_ids(mut self) -> Sequences<'sfa>
     {
         self.with_ids = true;
         self
     }
 
+    /// Exclude IDs from yielded [`Sequence`] values.
     pub fn without_ids(mut self) -> Sequences<'sfa>
     {
         self.with_ids = false;
         self
     }
 
+    /// Include sequence bytes in yielded [`Sequence`] values.
     pub fn with_sequences(mut self) -> Sequences<'sfa>
     {
         self.with_sequences = true;
