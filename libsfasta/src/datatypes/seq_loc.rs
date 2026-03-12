@@ -38,6 +38,8 @@ use crate::{index::fixed_width::BlockLocator, libcompression::*};
 // NOTE: Base modification fields are reserved for future stream
 // types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Location record describing where one sequence's component streams
+/// live.
 pub struct SeqLoc
 {
     pub sequence: u16,
@@ -47,13 +49,21 @@ pub struct SeqLoc
     pub headers: u16,
     pub ids: u16,
     pub mods: u16, // FUTURE: Add mods
+    /// Bit flags describing fixed-layout optimizations.
     pub flags: u16,
+    /// Referenced fixed-layout table entry, when present.
     pub fixed_layout_id: Option<u32>,
+    /// Record index within the fixed layout.
     pub fixed_record_index: u32,
+    /// Logical byte offset for fixed-layout sequence data.
     pub fixed_sequence_base_offset: u64,
+    /// Fixed-layout sequence length.
     pub fixed_sequence_len: u32,
+    /// Logical byte offset for fixed-layout quality data.
     pub fixed_scores_base_offset: u64,
+    /// Fixed-layout quality length.
     pub fixed_scores_len: u32,
+    /// Variable-layout locators for all active streams.
     pub locs: Vec<Loc>,
 }
 
@@ -61,12 +71,18 @@ const SEQLOC_FIXED_SEQUENCE: u16 = 1 << 0;
 const SEQLOC_FIXED_SCORES: u16 = 1 << 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Shared layout description for runs of fixed-length records.
 pub struct FixedRecordLayout
 {
+    /// Sequence length shared by all records in the run.
     pub sequence_len: u32,
+    /// Quality length shared by all records in the run.
     pub scores_len: u32,
+    /// Logical start offset of the sequence payload run.
     pub sequence_base_offset: u64,
+    /// Logical start offset of the quality payload run.
     pub scores_base_offset: u64,
+    /// Number of records covered by the run.
     pub record_count: u32,
 }
 
@@ -184,6 +200,8 @@ impl SeqLoc
         &self.locs[self.ids_pos()]
     }
 
+    /// Replaces the current locator layout with the provided stream
+    /// slices.
     pub fn add_locs(
         &mut self,
         ids: &[Loc],
@@ -242,6 +260,7 @@ impl SeqLoc
         self.sequence > 0 || (self.flags & SEQLOC_FIXED_SEQUENCE) != 0
     }
 
+    /// Returns the total logical sequence length for this record.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize
     {
@@ -262,6 +281,8 @@ impl SeqLoc
         (self.flags & SEQLOC_FIXED_SCORES) != 0
     }
 
+    /// Converts this record to use a fixed-layout sequence/score
+    /// representation.
     pub fn set_fixed_layout(
         &mut self,
         layout_id: u32,
@@ -295,6 +316,7 @@ impl SeqLoc
         self.fixed_scores_len = scores_len;
     }
 
+    /// Populates the fixed-layout fields from a shared layout entry.
     pub fn resolve_fixed_layout(
         &mut self,
         layout_id: u32,
@@ -918,7 +940,7 @@ fn decode_seqloc_page_record(
 // NOTE: For very large data sets, pre-emptive in-memory compression
 // may be added in the future.
 
-/// Handles access to SeqLocs
+/// Builder for the paged `SeqLocsStore` on-disk format.
 pub struct SeqLocsStoreBuilder
 {
     pub location: u64,
@@ -957,18 +979,20 @@ impl Default for SeqLocsStoreBuilder
 
 impl SeqLocsStoreBuilder
 {
-    /// Create a new SeqLocs object
+    /// Creates an empty `SeqLocsStoreBuilder`.
     pub fn new() -> Self
     {
         SeqLocsStoreBuilder::default()
     }
 
+    /// Sets the page compression config.
     pub fn with_compression(mut self, compression: CompressionConfig) -> Self
     {
         self.compression = compression;
         self
     }
 
+    /// Sets the target record count for each page.
     pub fn with_page_target_records(
         mut self,
         page_target_records: usize,
@@ -978,6 +1002,7 @@ impl SeqLocsStoreBuilder
         self
     }
 
+    /// Sets the restart spacing used inside each page.
     pub fn with_restart_interval(mut self, restart_interval: usize) -> Self
     {
         self.restart_interval = restart_interval.max(1);
@@ -1017,6 +1042,8 @@ impl SeqLocsStoreBuilder
         Ok(())
     }
 
+    /// Appends a shared fixed-record layout and returns its table
+    /// index.
     pub fn add_fixed_layout(&mut self, layout: FixedRecordLayout) -> u32
     {
         self.fixed_layouts.push(layout);
@@ -1024,7 +1051,7 @@ impl SeqLocsStoreBuilder
             .expect("Too many fixed layouts")
     }
 
-    /// Add a SeqLoc to the store
+    /// Appends a `SeqLoc` and returns its ordinal.
     pub fn add_to_index(&mut self, seqloc: SeqLoc) -> u32
     {
         let encoded = encode_seqloc_raw(seqloc);
@@ -1038,15 +1065,15 @@ impl SeqLocsStoreBuilder
         self.count.saturating_sub(1) as u32
     }
 
-    /// Set the location u64 of the SeqLocs object
+    /// Overrides the serialized location used when writing the store.
     pub fn with_location(mut self, location: u64) -> Self
     {
         self.location = location;
         self
     }
 
-    /// Write a SeqLocs object to a file (buffer), destroys the
-    /// SeqLocs struct
+    /// Serializes the store to a seekable writer and returns the
+    /// start offset.
     pub fn write_to_buffer<W>(
         mut self,
         out_buf: &mut W,
@@ -1159,6 +1186,7 @@ impl SeqLocsStoreBuilder
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+/// Physical locator for one contiguous block segment.
 pub struct Loc
 {
     pub block: u32,
@@ -1184,11 +1212,15 @@ impl From<&[u32]> for Loc
 
 impl Loc
 {
+    /// Converts the locator to the fixed-width on-disk
+    /// representation.
     pub fn to_block_locator(self) -> BlockLocator
     {
         BlockLocator::new(self.block, self.start, self.len)
     }
 
+    /// Converts the fixed-width on-disk representation back to a
+    /// `Loc`.
     pub fn from_block_locator(locator: BlockLocator) -> Self
     {
         Self {
@@ -1235,6 +1267,7 @@ impl Loc
     }
 }
 
+/// Reader for paged `SeqLoc` records.
 pub struct SeqLocsStore
 {
     preloaded: bool,
@@ -1254,12 +1287,18 @@ pub struct SeqLocsStore
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Summary of fixed-layout compaction inside a `SeqLocsStore`.
 pub struct FixedLayoutStats
 {
+    /// Number of shared fixed-layout entries.
     pub layout_count: usize,
+    /// Number of records covered by those entries.
     pub records_covered: usize,
+    /// Bytes used by the fixed-layout table itself.
     pub table_bytes: u64,
+    /// Bytes used by per-record fixed-layout references.
     pub ref_bytes: u64,
+    /// Approximate bytes avoided versus explicit `Loc` storage.
     pub avoided_loc_bytes: u64,
 }
 

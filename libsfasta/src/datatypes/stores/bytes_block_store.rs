@@ -63,6 +63,7 @@ const INLINE_COMPRESSION_HEADER: u8 = 0xFF;
 
 // Implement some custom errors to return
 #[derive(Debug)]
+/// Errors returned while finalizing or loading a block store.
 pub enum BlockStoreError
 {
     Empty,
@@ -74,6 +75,7 @@ pub enum BlockStoreError
 /// used by sequence_block_store and string_block_store
 // NOTE: This could be split into an already-compressed path to
 // reduce worker-related overhead in specific pipelines.
+/// Builder for compressed fixed-size byte blocks.
 pub struct BytesBlockStoreBuilder
 {
     /// Locations of the blocks in the file
@@ -559,6 +561,7 @@ impl BytesBlockStoreBuilder
 
 /// This struct is for reading (and once finalized, writing)
 #[derive(Debug)]
+/// Reader for block-compressed byte payloads.
 pub struct BytesBlockStore
 {
     /// Locations of the blocks in the file
@@ -679,6 +682,8 @@ impl BytesBlockStore
         out.extend_from_slice(&block[loc.start as usize..end]);
     }
 
+    /// Reads and concatenates all bytes covered by the provided
+    /// locators.
     pub fn get<R>(&mut self, in_buf: &mut R, loc: &[Loc]) -> Vec<u8>
     where
         R: Read + Seek + Send + Sync,
@@ -743,7 +748,7 @@ impl BytesBlockStore
         result
     }
 
-    /// Read header from a buffer into a BytesBlockStore
+    /// Loads a `BytesBlockStore` from a seekable reader.
     pub fn from_buffer<R>(
         mut in_buf: &mut R,
         starting_pos: u64,

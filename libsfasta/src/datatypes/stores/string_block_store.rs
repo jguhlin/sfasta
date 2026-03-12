@@ -87,6 +87,7 @@ fn logical_offset_len_to_locs(
     out
 }
 
+/// Builder for block-compressed string payload stores.
 pub struct StringBlockStoreBuilder
 {
     inner: BytesBlockStoreBuilder,
@@ -180,6 +181,8 @@ impl StringBlockStoreBuilder
         self
     }
 
+    /// Writes the string-store header and records the ordinal index
+    /// location. Writes the store header using profile id `0`.
     pub fn write_header<W>(&mut self, pos: u64, mut out_buf: &mut W)
     where
         W: Write + Seek,
@@ -187,6 +190,7 @@ impl StringBlockStoreBuilder
         self.write_header_with_profile_id(pos, &mut out_buf, 0);
     }
 
+    /// Writes the header with an explicit profile id.
     pub fn write_header_with_profile_id<W>(
         &mut self,
         pos: u64,
@@ -205,6 +209,8 @@ impl StringBlockStoreBuilder
             .expect("Unable to write string record index location");
     }
 
+    /// Flushes block locations and, when enabled, the ordinal record
+    /// index.
     pub fn write_block_locations<W>(
         &mut self,
         mut out_buf: W,
@@ -249,6 +255,8 @@ impl StringBlockStoreBuilder
         self
     }
 
+    /// Disables the optional ordinal record index for stores accessed
+    /// only through external locators.
     pub fn without_record_index(mut self) -> Self
     {
         self.build_record_index = false;
@@ -292,6 +300,7 @@ impl StringBlockStoreBuilder
     }
 }
 
+/// Reader for block-compressed string payload stores.
 pub struct StringBlockStore
 {
     inner: BytesBlockStore,
@@ -301,6 +310,7 @@ pub struct StringBlockStore
 
 impl StringBlockStore
 {
+    /// Loads a `StringBlockStore` from a seekable reader.
     pub fn from_buffer<R>(
         mut in_buf: &mut R,
         starting_pos: u64,
@@ -315,6 +325,8 @@ impl StringBlockStore
         )
     }
 
+    /// Loads a store while overriding the stream compression
+    /// metadata.
     pub fn from_buffer_with_compression_config<R>(
         mut in_buf: &mut R,
         starting_pos: u64,
@@ -390,7 +402,7 @@ impl StringBlockStore
         self.inner.get_block_uncached(&mut in_buf, block, buffer)
     }
 
-    /// Converts a location range into a UTF-8 string.
+    /// Reads a location range and decodes it as UTF-8.
     pub fn get<R>(&mut self, in_buf: &mut R, loc: &[Loc]) -> String
     where
         R: Read + Seek + Send + Sync,
@@ -405,6 +417,8 @@ impl StringBlockStore
         from_utf8(&string_as_bytes).unwrap().to_string()
     }
 
+    /// Returns a string by ordinal when the optional record index is
+    /// present.
     pub fn get_by_ordinal<R>(
         &mut self,
         in_buf: &mut R,

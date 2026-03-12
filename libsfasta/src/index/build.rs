@@ -15,6 +15,7 @@ use std::{
 const MAGIC: u32 = 0x4250_4c43;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Summary metadata for a serialized bulk-built B+ tree.
 pub struct BPlusTreeMeta
 {
     pub order: usize,
@@ -40,6 +41,7 @@ pub enum DuplicatePolicy
 }
 
 #[derive(Debug, Clone, Copy)]
+/// On-disk directory entry for one serialized B+ tree page.
 pub struct BPlusPageMeta
 {
     pub level: u32,
@@ -53,6 +55,8 @@ pub struct BPlusPageMeta
 
 impl BPlusPageMeta
 {
+    /// Decodes the page compression marker into a concrete
+    /// compression config.
     pub fn tree_compression(&self) -> io::Result<Option<CompressionConfig>>
     {
         compression_config_from_marker(self.compression_marker)
@@ -120,6 +124,8 @@ impl<K: Clone, V> ActiveLevel<K, V>
     }
 }
 
+/// Bottom-up builder for immutable B+ trees over sorted key/value
+/// pairs.
 pub struct BPlusTreeBuilder<K, V>
 where
     K: Key + 'static,
@@ -145,6 +151,8 @@ where
     K: Key,
     V: Value,
 {
+    /// Creates an empty builder with the given leaf order and branch
+    /// factor.
     pub fn new(order: usize, branch_factor: usize) -> Self
     {
         assert!(order > 0, "order must be greater than zero");
@@ -178,6 +186,7 @@ where
         self
     }
 
+    /// Enables front-coded leaf pages for `Vec<u8> -> u32` mappings.
     pub fn with_front_coded_string_u32_leaves(mut self) -> Self
     where
         K: AsRef<[u8]>,
@@ -207,6 +216,7 @@ where
         self
     }
 
+    /// Enables front-coded leaf pages with a custom restart interval.
     pub fn with_front_coded_string_u32_leaves_with_restart(
         mut self,
         interval: usize,
@@ -242,6 +252,7 @@ where
         self
     }
 
+    /// Enables page compression for serialized B+ tree pages.
     pub fn with_tree_compression(
         mut self,
         compression: CompressionConfig,
@@ -251,6 +262,7 @@ where
         self
     }
 
+    /// Appends one sorted key/value pair to the builder.
     pub fn append_sorted(&mut self, key: K, value: V) -> io::Result<()>
     {
         if self.finished {
@@ -325,6 +337,7 @@ where
         Ok(())
     }
 
+    /// Appends a batch of sorted key/value pairs.
     pub fn append_sorted_batch<I>(&mut self, iter: I) -> io::Result<()>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -335,6 +348,7 @@ where
         Ok(())
     }
 
+    /// Finalizes the tree and returns its summary metadata.
     pub fn finish(&mut self) -> io::Result<BPlusTreeMeta>
     {
         if self.finished {
@@ -403,6 +417,8 @@ where
         Ok(meta)
     }
 
+    /// Serializes the tree to a seekable writer and returns the start
+    /// offset.
     pub fn write_to_buffer<W>(&mut self, out: &mut W) -> io::Result<u64>
     where
         W: std::io::Write + std::io::Seek,

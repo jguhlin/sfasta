@@ -56,6 +56,7 @@ impl PageMeta
 }
 
 #[derive(Debug)]
+/// Builder for dense ordinal-addressed paged arrays.
 pub struct PagedArrayBuilder<T>
 where
     T: FixedWidthValue,
@@ -67,6 +68,7 @@ where
 
 impl<T: FixedWidthValue> PagedArrayBuilder<T>
 {
+    /// Creates an empty builder with the given logical page size.
     pub fn new(logical_items_per_page: usize) -> Self
     {
         assert!(
@@ -80,6 +82,7 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
         }
     }
 
+    /// Enables page-level compression.
     pub fn with_page_compression(
         mut self,
         compression: CompressionConfig,
@@ -89,6 +92,7 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
         self
     }
 
+    /// Enables zstd page compression with the given level.
     pub fn with_page_zstd_compression(mut self, level: i8) -> Self
     {
         self.page_compression = Some(
@@ -131,11 +135,8 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
         self.values.clear();
     }
 
-    /// Build the packed array and write compressed page-by-page bytes
-    /// to `out`.
-    ///
-    /// This retains the existing API used by tests while writing only
-    /// the raw packed page payload data to the provided writer.
+    /// Builds the packed array and writes page payload bytes to
+    /// `out`.
     pub fn finish<W>(&mut self, out: &mut W) -> io::Result<PagedArray<T>>
     where
         W: Write,
@@ -201,6 +202,7 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
         })
     }
 
+    /// Serializes the paged array and returns its start offset.
     pub fn write_to_disk<W>(&mut self, out: &mut W) -> io::Result<u64>
     where
         W: Write + Seek,
@@ -212,6 +214,8 @@ impl<T: FixedWidthValue> PagedArrayBuilder<T>
 }
 
 #[derive(Debug)]
+/// Dense ordinal-addressed array stored as compressed fixed-width
+/// pages.
 pub struct PagedArray<T>
 where
     T: FixedWidthValue,
@@ -301,13 +305,15 @@ impl<T: FixedWidthValue> PagedArray<T>
         Some(T::read_from_le(&self.page_data[start..end]))
     }
 
-    /// Lookup metadata-driven page bytes for a key.
+    /// Returns the decoded page bytes for the page covering `key`.
     pub fn read_page_unchecked(&self, key: u64) -> &[u8]
     {
         let page = self.page_meta(key).expect("key must be in bounds");
         self.read_page_by_meta(page)
     }
 
+    /// Serializes the array to a seekable writer and returns the
+    /// start offset.
     pub fn write_to_buffer<W>(&self, out: &mut W) -> io::Result<u64>
     where
         W: Write + Seek,
@@ -365,6 +371,7 @@ impl<T: FixedWidthValue> PagedArray<T>
         Ok(start_pos)
     }
 
+    /// Loads a paged array from a seekable reader.
     pub fn from_buffer<R>(input: &mut R, pos: u64) -> io::Result<Self>
     where
         R: Read + Seek,

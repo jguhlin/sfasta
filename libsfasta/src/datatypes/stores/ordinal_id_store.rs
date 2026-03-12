@@ -26,6 +26,7 @@ struct OrdinalIdPageMeta
 }
 
 #[derive(Debug, Clone)]
+/// Builder for the paged ordinal-to-ID string store.
 pub struct OrdinalIdStoreBuilder
 {
     page_data: Vec<u8>,
@@ -62,17 +63,20 @@ impl Default for OrdinalIdStoreBuilder
 
 impl OrdinalIdStoreBuilder
 {
+    /// Creates an empty builder.
     pub fn new() -> Self
     {
         Self::default()
     }
 
+    /// Sets the page compression config.
     pub fn with_compression(mut self, compression: CompressionConfig) -> Self
     {
         self.compression = compression;
         self
     }
 
+    /// Sets the target record count for each page.
     pub fn with_page_target_records(
         mut self,
         page_target_records: usize,
@@ -82,12 +86,14 @@ impl OrdinalIdStoreBuilder
         self
     }
 
+    /// Sets the restart spacing used inside each page.
     pub fn with_restart_interval(mut self, restart_interval: usize) -> Self
     {
         self.restart_interval = restart_interval.max(1);
         self
     }
 
+    /// Appends one identifier and returns its assigned ordinal.
     pub fn add_bytes(&mut self, input: &[u8]) -> u32
     {
         self.current_page_records.push(input.to_vec());
@@ -136,6 +142,8 @@ impl OrdinalIdStoreBuilder
         Ok(())
     }
 
+    /// Serializes the store to a seekable writer and returns the
+    /// start offset.
     pub fn write_to_buffer<W>(
         mut self,
         out: &mut W,
@@ -197,6 +205,7 @@ impl OrdinalIdStoreBuilder
     }
 }
 
+/// Reader for the paged ordinal-to-ID string store.
 pub struct OrdinalIdStore
 {
     pages: Vec<OrdinalIdPageMeta>,
@@ -211,6 +220,7 @@ pub struct OrdinalIdStore
 
 impl OrdinalIdStore
 {
+    /// Loads an `OrdinalIdStore` from a seekable reader.
     pub fn from_buffer<R>(pos: u64, input: &mut R) -> Result<Self, String>
     where
         R: Read + Seek + BufRead,
@@ -282,6 +292,7 @@ impl OrdinalIdStore
         })
     }
 
+    /// Returns the ID string for one ordinal.
     pub fn get_by_ordinal<R>(
         &mut self,
         input: &mut R,

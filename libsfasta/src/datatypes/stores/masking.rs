@@ -102,6 +102,8 @@ pub(crate) fn encode_mask_payload(seq: &[u8]) -> Option<Vec<u8>>
     }
 }
 
+/// Builder for the masking side-store.
+/// Builder for the masking side-store.
 pub struct MaskingStoreBuilder
 {
     inner: BytesBlockStoreBuilder,
@@ -169,6 +171,7 @@ impl MaskingStoreBuilder
         self
     }
 
+    /// Writes the masking-store header using profile id `0`.
     pub fn write_header<W>(&mut self, pos: u64, mut out_buf: &mut W)
     where
         W: Write + Seek,
@@ -176,6 +179,7 @@ impl MaskingStoreBuilder
         self.inner.write_header(pos, &mut out_buf);
     }
 
+    /// Writes the masking-store header with an explicit profile id.
     pub fn write_header_with_profile_id<W>(
         &mut self,
         pos: u64,
@@ -191,6 +195,7 @@ impl MaskingStoreBuilder
         );
     }
 
+    /// Flushes block locations for the masking payload store.
     pub fn write_block_locations<W>(
         &mut self,
         mut out_buf: W,
@@ -216,11 +221,16 @@ impl MaskingStoreBuilder
         self
     }
 
+    /// Encodes masking for one sequence and returns its locators.
+    /// Encodes masking for one sequence and returns its locators.
     pub fn add(&mut self, seq: Vec<u8>) -> Vec<Loc>
     {
         self.add_bytes(&seq)
     }
 
+    /// Encodes masking for one sequence slice and returns its
+    /// locators. Encodes masking for one sequence slice and
+    /// returns its locators.
     pub fn add_bytes(&mut self, seq: &[u8]) -> Vec<Loc>
     {
         if seq.iter().all(|x| !x.is_ascii_lowercase()) {
@@ -238,6 +248,8 @@ impl MaskingStoreBuilder
     }
 }
 
+/// Reader for the masking side-store.
+/// Reader for the masking side-store.
 pub struct Masking
 {
     inner: BytesBlockStore,
@@ -245,6 +257,7 @@ pub struct Masking
 
 impl Masking
 {
+    /// Loads a masking store from a seekable reader.
     pub fn from_buffer<R>(
         mut in_buf: &mut R,
         starting_pos: u64,
@@ -259,6 +272,8 @@ impl Masking
         )
     }
 
+    /// Loads a masking store while overriding stream compression
+    /// metadata.
     pub fn from_buffer_with_compression_config<R>(
         mut in_buf: &mut R,
         starting_pos: u64,
