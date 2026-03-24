@@ -83,9 +83,11 @@ Preset geometry summary:
 | --- | --- | --- |
 | `fast` / `fastest` | `128 / 8` | `256 / 256 / 8` |
 | `default` | `256 / 16` | `256 / 256 / 16` |
+| `default-dna` | `256 / 16` | `256 / 256 / 16` |
 | `small` / `smallest` | `1024 / 64` | `1024 / 1024 / 32` |
 | `archive` / `archive-dna` / `archive-xz` | `1024 / 64` | `4096 / 4096 / 64` |
 
+`default-dna` keeps the default geometry and zstd levels, but applies `pack2_bit_masked` before sequence compression. It is intended for DNA references where random access still matters.
 `archive-dna` uses the same archive geometry as `archive`, but applies the `pack2_bit_masked` sequence transform before compression. It is intended for DNA references with mostly `A/C/G/T` sequence and sparse ambiguous bases such as `N`.
 `archive` now auto-selects that DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `archive-xz` stays explicit and is not auto-mutated.
 

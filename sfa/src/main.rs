@@ -202,6 +202,9 @@ enum Commands
         /// Fast compression profile
         #[clap(long)]
         fast: bool,
+        /// DNA-oriented default profile using masked 2-bit packing
+        #[clap(long)]
+        default_dna: bool,
         /// Fastest compression profile
         #[clap(long)]
         fastest: bool,
@@ -405,6 +408,7 @@ fn main()
             threads,
             noindex,
             fast,
+            default_dna,
             fastest,
             small,
             smallest,
@@ -442,6 +446,7 @@ fn main()
             threads as usize,
             noindex,
             fast,
+            default_dna,
             fastest,
             small,
             smallest,
@@ -1274,6 +1279,7 @@ fn convert(
     threads: usize,
     noindex: bool,
     fast: bool,
+    default_dna: bool,
     fastest: bool,
     small: bool,
     smallest: bool,
@@ -1335,6 +1341,11 @@ fn convert(
     if fast {
         log::info!("Using fast compression profile");
         let profile = CompressionProfile::fast();
+        converter.with_compression_profile(profile);
+    }
+    if default_dna {
+        log::info!("Using default-dna compression profile");
+        let profile = CompressionProfile::default_dna();
         converter.with_compression_profile(profile);
     }
     if fastest {

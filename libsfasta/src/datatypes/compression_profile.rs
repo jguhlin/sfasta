@@ -12,13 +12,14 @@ use crate::libcompression::{
 pub enum CompressionProfileKind
 {
     Default = 0,
-    Fast = 1,
-    Fastest = 2,
-    Small = 3,
-    Smallest = 4,
-    Archive = 5,
-    ArchiveXz = 6,
-    ArchiveDna = 7,
+    DefaultDna = 1,
+    Fast = 2,
+    Fastest = 3,
+    Small = 4,
+    Smallest = 5,
+    Archive = 6,
+    ArchiveXz = 7,
+    ArchiveDna = 8,
     Custom = 255,
 }
 
@@ -35,13 +36,14 @@ impl CompressionProfileKind
     {
         match value {
             0 => Self::Default,
-            1 => Self::Fast,
-            2 => Self::Fastest,
-            3 => Self::Small,
-            4 => Self::Smallest,
-            5 => Self::Archive,
-            6 => Self::ArchiveXz,
-            7 => Self::ArchiveDna,
+            1 => Self::DefaultDna,
+            2 => Self::Fast,
+            3 => Self::Fastest,
+            4 => Self::Small,
+            5 => Self::Smallest,
+            6 => Self::Archive,
+            7 => Self::ArchiveXz,
+            8 => Self::ArchiveDna,
             _ => Self::Custom,
         }
     }
@@ -52,6 +54,7 @@ impl CompressionProfileKind
     {
         match self {
             Self::Default
+            | Self::DefaultDna
             | Self::Fast
             | Self::Fastest
             | Self::Small
@@ -87,6 +90,7 @@ impl CompressionProfileKind
     {
         match self {
             Self::Default => "default",
+            Self::DefaultDna => "default-dna",
             Self::Fast => "fast",
             Self::Fastest => "fastest",
             Self::Small => "small",
@@ -207,6 +211,10 @@ impl CompressionProfile
                 env!("CARGO_MANIFEST_DIR"),
                 "/compression_profiles/default.yaml"
             )),
+            "default_dna" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/compression_profiles/default_dna.yaml"
+            )),
             "fast" => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/compression_profiles/fast.yaml"
@@ -243,6 +251,12 @@ impl CompressionProfile
     pub fn preset_default() -> Self
     {
         serde_yml::from_str(Self::profile_yaml("default")).unwrap()
+    }
+
+    /// Returns the built-in DNA-oriented default preset.
+    pub fn default_dna() -> Self
+    {
+        serde_yml::from_str(Self::profile_yaml("default_dna")).unwrap()
     }
 
     /// Returns the low-latency preset.
@@ -315,6 +329,9 @@ impl CompressionProfile
     {
         if *self == Self::preset_default() {
             return CompressionProfileKind::Default;
+        }
+        if *self == Self::default_dna() {
+            return CompressionProfileKind::DefaultDna;
         }
         if *self == Self::fast() {
             return CompressionProfileKind::Fast;
@@ -611,6 +628,11 @@ mod tests
             CompressionProfile::profile_yaml("default"),
         )
         .unwrap();
+        let _default_dna_profile =
+            serde_yml::from_str::<CompressionProfile>(
+                CompressionProfile::profile_yaml("default_dna"),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -638,10 +660,12 @@ mod tests
         assert_ne!(default_profile, CompressionProfile::fastest());
         assert_ne!(default_profile, CompressionProfile::small());
         assert_ne!(default_profile, CompressionProfile::smallest());
+        assert_ne!(default_profile, CompressionProfile::default_dna());
         assert_ne!(default_profile, CompressionProfile::archive());
         assert_ne!(default_profile, CompressionProfile::archive_xz());
         assert_ne!(default_profile, CompressionProfile::archive_dna());
         assert!(CompressionProfileKind::Default.is_supported());
+        assert!(CompressionProfileKind::DefaultDna.is_supported());
         assert!(CompressionProfileKind::ArchiveDna.is_supported());
         assert!(!CompressionProfileKind::Custom.is_supported());
         assert_eq!(

@@ -43,13 +43,15 @@ You can benchmark this setting with:
 ```
 
 Compression profiles are supported. The built-in ones can be accessed with
-`--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, and `--archive-xz`.
+`--default-dna`, `--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, and `--archive-xz`.
 ```bash
+sfa convert --default-dna ref.fna   # DNA-oriented default, random-access friendly
 sfa convert --fast reads.fastq
 sfa convert --archive reads.fastq   # zstd + large blocks
 sfa convert --archive-dna ref.fna   # masked 2-bit DNA transform + zstd
 sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
+`--default-dna` keeps the default geometry and zstd levels but applies `pack2_bit_masked` to sequence blocks. It is intended for DNA references where random access still matters.
 `--fast` is optimized for faster conversion/read throughput with smaller default blocks.
 `--small` and `--smallest` remain older size-focused presets.
 `--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
@@ -64,6 +66,7 @@ Preset geometry summary:
 | `fast` | `random` (`128 / 8`) | `256 / 256 / 8` |
 | `fastest` | `random` (`128 / 8`) | `256 / 256 / 8` |
 | `default` | `balanced` (`256 / 16`) | `256 / 256 / 16` |
+| `default-dna` | `balanced` (`256 / 16`) | `256 / 256 / 16` |
 | `small` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
 | `smallest` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
 | `archive` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
