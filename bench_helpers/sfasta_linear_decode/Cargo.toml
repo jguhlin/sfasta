@@ -1,0 +1,10 @@
+[package]
+name = "sfasta_linear_decode"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+libsfasta = { path = "../../libsfasta" }
