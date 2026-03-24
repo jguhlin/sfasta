@@ -2069,23 +2069,45 @@ impl<'sfa> Sfasta<'sfa>
 
         self.get_seqlocs()?;
 
-        let total = self.len();
+        let total = self
+            .seqlocs
+            .as_ref()
+            .ok_or("Missing seqlocs store")?
+            .preloaded_data
+            .len();
         let mut sequence_buf = Vec::new();
         let mut output_buf = Vec::with_capacity(1 << 20);
 
         for ordinal in 0..total {
-            let Some(seqloc) = self.get_seqloc(ordinal)? else {
-                continue;
-            };
-
+            let seqloc = self
+                .seqlocs
+                .as_ref()
+                .ok_or("Missing seqlocs store")?
+                .preloaded_data[ordinal]
+                .clone();
             output_buf.push(b'>');
-            let id = self.get_id_by_ordinal(ordinal as u32)?;
-            output_buf.extend_from_slice(id.as_bytes());
+            {
+                let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+                self.ids
+                    .as_mut()
+                    .ok_or("Missing id store")?
+                    .append_by_ordinal(
+                        &mut *buf,
+                        ordinal as u32,
+                        &mut output_buf,
+                    )?;
 
-            if seqloc.has_headers() {
-                let header = self.get_header(seqloc.get_headers())?;
-                output_buf.push(b' ');
-                output_buf.extend_from_slice(header.as_bytes());
+                if seqloc.has_headers() {
+                    output_buf.push(b' ');
+                    self.headers
+                        .as_mut()
+                        .ok_or("Missing header store")?
+                        .append(
+                            &mut *buf,
+                            seqloc.get_headers(),
+                            &mut output_buf,
+                        );
+                }
             }
             output_buf.push(b'\n');
 

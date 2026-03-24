@@ -411,6 +411,19 @@ impl StringBlockStore
         from_utf8(&string_as_bytes).unwrap().to_string()
     }
 
+    pub fn append<R>(
+        &mut self,
+        in_buf: &mut R,
+        loc: &[Loc],
+        out: &mut Vec<u8>,
+    ) where
+        R: Read + Seek + Send + Sync,
+    {
+        for locator in loc {
+            self.inner.append_loc(in_buf, locator, out);
+        }
+    }
+
     pub fn get_loaded(&self, loc: &[Loc]) -> String
     {
         let string_as_bytes = self.inner.get_loaded(loc);
