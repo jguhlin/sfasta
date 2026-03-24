@@ -1206,7 +1206,7 @@ fn view(input: &str, line_length: usize, strict: bool)
         &in_buf,
         0,
         0,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
     )
     .expect("Fadvise Failed");
 
@@ -1229,24 +1229,27 @@ fn view(input: &str, line_length: usize, strict: bool)
             continue;
         };
 
-        let Some(sequence) =
-            sfasta.get_sequence_by_seqloc_at(i as u32, &seqloc).unwrap()
-        else {
-            continue;
-        };
-
-        let query =
-            String::from_utf8_lossy(sequence.id.as_deref().unwrap_or(&[]))
-                .to_string();
         stdout.write_all(b">").unwrap();
-        stdout.write_all(query.as_bytes()).unwrap();
-        if let Some(header) = sequence.header {
+        let id = sfasta
+            .get_id_by_ordinal(i as u32)
+            .expect("Unable to fetch sequence id");
+        stdout.write_all(id.as_bytes()).unwrap();
+
+        if seqloc.has_headers() {
+            let header = sfasta
+                .get_header(seqloc.get_headers())
+                .expect("Unable to fetch header");
             stdout.write_all(b" ").unwrap();
-            stdout.write_all(&header).unwrap();
+            stdout.write_all(header.as_bytes()).unwrap();
         }
         stdout.write_all(b"\n").unwrap();
 
-        if let Some(sequence_bytes) = sequence.sequence {
+        let sequence_bytes = sfasta
+            .get_sequence_only_by_seqloc(&seqloc, true)
+            .expect("Unable to fetch sequence")
+            .and_then(|sequence| sequence.sequence);
+
+        if let Some(sequence_bytes) = sequence_bytes {
             let chunks = sequence_bytes.chunks_exact(line_length);
             let remainder = chunks.remainder();
             chunks.for_each(|chunk| {

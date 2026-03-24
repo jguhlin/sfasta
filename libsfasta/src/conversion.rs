@@ -1216,24 +1216,44 @@ impl Converter
         R: Read + Send + 'convert,
     {
         let threads = self.threads;
+        let archive_like = matches!(
+            self.compression_profile_kind,
+            CompressionProfileKind::Archive
+                | CompressionProfileKind::ArchiveXz
+                | CompressionProfileKind::ArchiveDna
+        ) || self.compression_profile.block_size >= 8 * 1024;
+        let compression_threads = if archive_like {
+            threads.clamp(1, 2)
+        } else {
+            threads.max(1)
+        };
+        let output_queue_depth = if archive_like {
+            threads.clamp(1, 4) * 2
+        } else {
+            threads.max(1) * 8
+        };
+        let compression_queue_depth = if archive_like {
+            threads.clamp(1, 2)
+        } else {
+            threads.max(1)
+        };
 
         let output_buffer = Arc::clone(&out_fh);
 
         // Start the output I/O...
         let mut output_worker = crate::io::worker::Worker::new(output_buffer)
-            .with_buffer_size(threads as usize * 8);
+            .with_buffer_size(output_queue_depth);
 
         debug_assert!(output_worker.buffer_size() > 0, "Buffer size is 0");
-        // for mutans testing
-        debug_assert!(output_worker.buffer_size() == threads as usize * 8);
+        debug_assert!(output_worker.buffer_size() == output_queue_depth);
 
         output_worker.start();
         let output_queue = output_worker.get_queue();
 
         // Start the compression workers
         let mut compression_workers = CompressionWorker::new()
-            .with_buffer_size(threads as usize)
-            .with_threads(threads as u16)
+            .with_buffer_size(compression_queue_depth)
+            .with_threads(compression_threads as u16)
             .with_output_queue(Arc::clone(&output_queue));
 
         compression_workers.start();
