@@ -1,0 +1,17 @@
+dataset,variant,metric,size_bytes,ratio_vs_input,elapsed,max_rss_kb,notes
+vgerm,default,convert,50261913,0.276338,0:01.25,179048,
+vgerm,default-dna,convert,42610878,0.234273,0:00.72,125288,
+reads_100k,default,convert,6264700,0.230232,0:00.25,111468,
+reads_100k,default-dna,convert,5878559,0.216041,0:00.24,102084,
+vgerm,default,random,,,0:00.33,146944,threads=1
+vgerm,default,random,,,0:00.13,149144,threads=8
+vgerm,default-dna,random,,,0:00.26,147456,threads=1
+vgerm,default-dna,random,,,0:00.11,149244,threads=8
+reads_100k,default,random,,,0:00.64,4608,threads=1
+reads_100k,default,random,,,0:00.06,7680,threads=8
+reads_100k,default-dna,random,,,0:00.34,5120,threads=1
+reads_100k,default-dna,random,,,0:00.07,11776,threads=8
+vgerm,default,linear,,,0:00.28,24064,
+vgerm,default-dna,linear,,,0:00.20,24064,
+reads_100k,default,linear,,,0:03.09,4608,
+reads_100k,default-dna,linear,,,0:03.17,4608,
