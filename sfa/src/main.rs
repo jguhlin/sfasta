@@ -145,6 +145,9 @@ enum Commands
         /// Wrap FASTA sequence output at this many bases per line.
         #[clap(long, default_value_t = 80)]
         line_length: usize,
+        /// Emit sequence on a single line without wrapping.
+        #[clap(long)]
+        no_wrap: bool,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -178,6 +181,9 @@ enum Commands
         /// Wrap FASTA sequence output at this many bases per line.
         #[clap(long, default_value_t = 60)]
         line_length: usize,
+        /// Emit sequence on a single line without wrapping.
+        #[clap(long)]
+        no_wrap: bool,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -381,8 +387,9 @@ fn main()
         Commands::View {
             input,
             line_length,
+            no_wrap,
             strict,
-        } => view(&input, line_length, strict),
+        } => view(&input, line_length, no_wrap, strict),
         Commands::List { input, strict } => list(&input, strict),
         Commands::Faidx {
             input,
@@ -392,6 +399,7 @@ fn main()
             async_mode,
             threads,
             line_length,
+            no_wrap,
             strict,
         } => faidx(
             &input,
@@ -401,6 +409,7 @@ fn main()
             async_mode,
             threads,
             line_length,
+            no_wrap,
             strict,
         ),
         Commands::Convert {
@@ -1059,6 +1068,7 @@ fn faidx(
     async_mode: bool,
     threads: usize,
     line_length: usize,
+    no_wrap: bool,
     strict: bool,
 )
 {
@@ -1066,6 +1076,7 @@ fn faidx(
         panic!("{reason}");
     }
 
+    let line_length = if no_wrap { usize::MAX } else { line_length };
     assert!(line_length > 0, "--line-length must be greater than 0");
 
     let mut total_queries = 0usize;
@@ -1180,13 +1191,17 @@ fn format_faidx_record(
     out.push_str(&header);
     out.push('\n');
     if let Some(sequence) = &sequence.sequence {
-        let iter = sequence.chunks_exact(line_length);
-        let remainder = iter.remainder();
-        iter.for_each(|chunk| {
-            out.push_str(std::str::from_utf8(chunk).unwrap());
-            out.push('\n');
-        });
-        out.push_str(std::str::from_utf8(remainder).unwrap());
+        if line_length == usize::MAX {
+            out.push_str(std::str::from_utf8(sequence).unwrap());
+        } else {
+            let iter = sequence.chunks_exact(line_length);
+            let remainder = iter.remainder();
+            iter.for_each(|chunk| {
+                out.push_str(std::str::from_utf8(chunk).unwrap());
+                out.push('\n');
+            });
+            out.push_str(std::str::from_utf8(remainder).unwrap());
+        }
         out.push('\n');
     } else {
         out.push('\n');
@@ -1196,7 +1211,7 @@ fn format_faidx_record(
 }
 
 // NOTE: Line length is currently fixed in this path.
-fn view(input: &str, line_length: usize, strict: bool)
+fn view(input: &str, line_length: usize, no_wrap: bool, strict: bool)
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
         panic!("{reason}");
@@ -1222,6 +1237,7 @@ fn view(input: &str, line_length: usize, strict: bool)
         panic!("File is empty or corrupt");
     }
 
+    let line_length = if no_wrap { usize::MAX } else { line_length };
     assert!(line_length > 0, "--line-length must be greater than 0");
 
     let stdout = std::io::stdout().lock();

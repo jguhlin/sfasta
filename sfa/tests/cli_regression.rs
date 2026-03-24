@@ -74,6 +74,15 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     });
     assert!(viewed.starts_with(">test1 Extra data for the header!"));
     assert!(viewed.contains("ACTGNNATCGNANANAN"));
+    let viewed_no_wrap = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--no-wrap")
+            .arg(output.as_os_str());
+        cmd
+    });
+    assert!(viewed_no_wrap.starts_with(">test1 Extra data for the header!"));
+    assert!(!viewed_no_wrap.contains("ACTGNNATCGNANANAN\nACT"));
 
     let faidx = run_ok({
         let mut cmd = Command::new(sfa_bin());
@@ -87,6 +96,16 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     assert!(faidx.starts_with(">test1"));
     assert!(faidx.contains('\n'));
     assert!(faidx.contains("ACTGNNATCGNANANAN"));
+    let faidx_no_wrap = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx")
+            .arg("--no-wrap")
+            .arg(output.as_os_str())
+            .arg("test1");
+        cmd
+    });
+    assert!(faidx_no_wrap.starts_with(">test1"));
+    assert!(!faidx_no_wrap.contains("ACTGNNATCGNANANAN\nACT"));
 
     let stats = run_ok({
         let mut cmd = Command::new(sfa_bin());

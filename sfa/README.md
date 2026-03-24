@@ -105,6 +105,7 @@ Explicit numeric overrides take precedence:
 View a file:
 
 `sfa view MyFile.sfasta`
+`sfa view --no-wrap MyFile.sfasta`
 
 Archive presets use larger blocks and a wider on-disk ID index to reduce
 metadata footprint on large FASTA-heavy corpora.
@@ -115,6 +116,7 @@ geometry and `id_index` knobs are advanced tuning controls.
 Query a file by sequence ID:
 
 `sfa faidx MyFile.sfasta Chr1`
+`sfa faidx --no-wrap MyFile.sfasta Chr1`
 
 For many IDs, pass a file (or stdin):
 

@@ -1,0 +1,4 @@
+command,mean,stddev,median,user,system,min,max
+./bench_helpers/sfasta_linear_decode/target/release/sfasta_linear_decode perf_baseline_2026-03-25/compare_uniprot/work/uniprot.sfasta,0.37924082218,0.01708700994648751,0.36979583738,0.29972766,0.07850781999999999,0.36393580838,0.40347066938000004
+./target/release/sfa view perf_baseline_2026-03-25/compare_uniprot/work/uniprot.sfasta >/dev/null,0.6223054021800001,0.011423671520396523,0.61985990838,0.46933766,0.15159521999999997,0.6106069283800001,0.6348964313800001
+./target/release/sfa view --no-wrap perf_baseline_2026-03-25/compare_uniprot/work/uniprot.sfasta >/dev/null,0.54612799858,0.003924864477947893,0.5443008923800001,0.42545246,0.11982021999999999,0.5435744663800001,0.5529360213800001

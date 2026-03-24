@@ -1,0 +1,2 @@
+command,mean,stddev,median,user,system,min,max
+./bench_helpers/sfasta_random_fetch/target/release/sfasta_random_fetch perf_baseline_2026-03-25/compare_reads100k/work/reads100k.sfasta perf_baseline_2026-03-25/compare_reads100k/work/reads100k_ordinals_200.txt 8,0.018042748980000002,0.0007875980172705495,0.01806380298,0.02494528,0.03710724,0.01736508898,0.01929689998

@@ -167,11 +167,13 @@ programmatic tuning.
 View a file:
 ```bash
 sfa view MyFile.sfasta
+sfa view --no-wrap MyFile.sfasta
 ```
 
 Query a file by sequence ID:
 ```bash
 sfa faidx MyFile.sfasta Chr1
+sfa faidx --no-wrap MyFile.sfasta Chr1
 ```
 
 For large ID lists, pass a file or stdin:

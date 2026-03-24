@@ -2101,17 +2101,22 @@ impl<'sfa> Sfasta<'sfa>
             output_buf.push(b'\n');
 
             self.get_sequence_from_seqloc_into(&seqloc, &mut sequence_buf)?;
-            let chunks = sequence_buf.chunks_exact(line_length);
-            let remainder = chunks.remainder();
-            for chunk in chunks {
-                output_buf.extend_from_slice(chunk);
+            if line_length == usize::MAX {
+                output_buf.extend_from_slice(&sequence_buf);
                 output_buf.push(b'\n');
-            }
-            if !remainder.is_empty() {
-                output_buf.extend_from_slice(remainder);
-                output_buf.push(b'\n');
-            } else if sequence_buf.is_empty() {
-                output_buf.push(b'\n');
+            } else {
+                let chunks = sequence_buf.chunks_exact(line_length);
+                let remainder = chunks.remainder();
+                for chunk in chunks {
+                    output_buf.extend_from_slice(chunk);
+                    output_buf.push(b'\n');
+                }
+                if !remainder.is_empty() {
+                    output_buf.extend_from_slice(remainder);
+                    output_buf.push(b'\n');
+                } else if sequence_buf.is_empty() {
+                    output_buf.push(b'\n');
+                }
             }
 
             if output_buf.len() >= 1 << 20 {
@@ -2250,8 +2255,57 @@ impl<'sfa> Sfasta<'sfa>
         out: &mut Vec<u8>,
     ) -> Result<(), &'static str>
     {
-        let locs = seqloc.sequence_locs(self.get_block_size());
-        self.get_sequence_into(&locs, seqloc.get_masking(), out)
+        if !seqloc.has_sequence() {
+            out.clear();
+            return Ok(());
+        }
+
+        let total_len = self.seqloc_len(seqloc);
+        out.clear();
+        if out.capacity() < total_len {
+            out.reserve(total_len - out.capacity());
+        }
+
+        let block_size = self.get_block_size();
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let store = self.sequenceblocks.as_mut().unwrap();
+
+        if seqloc.has_fixed_sequence() {
+            let mut logical_offset = seqloc.fixed_sequence_base_offset
+                + (u64::from(seqloc.fixed_record_index)
+                    * u64::from(seqloc.fixed_sequence_len));
+            let block_size_u64 = u64::from(block_size);
+            let mut remaining = seqloc.fixed_sequence_len;
+            while remaining > 0 {
+                let block = u32::try_from(logical_offset / block_size_u64)
+                    .map_err(|_| "fixed sequence block overflow")?;
+                let block_start =
+                    u32::try_from(logical_offset % block_size_u64)
+                        .map_err(|_| "fixed sequence start overflow")?;
+                let available = block_size.saturating_sub(block_start);
+                let take = remaining.min(available);
+                store.append_loc(
+                    &mut *buf,
+                    &Loc::new(block, block_start, take),
+                    out,
+                );
+                logical_offset = logical_offset.saturating_add(u64::from(take));
+                remaining = remaining.saturating_sub(take);
+            }
+        } else {
+            for loc in seqloc.get_sequence() {
+                store.append_loc(&mut *buf, loc, out);
+            }
+        }
+
+        if seqloc.has_masking() && self.masking.is_some() {
+            self.masking
+                .as_mut()
+                .unwrap()
+                .mask_sequence(&mut *buf, seqloc.get_masking(), out);
+        }
+
+        Ok(())
     }
 
     // No masking is possible here...
