@@ -2066,25 +2066,14 @@ impl<'sfa> Sfasta<'sfa>
         if line_length == 0 {
             return Err("line length must be greater than 0");
         }
-
-        self.get_seqlocs()?;
-
-        let total = self
-            .seqlocs
-            .as_ref()
-            .ok_or("Missing seqlocs store")?
-            .preloaded_data
-            .len();
+        let total = self.sequence_count();
         let mut sequence_buf = Vec::new();
         let mut output_buf = Vec::with_capacity(1 << 20);
 
         for ordinal in 0..total {
-            let seqloc = self
-                .seqlocs
-                .as_ref()
-                .ok_or("Missing seqlocs store")?
-                .preloaded_data[ordinal]
-                .clone();
+            let Some(seqloc) = self.get_seqloc(ordinal)? else {
+                continue;
+            };
             output_buf.push(b'>');
             {
                 let mut buf = self.buf.as_ref().unwrap().write().unwrap();
