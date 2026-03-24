@@ -216,6 +216,8 @@ pub struct OrdinalIdStore
     compression: CompressionConfig,
     location: u64,
     count: usize,
+    cached_page_index: Option<usize>,
+    cached_page_records: Vec<Vec<u8>>,
 }
 
 impl OrdinalIdStore
@@ -289,6 +291,8 @@ impl OrdinalIdStore
             compression,
             location: pos,
             count: count as usize,
+            cached_page_index: None,
+            cached_page_records: Vec::new(),
         })
     }
 
@@ -301,28 +305,41 @@ impl OrdinalIdStore
     where
         R: Read + Seek,
     {
+        let page_index = self
+            .pages
+            .partition_point(|page| {
+                page.first_ordinal.saturating_add(page.record_count) <= ordinal
+            });
         let page = self
             .pages
-            .iter()
-            .find(|page| {
-                let start = page.first_ordinal;
-                let end = start.saturating_add(page.record_count);
-                ordinal >= start && ordinal < end
-            })
+            .get(page_index)
             .ok_or("Ordinal id out of bounds")?;
+        let start = page.first_ordinal;
+        let end = start.saturating_add(page.record_count);
+        if ordinal < start || ordinal >= end {
+            return Err("Ordinal id out of bounds");
+        }
 
-        let mut page_bytes = vec![0u8; page.page_len as usize];
-        input
-            .seek(SeekFrom::Start(self.page_data_start + page.page_offset))
-            .map_err(|_| "Unable to seek ordinal id page")?;
-        input
-            .read_exact(&mut page_bytes)
-            .map_err(|_| "Unable to read ordinal id page")?;
-        let page_strings = decode_page(&page_bytes, &self.compression)
-            .map_err(|_| "Unable to decode ordinal id page")?;
         let idx = usize::try_from(ordinal.saturating_sub(page.first_ordinal))
             .map_err(|_| "Ordinal page index overflow")?;
-        let value = page_strings.get(idx).ok_or("Missing ordinal id")?;
+
+        if self.cached_page_index != Some(page_index) {
+            let mut page_bytes = vec![0u8; page.page_len as usize];
+            input
+                .seek(SeekFrom::Start(self.page_data_start + page.page_offset))
+                .map_err(|_| "Unable to seek ordinal id page")?;
+            input
+                .read_exact(&mut page_bytes)
+                .map_err(|_| "Unable to read ordinal id page")?;
+            self.cached_page_records = decode_page(&page_bytes, &self.compression)
+                .map_err(|_| "Unable to decode ordinal id page")?;
+            self.cached_page_index = Some(page_index);
+        }
+
+        let value = self
+            .cached_page_records
+            .get(idx)
+            .ok_or("Missing ordinal id")?;
         Ok(from_utf8(value)
             .map_err(|_| "Invalid UTF-8 in ordinal id")?
             .to_string())
