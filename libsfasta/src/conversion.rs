@@ -1277,18 +1277,18 @@ impl Converter
 
         let mut buffered_records = Vec::<BufferedInputRecord>::new();
         let mut store_codec_samples = StoreCodecSamples::default();
+        let archive_like_profile = matches!(
+            self.compression_profile_kind,
+            CompressionProfileKind::Archive
+                | CompressionProfileKind::ArchiveDna
+        );
         let sequence_transform_was_explicit = self
             .compression_profile
             .data
             .sequence
             .pre_compression_transform
             != CompressionTransform::None;
-        if !sequence_transform_was_explicit
-            && matches!(
-                self.compression_profile_kind,
-                CompressionProfileKind::Archive
-            )
-        {
+        if archive_like_profile {
             let mut sample = SequenceTransformSample::default();
             while !sample.should_stop() {
                 let Some(record) = reader.next() else {
@@ -1311,38 +1311,45 @@ impl Converter
                 buffered_records.push(buffered);
             }
 
-            let transform = choose_auto_sequence_transform(sample);
-            if transform
-                != self
-                    .compression_profile
-                    .data
-                    .sequence
-                    .pre_compression_transform
+            if !sequence_transform_was_explicit
+                && matches!(
+                    self.compression_profile_kind,
+                    CompressionProfileKind::Archive
+                )
             {
-                self.compression_profile
-                    .data
-                    .sequence
-                    .pre_compression_transform = transform;
-                self.compression_profile_kind =
-                    match self.compression_profile_kind {
-                        CompressionProfileKind::Archive
-                            if transform
-                                == CompressionTransform::Pack2BitMasked =>
-                        {
-                            CompressionProfileKind::ArchiveDna
-                        }
-                        _ => CompressionProfileKind::Custom,
-                    };
+                let transform = choose_auto_sequence_transform(sample);
+                if transform
+                    != self
+                        .compression_profile
+                        .data
+                        .sequence
+                        .pre_compression_transform
+                {
+                    self.compression_profile
+                        .data
+                        .sequence
+                        .pre_compression_transform = transform;
+                    self.compression_profile_kind =
+                        match self.compression_profile_kind {
+                            CompressionProfileKind::Archive
+                                if transform
+                                    == CompressionTransform::Pack2BitMasked =>
+                            {
+                                CompressionProfileKind::ArchiveDna
+                            }
+                            _ => CompressionProfileKind::Custom,
+                        };
+                }
+                log::info!(
+                    "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={})",
+                    transform,
+                    sample.records,
+                    sample.total_bases,
+                    sample.canonical_bases,
+                    sample.ambiguous_bases,
+                    sample.other_bases,
+                );
             }
-            log::info!(
-                "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={})",
-                transform,
-                sample.records,
-                sample.total_bases,
-                sample.canonical_bases,
-                sample.ambiguous_bases,
-                sample.other_bases,
-            );
         }
 
         if matches!(
