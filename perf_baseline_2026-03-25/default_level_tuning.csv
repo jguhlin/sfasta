@@ -1,0 +1,8 @@
+corpus,profile,size_bytes,wall_s,max_rss_kb,notes
+Vgerm.assembly.fna,baseline,42590973,0.98,94852,auto-selected dna default
+Vgerm.assembly.fna,meta_low,42602656,0.67,90964,ids headers quality level 3
+reads_100k.fastq,baseline,5876597,0.22,69584,auto-selected dna default
+reads_100k.fastq,meta_low,6134897,0.18,53804,ids headers quality level 3
+reads_100k.fastq,ih_low,6375878,0.31,70092,ids headers level 3 only
+uniprot_sprot.fasta,baseline,81303460,2.35,93112,default
+uniprot_sprot.fasta,ih_low,82768656,2.07,103192,ids headers level 3 only
