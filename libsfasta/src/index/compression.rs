@@ -23,8 +23,21 @@ pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
 use std::cell::RefCell;
 
+struct ZstdCompressorState
+{
+    level: i32,
+    dict: Option<Vec<u8>>,
+    compressor: zstd::bulk::Compressor<'static>,
+}
+
 thread_local! {
-    static ZSTD_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(zstd_encoder(3, &None));
+    static ZSTD_COMPRESSOR: RefCell<ZstdCompressorState> = RefCell::new(
+        ZstdCompressorState {
+            level: 3,
+            dict: None,
+            compressor: zstd_encoder(3, &None),
+        }
+    );
     static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(zstd_decompressor(None));
 
     // NOTE: add local pool entries for additional codec backends as needed.
@@ -1284,22 +1297,18 @@ impl CompressionConfig
 
         match self.compression_type {
             CompressionType::ZSTD => {
-                if self.compression_dict.is_some() {
-                    ZSTD_COMPRESSOR.with_borrow_mut(|zstd_compressor| {
-                        *zstd_compressor = zstd_encoder(
-                            self.compression_level as i32,
-                            &self.compression_dict,
-                        );
-                        zstd_compressor.compress(&transformed)
-                    })
-                } else {
-                    // Use thread local
-                    ZSTD_COMPRESSOR.with_borrow_mut(|zstd_compressor| {
-                        *zstd_compressor =
-                            zstd_encoder(self.compression_level as i32, &None);
-                        zstd_compressor.compress(&transformed)
-                    })
-                }
+                ZSTD_COMPRESSOR.with_borrow_mut(|state| {
+                    let level = self.compression_level as i32;
+                    if state.level != level
+                        || state.dict.as_ref() != self.compression_dict.as_ref()
+                    {
+                        state.level = level;
+                        state.dict = self.compression_dict.clone();
+                        state.compressor =
+                            zstd_encoder(level, &self.compression_dict);
+                    }
+                    state.compressor.compress(&transformed)
+                })
             }
             CompressionType::LZ4 => Ok(compress_prepend_size(&transformed)),
             CompressionType::NONE => {
@@ -1645,10 +1654,12 @@ pub fn zstd_encoder(
     encoder.include_checksum(false).unwrap();
     encoder.include_dictid(false).unwrap();
     encoder.include_contentsize(false).unwrap();
-    encoder
-        .long_distance_matching(true)
-        .expect("Unable to set long_distance_matching");
-    encoder.window_log(31).expect("Unable to set window_log");
+    if compression_level >= 19 {
+        encoder
+            .long_distance_matching(true)
+            .expect("Unable to set long_distance_matching");
+        encoder.window_log(31).expect("Unable to set window_log");
+    }
     encoder
         .set_parameter(zstd::zstd_safe::CParameter::Format(
             zstd::zstd_safe::FrameFormat::Magicless,
@@ -1660,8 +1671,11 @@ pub fn zstd_encoder(
 pub fn change_compression_level(compression_level: i32, dict: &Option<Vec<u8>>)
 {
     ZSTD_COMPRESSOR.with(|zstd_compressor| {
-        let encoder = zstd_encoder(compression_level, dict);
-        *zstd_compressor.borrow_mut() = encoder;
+        *zstd_compressor.borrow_mut() = ZstdCompressorState {
+            level: compression_level,
+            dict: dict.clone(),
+            compressor: zstd_encoder(compression_level, dict),
+        };
     });
 }
 
