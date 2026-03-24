@@ -1223,17 +1223,17 @@ impl Converter
                 | CompressionProfileKind::ArchiveDna
         ) || self.compression_profile.block_size >= 8 * 1024;
         let compression_threads = if archive_like {
-            threads.clamp(1, 2)
+            1
         } else {
             threads.clamp(1, 4)
         };
         let output_queue_depth = if archive_like {
-            compression_threads * 2
+            2
         } else {
             compression_threads * 4
         };
         let compression_queue_depth = if archive_like {
-            compression_threads
+            1
         } else {
             compression_threads * 2
         };
