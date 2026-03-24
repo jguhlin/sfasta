@@ -58,7 +58,7 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 `--archive-dna` uses the same archive geometry but applies `pack2_bit_masked` to sequence blocks before compression; it is intended for DNA references with occasional ambiguous bases.
 `--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 `--archive` now auto-selects the DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `--archive-xz` stays explicit and is not auto-mutated.
-`--default-dna` stays explicit as well; the general `default` preset is not auto-mutated.
+The general `default` preset now does the same DNA/RNA detection and promotes to `default-dna` for clearly nucleotide-like input. `--default-dna` remains available as the explicit version of that preset.
 
 Preset geometry summary:
 

@@ -90,7 +90,7 @@ Preset geometry summary:
 `default-dna` keeps the default geometry and zstd levels, but applies `pack2_bit_masked` before sequence compression. It is intended for DNA references where random access still matters.
 `archive-dna` uses the same archive geometry as `archive`, but applies the `pack2_bit_masked` sequence transform before compression. It is intended for DNA references with mostly `A/C/G/T` sequence and sparse ambiguous bases such as `N`.
 `archive` now auto-selects that DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `archive-xz` stays explicit and is not auto-mutated.
-`default-dna` also stays explicit; the general `default` preset is not auto-mutated.
+The general `default` preset now does the same DNA/RNA detection and promotes to `default-dna` for clearly nucleotide-like input. `default-dna` remains available as the explicit version of that preset.
 
 Paged `seqlocs` and ordinal-ID stores also support named geometry modes:
 

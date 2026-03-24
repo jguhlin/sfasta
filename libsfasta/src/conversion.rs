@@ -1277,9 +1277,10 @@ impl Converter
 
         let mut buffered_records = Vec::<BufferedInputRecord>::new();
         let mut store_codec_samples = StoreCodecSamples::default();
-        let archive_like_profile = matches!(
+        let auto_sequence_profile = matches!(
             self.compression_profile_kind,
-            CompressionProfileKind::Archive
+            CompressionProfileKind::Default
+                | CompressionProfileKind::Archive
                 | CompressionProfileKind::ArchiveDna
         );
         let sequence_transform_was_explicit = self
@@ -1288,7 +1289,7 @@ impl Converter
             .sequence
             .pre_compression_transform
             != CompressionTransform::None;
-        if archive_like_profile {
+        if auto_sequence_profile {
             let mut sample = SequenceTransformSample::default();
             while !sample.should_stop() {
                 let Some(record) = reader.next() else {
@@ -1311,12 +1312,7 @@ impl Converter
                 buffered_records.push(buffered);
             }
 
-            if !sequence_transform_was_explicit
-                && matches!(
-                    self.compression_profile_kind,
-                    CompressionProfileKind::Archive
-                )
-            {
+            if !sequence_transform_was_explicit {
                 let transform = choose_auto_sequence_transform(sample);
                 if transform
                     != self
@@ -1331,6 +1327,12 @@ impl Converter
                         .pre_compression_transform = transform;
                     self.compression_profile_kind =
                         match self.compression_profile_kind {
+                            CompressionProfileKind::Default
+                                if transform
+                                    == CompressionTransform::Pack2BitMasked =>
+                            {
+                                CompressionProfileKind::DefaultDna
+                            }
                             CompressionProfileKind::Archive
                                 if transform
                                     == CompressionTransform::Pack2BitMasked =>
@@ -2273,6 +2275,9 @@ mod tests
         .expect("Unable to open converted sfasta");
 
         let effective_expected_kind = match expected_kind {
+            CompressionProfileKind::Default => {
+                CompressionProfileKind::DefaultDna
+            }
             CompressionProfileKind::Archive => {
                 CompressionProfileKind::ArchiveDna
             }
@@ -2332,6 +2337,24 @@ mod tests
         for (profile, kind) in compression_profiles_for_regression() {
             assert_profile_roundtrip(profile, kind);
         }
+    }
+
+    #[test]
+    fn test_default_profile_does_not_auto_promote_for_protein_like_input()
+    {
+        init();
+
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_index();
+
+        let protein = b">p1 protein\nMTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIE\n";
+        let sfasta = SfastaParser::open_from_buffer(converter.convert(
+            &mut Cursor::new(protein.as_slice()),
+            Box::new(Cursor::new(Vec::new())),
+        ))
+        .expect("Unable to open converted sfasta");
+
+        assert_eq!(sfasta.compression_profile, CompressionProfileKind::Default);
     }
 
     #[test]
