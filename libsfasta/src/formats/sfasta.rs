@@ -2053,6 +2053,73 @@ impl<'sfa> Sfasta<'sfa>
         }))
     }
 
+    /// Stream the file as FASTA to the provided writer using a
+    /// reusable sequence buffer.
+    pub fn write_fasta<W>(
+        &mut self,
+        writer: &mut W,
+        line_length: usize,
+    ) -> Result<(), &'static str>
+    where
+        W: Write,
+    {
+        if line_length == 0 {
+            return Err("line length must be greater than 0");
+        }
+
+        self.get_seqlocs()?;
+
+        let total = self.len();
+        let mut sequence_buf = Vec::new();
+        let mut output_buf = Vec::with_capacity(1 << 20);
+
+        for ordinal in 0..total {
+            let Some(seqloc) = self.get_seqloc(ordinal)? else {
+                continue;
+            };
+
+            output_buf.push(b'>');
+            let id = self.get_id_by_ordinal(ordinal as u32)?;
+            output_buf.extend_from_slice(id.as_bytes());
+
+            if seqloc.has_headers() {
+                let header = self.get_header(seqloc.get_headers())?;
+                output_buf.push(b' ');
+                output_buf.extend_from_slice(header.as_bytes());
+            }
+            output_buf.push(b'\n');
+
+            self.get_sequence_from_seqloc_into(&seqloc, &mut sequence_buf)?;
+            let chunks = sequence_buf.chunks_exact(line_length);
+            let remainder = chunks.remainder();
+            for chunk in chunks {
+                output_buf.extend_from_slice(chunk);
+                output_buf.push(b'\n');
+            }
+            if !remainder.is_empty() {
+                output_buf.extend_from_slice(remainder);
+                output_buf.push(b'\n');
+            } else if sequence_buf.is_empty() {
+                output_buf.push(b'\n');
+            }
+
+            if output_buf.len() >= 1 << 20 {
+                writer
+                    .write_all(&output_buf)
+                    .map_err(|_| "Unable to write FASTA output")?;
+                output_buf.clear();
+            }
+        }
+
+        if !output_buf.is_empty() {
+            writer
+                .write_all(&output_buf)
+                .map_err(|_| "Unable to write FASTA output")?;
+        }
+
+        Ok(())
+    }
+
     /// Retrieve sequence bytes only from a set of `Loc` ranges.
     pub fn get_sequence_only_by_locs(
         &mut self,
@@ -2087,26 +2154,45 @@ impl<'sfa> Sfasta<'sfa>
         maskingloc: &[Loc],
     ) -> Result<Vec<u8>, &'static str>
     {
-        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-
         let total_len = seqloc
             .iter()
             .fold(0usize, |acc, loc| acc + loc.len as usize);
-        let mut seq: Vec<u8> = Vec::with_capacity(total_len);
+        let mut seq = Vec::with_capacity(total_len);
+        self.get_sequence_into(seqloc, maskingloc, &mut seq)?;
+        Ok(seq)
+    }
 
+    /// Retrieve sequence bytes into a caller-provided buffer and
+    /// apply masking if present.
+    pub fn get_sequence_into(
+        &mut self,
+        seqloc: &[Loc],
+        maskingloc: &[Loc],
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str>
+    {
+        out.clear();
+        let total_len = seqloc
+            .iter()
+            .fold(0usize, |acc, loc| acc + loc.len as usize);
+        if out.capacity() < total_len {
+            out.reserve(total_len - out.capacity());
+        }
+
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         for l in seqloc {
             self.sequenceblocks
                 .as_mut()
                 .unwrap()
-                .append_loc(&mut *buf, l, &mut seq);
+                .append_loc(&mut *buf, l, out);
         }
 
         if !maskingloc.is_empty() && self.masking.is_some() {
             let masking = self.masking.as_mut().unwrap();
-            masking.mask_sequence(&mut *buf, maskingloc, &mut seq);
+            masking.mask_sequence(&mut *buf, maskingloc, out);
         }
 
-        Ok(seq)
+        Ok(())
     }
 
     /// Retrieve sequence bytes without using the block cache.
@@ -2143,6 +2229,18 @@ impl<'sfa> Sfasta<'sfa>
         }
 
         Ok(seq)
+    }
+
+    /// Retrieve sequence bytes for a `SeqLoc` into a caller-provided
+    /// buffer.
+    pub fn get_sequence_from_seqloc_into(
+        &mut self,
+        seqloc: &SeqLoc,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str>
+    {
+        let locs = seqloc.sequence_locs(self.get_block_size());
+        self.get_sequence_into(&locs, seqloc.get_masking(), out)
     }
 
     // No masking is possible here...

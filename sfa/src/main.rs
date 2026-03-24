@@ -1221,49 +1221,9 @@ fn view(input: &str, line_length: usize, strict: bool)
 
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
-
-    sfasta.get_seqlocs().unwrap();
-
-    for i in 0..sfasta.len() {
-        let Some(seqloc) = sfasta.get_seqloc(i).unwrap() else {
-            continue;
-        };
-
-        stdout.write_all(b">").unwrap();
-        let id = sfasta
-            .get_id_by_ordinal(i as u32)
-            .expect("Unable to fetch sequence id");
-        stdout.write_all(id.as_bytes()).unwrap();
-
-        if seqloc.has_headers() {
-            let header = sfasta
-                .get_header(seqloc.get_headers())
-                .expect("Unable to fetch header");
-            stdout.write_all(b" ").unwrap();
-            stdout.write_all(header.as_bytes()).unwrap();
-        }
-        stdout.write_all(b"\n").unwrap();
-
-        let sequence_bytes = sfasta
-            .get_sequence_only_by_seqloc(&seqloc, true)
-            .expect("Unable to fetch sequence")
-            .and_then(|sequence| sequence.sequence);
-
-        if let Some(sequence_bytes) = sequence_bytes {
-            let chunks = sequence_bytes.chunks_exact(line_length);
-            let remainder = chunks.remainder();
-            chunks.for_each(|chunk| {
-                stdout.write_all(chunk).unwrap();
-                stdout.write_all(b"\n").unwrap();
-            });
-            if !remainder.is_empty() {
-                stdout.write_all(remainder).unwrap();
-                stdout.write_all(b"\n").unwrap();
-            }
-        } else {
-            stdout.write_all(b"\n").unwrap();
-        }
-    }
+    sfasta
+        .write_fasta(&mut stdout, line_length)
+        .expect("Unable to stream FASTA output");
 
     stdout.flush().expect("Unable to flush stdout buffer");
 }
