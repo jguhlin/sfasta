@@ -1225,17 +1225,17 @@ impl Converter
         let compression_threads = if archive_like {
             threads.clamp(1, 2)
         } else {
-            threads.max(1)
+            threads.clamp(1, 4)
         };
         let output_queue_depth = if archive_like {
-            threads.clamp(1, 4) * 2
+            compression_threads * 2
         } else {
-            threads.max(1) * 8
+            compression_threads * 4
         };
         let compression_queue_depth = if archive_like {
-            threads.clamp(1, 2)
+            compression_threads
         } else {
-            threads.max(1)
+            compression_threads * 2
         };
 
         let output_buffer = Arc::clone(&out_fh);
