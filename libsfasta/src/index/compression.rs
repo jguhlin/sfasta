@@ -101,6 +101,9 @@ pub enum CompressionTransform
     /// Pack A/C/G/T densely and store sparse ambiguous bases
     /// separately.
     Pack2BitMasked,
+    /// Pack A/C/G/T densely and store sparse `N` positions
+    /// separately.
+    Pack2BitNpos,
     /// Pack A/C/G/T/N/U into 3 bits.
     Pack3Bit,
 }
@@ -123,6 +126,7 @@ impl CompressionTransform
             CompressionTransform::Pack2Bit => 1,
             CompressionTransform::Pack3Bit => 2,
             CompressionTransform::Pack2BitMasked => 3,
+            CompressionTransform::Pack2BitNpos => 4,
         }
     }
 
@@ -134,6 +138,7 @@ impl CompressionTransform
             1 => Self::Pack2Bit,
             2 => Self::Pack3Bit,
             3 => Self::Pack2BitMasked,
+            4 => Self::Pack2BitNpos,
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -149,6 +154,7 @@ impl CompressionTransform
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => pack_nucleotides_2bit(input),
             Self::Pack2BitMasked => pack_nucleotides_2bit_masked(input),
+            Self::Pack2BitNpos => pack_nucleotides_2bit_npos(input),
             Self::Pack3Bit => pack_nucleotides_3bit(input),
         }
     }
@@ -159,6 +165,7 @@ impl CompressionTransform
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => unpack_nucleotides_2bit(input),
             Self::Pack2BitMasked => unpack_nucleotides_2bit_masked(input),
+            Self::Pack2BitNpos => unpack_nucleotides_2bit_npos(input),
             Self::Pack3Bit => unpack_nucleotides_3bit(input),
         }
     }
@@ -742,6 +749,181 @@ fn unpack_nucleotides_2bit_masked_fast(
     }
 
     output.truncate(len);
+    Ok(output)
+}
+
+fn pack_nucleotides_2bit_npos(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    let mut output =
+        Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
+    output.extend_from_slice(
+        &(u32::try_from(input.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input too long for N-position 2-bit packing",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut n_positions = Vec::new();
+    output.reserve(input.len().div_ceil(4));
+    for (group_idx, group) in input.chunks(4).enumerate() {
+        let mut byte = 0u8;
+        for (lane, &value) in group.iter().enumerate() {
+            let upper = ascii_upper_byte(value);
+            let code = match upper {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                b'N' => {
+                    let absolute_index = group_idx
+                        .checked_mul(4)
+                        .and_then(|x| x.checked_add(lane))
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "N-position index overflow",
+                            )
+                        })?;
+                    n_positions.push(u32::try_from(absolute_index).map_err(
+                        |_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "N-position index overflow",
+                            )
+                        },
+                    )?);
+                    0
+                }
+                b'U' => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "N-position 2-bit pack does not preserve U/RNA bases",
+                    ));
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "N-position 2-bit pack requires A/C/G/T/N input",
+                    ));
+                }
+            };
+            byte |= code << (6 - (lane as u8 * 2));
+        }
+        output.push(byte);
+    }
+
+    output.extend_from_slice(
+        &(u32::try_from(n_positions.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "too many N positions",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut prev_index = 0u32;
+    for idx in n_positions {
+        encode_varint_u64(u64::from(idx.saturating_sub(prev_index)), &mut output);
+        prev_index = idx;
+    }
+
+    Ok(output)
+}
+
+fn unpack_nucleotides_2bit_npos(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    if input.len() < (std::mem::size_of::<u32>() * 2) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "N-position 2-bit stream too small",
+        ));
+    }
+
+    let mut cursor = 0usize;
+    let len = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "N-position 2-bit length does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let packed_len = len.div_ceil(4);
+    let packed_end = cursor.checked_add(packed_len).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "N-position 2-bit packed length overflow",
+        )
+    })?;
+    if packed_end + 4 > input.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "N-position 2-bit stream truncated",
+        ));
+    }
+
+    let mut output = unpack_nucleotides_2bit_masked_fast(&input[..packed_end])?;
+    cursor = packed_end;
+
+    let n_count = usize::try_from(u32::from_le_bytes([
+        input[cursor],
+        input[cursor + 1],
+        input[cursor + 2],
+        input[cursor + 3],
+    ]))
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "N-position count does not fit in usize",
+        )
+    })?;
+    cursor += 4;
+
+    let mut absolute_index = 0u32;
+    for _ in 0..n_count {
+        let delta = decode_varint_u64(input, &mut cursor)?;
+        absolute_index = absolute_index
+            .checked_add(u32::try_from(delta).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "N-position delta overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "N-position index overflow",
+                )
+            })?;
+        let idx = usize::try_from(absolute_index).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "N-position index does not fit usize",
+            )
+        })?;
+        if idx >= output.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "N-position index out of bounds",
+            ));
+        }
+        output[idx] = b'N';
+    }
+
     Ok(output)
 }
 
@@ -2100,6 +2282,7 @@ mod tests
             CompressionTransform::None,
             CompressionTransform::Pack2Bit,
             CompressionTransform::Pack2BitMasked,
+            CompressionTransform::Pack2BitNpos,
             CompressionTransform::Pack3Bit,
         ];
 
@@ -2121,6 +2304,15 @@ mod tests
         assert_eq!(
             parsed.pre_compression_transform,
             CompressionTransform::Pack2BitMasked
+        );
+
+        let parsed: CompressionConfig = serde_yml::from_str(
+            "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_npos\n",
+        )
+        .expect("yaml parse");
+        assert_eq!(
+            parsed.pre_compression_transform,
+            CompressionTransform::Pack2BitNpos
         );
     }
 
@@ -2151,5 +2343,23 @@ mod tests
             .expect("decompress");
         let expected = normalize_transform_output(&input);
         assert_eq!(roundtrip, expected);
+    }
+
+    #[test]
+    fn roundtrip_pack2bit_npos_with_n_only()
+    {
+        let input = b"ACGTNNNNACGTNNACGT".to_vec();
+        let encoded =
+            pack_nucleotides_2bit_npos(&input).expect("npos 2-bit encode");
+        let decoded =
+            unpack_nucleotides_2bit_npos(&encoded).expect("npos 2-bit decode");
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn pack2bit_npos_rejects_rna_u()
+    {
+        let input = b"AUGC".to_vec();
+        assert!(pack_nucleotides_2bit_npos(&input).is_err());
     }
 }

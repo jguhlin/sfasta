@@ -210,7 +210,12 @@ fn choose_auto_sequence_transform(
         return CompressionTransform::None;
     }
 
-    if canonical_ratio >= 0.85 && ambiguous_ratio <= 0.15 {
+    if ambiguous_ratio > 0.0
+        && ambiguous_ratio <= 0.05
+        && other_ratio == 0.0
+    {
+        CompressionTransform::Pack2BitNpos
+    } else if canonical_ratio >= 0.85 && ambiguous_ratio <= 0.15 {
         CompressionTransform::Pack2BitMasked
     } else {
         CompressionTransform::None
@@ -2196,8 +2201,20 @@ mod tests
     fn test_auto_sequence_transform_prefers_masked_2bit_for_dna()
     {
         let mut sample = SequenceTransformSample::default();
-        sample.observe(b"ACGTNNNNACGTACGT");
-        sample.observe(b"TTTTCCCCAAAAGGGG");
+        sample.observe(b"ACGTNACGTACGTACGTACGTACGT");
+        sample.observe(b"TTTTCCCCAAAAGGGGAAAACCCC");
+        assert_eq!(
+            choose_auto_sequence_transform(sample),
+            CompressionTransform::Pack2BitNpos
+        );
+    }
+
+    #[test]
+    fn test_auto_sequence_transform_prefers_masked_2bit_for_rna_like_input()
+    {
+        let mut sample = SequenceTransformSample::default();
+        sample.observe(b"AUGCUUUGCAUUGC");
+        sample.observe(b"AAUUNNAUGCUU");
         assert_eq!(
             choose_auto_sequence_transform(sample),
             CompressionTransform::Pack2BitMasked
