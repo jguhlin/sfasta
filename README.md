@@ -58,6 +58,7 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 `--archive-dna` uses the same archive geometry but applies `pack2_bit_masked` to sequence blocks before compression; it is intended for DNA references with occasional ambiguous bases.
 `--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
 `--archive` now auto-selects the DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `--archive-xz` stays explicit and is not auto-mutated.
+`--default-dna` stays explicit as well; the general `default` preset is not auto-mutated.
 
 Preset geometry summary:
 
@@ -335,16 +336,19 @@ Practical comparison:
 
 #### Conversion Time
 
-16-thread conversion:
+Representative conversion timings:
 
 | Command | Real Time |
 | --- | ---: |
 | `sfa convert` (UniProt, default) | `2.30 s` |
 | `sfa convert --archive` (UniProt) | `56.62 s` |
-| `sfa convert --archive-dna` (Vgerm) | `3.87 s` |
+| `sfa convert` (Vgerm, default) | `1.25 s` |
+| `sfa convert --default-dna` (Vgerm) | `0.72 s` |
+| `sfa convert --archive-dna` (Vgerm) | `11.64 s` |
 
 The full recorded outputs, store breakdowns, and CSVs are in
-`perf_baseline_2026-03-12/readme_refresh.md`.
+`perf_baseline_2026-03-12/readme_refresh.md` and
+`perf_baseline_2026-03-24/default_dna_benchmarks.md`.
 
 # Fuzzing
 
