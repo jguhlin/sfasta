@@ -2088,7 +2088,7 @@ impl<'sfa> Sfasta<'sfa>
             else {
                 break;
             };
-            let (id_page_start, id_page) =
+            let (id_page_start, id_page_bytes, id_page_ranges) =
                 ids.page_records_from_ordinal(&mut *buf, ordinal)?;
             let seqloc_skip = usize::try_from(ordinal - seqloc_page_start)
                 .map_err(|_| "seqloc page skip overflow")?;
@@ -2096,12 +2096,15 @@ impl<'sfa> Sfasta<'sfa>
                 .map_err(|_| "id page skip overflow")?;
             let take = (end - ordinal) as usize;
             let take = take.min(seqloc_page.len().saturating_sub(seqloc_skip));
-            let take = take.min(id_page.len().saturating_sub(id_skip));
+            let take = take.min(id_page_ranges.len().saturating_sub(id_skip));
 
             for idx in 0..take {
                 let seqloc = &seqloc_page[seqloc_skip + idx];
                 output_buf.push(b'>');
-                output_buf.extend_from_slice(&id_page[id_skip + idx]);
+                let (id_start, id_len) = id_page_ranges[id_skip + idx];
+                let id_start = id_start as usize;
+                let id_end = id_start + id_len as usize;
+                output_buf.extend_from_slice(&id_page_bytes[id_start..id_end]);
                 if seqloc.has_headers() {
                     output_buf.push(b' ');
                     self.headers
@@ -2208,7 +2211,7 @@ impl<'sfa> Sfasta<'sfa>
             else {
                 break;
             };
-            let (id_page_start, id_page) =
+            let (id_page_start, id_page_bytes, id_page_ranges) =
                 ids.page_records_from_ordinal(&mut *buf, ordinal)?;
             let seqloc_skip = usize::try_from(ordinal - seqloc_page_start)
                 .map_err(|_| "seqloc page skip overflow")?;
@@ -2216,12 +2219,15 @@ impl<'sfa> Sfasta<'sfa>
                 .map_err(|_| "id page skip overflow")?;
             let take = (end - ordinal) as usize;
             let take = take.min(seqloc_page.len().saturating_sub(seqloc_skip));
-            let take = take.min(id_page.len().saturating_sub(id_skip));
+            let take = take.min(id_page_ranges.len().saturating_sub(id_skip));
 
             for idx in 0..take {
                 let seqloc = &seqloc_page[seqloc_skip + idx];
                 output_buf.push(b'@');
-                output_buf.extend_from_slice(&id_page[id_skip + idx]);
+                let (id_start, id_len) = id_page_ranges[id_skip + idx];
+                let id_start = id_start as usize;
+                let id_end = id_start + id_len as usize;
+                output_buf.extend_from_slice(&id_page_bytes[id_start..id_end]);
                 if seqloc.has_headers() {
                     output_buf.push(b' ');
                     self.headers

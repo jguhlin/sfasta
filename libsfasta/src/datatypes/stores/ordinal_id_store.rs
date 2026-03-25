@@ -217,7 +217,8 @@ pub struct OrdinalIdStore
     location: u64,
     count: usize,
     cached_page_index: Option<usize>,
-    cached_page_records: Vec<Vec<u8>>,
+    cached_page_bytes: Vec<u8>,
+    cached_page_ranges: Vec<(u32, u32)>,
 }
 
 impl OrdinalIdStore
@@ -292,7 +293,8 @@ impl OrdinalIdStore
             location: pos,
             count: count as usize,
             cached_page_index: None,
-            cached_page_records: Vec::new(),
+            cached_page_bytes: Vec::new(),
+            cached_page_ranges: Vec::new(),
         })
     }
 
@@ -338,8 +340,10 @@ impl OrdinalIdStore
         input
             .read_exact(&mut page_bytes)
             .map_err(|_| "Unable to read ordinal id page")?;
-        self.cached_page_records = decode_page(&page_bytes, &self.compression)
+        let (decoded, ranges) = decode_page(&page_bytes, &self.compression)
             .map_err(|_| "Unable to decode ordinal id page")?;
+        self.cached_page_bytes = decoded;
+        self.cached_page_ranges = ranges;
         self.cached_page_index = Some(page_index);
         Ok(())
     }
@@ -348,7 +352,7 @@ impl OrdinalIdStore
         &mut self,
         input: &mut R,
         ordinal: u32,
-    ) -> Result<(u32, &[Vec<u8>]), &'static str>
+    ) -> Result<(u32, &[u8], &[(u32, u32)]), &'static str>
     where
         R: Read + Seek,
     {
@@ -356,7 +360,8 @@ impl OrdinalIdStore
         self.ensure_page_cached(input, page_index)?;
         Ok((
             self.pages[page_index].first_ordinal,
-            &self.cached_page_records,
+            &self.cached_page_bytes,
+            &self.cached_page_ranges,
         ))
     }
 
@@ -375,10 +380,13 @@ impl OrdinalIdStore
             .map_err(|_| "Ordinal page index overflow")?;
         self.ensure_page_cached(input, page_index)?;
 
-        let value = self
-            .cached_page_records
+        let &(start, len) = self
+            .cached_page_ranges
             .get(idx)
             .ok_or("Missing ordinal id")?;
+        let start = start as usize;
+        let end = start + len as usize;
+        let value = &self.cached_page_bytes[start..end];
         Ok(from_utf8(value)
             .map_err(|_| "Invalid UTF-8 in ordinal id")?
             .to_string())
@@ -399,10 +407,13 @@ impl OrdinalIdStore
             .map_err(|_| "Ordinal page index overflow")?;
         self.ensure_page_cached(input, page_index)?;
 
-        let value = self
-            .cached_page_records
+        let &(start, len) = self
+            .cached_page_ranges
             .get(idx)
             .ok_or("Missing ordinal id")?;
+        let start = start as usize;
+        let end = start + len as usize;
+        let value = &self.cached_page_bytes[start..end];
         out.extend_from_slice(value);
         Ok(())
     }
@@ -518,7 +529,7 @@ fn encode_page(
 fn decode_page(
     page_bytes: &[u8],
     compression: &CompressionConfig,
-) -> Result<Vec<Vec<u8>>, &'static str>
+) -> Result<(Vec<u8>, Vec<(u32, u32)>), &'static str>
 {
     if page_bytes.len() < 4 {
         return Err("ordinal id page too small");
@@ -545,7 +556,8 @@ fn decode_page(
         return Err("ordinal id page truncated");
     }
 
-    let mut records = Vec::with_capacity(record_count);
+    let mut decoded = Vec::new();
+    let mut ranges = Vec::with_capacity(record_count);
     let mut cursor = records_start;
     let mut last = Vec::<u8>::new();
     for idx in 0..record_count {
@@ -562,13 +574,21 @@ fn decode_page(
         if cursor + suffix_len > raw.len() {
             return Err("ordinal id record truncated");
         }
-        let mut value = last[..prefix].to_vec();
-        value.extend_from_slice(&raw[cursor..cursor + suffix_len]);
+        let decoded_start =
+            u32::try_from(decoded.len()).map_err(|_| "ordinal id page too large")?;
+        decoded.extend_from_slice(&last[..prefix]);
+        decoded.extend_from_slice(&raw[cursor..cursor + suffix_len]);
+        let decoded_len = u32::try_from(decoded.len())
+            .map_err(|_| "ordinal id page too large")?
+            .saturating_sub(decoded_start);
         cursor += suffix_len;
-        last = value.clone();
-        records.push(value);
+        last.clear();
+        last.extend_from_slice(
+            &decoded[decoded_start as usize..(decoded_start + decoded_len) as usize],
+        );
+        ranges.push((decoded_start, decoded_len));
     }
-    Ok(records)
+    Ok((decoded, ranges))
 }
 
 fn common_prefix_len(left: &[u8], right: &[u8]) -> usize
