@@ -465,7 +465,7 @@ impl SeqLoc
                 // For example, Loc is 1500..2000 (length 500 in the Loc) and
                 // the range we want is 450..550 (so 1500..1550
                 // from this loc, and another 100 from the previous loc)
-                new_locs.push(locs[i].clone());
+                new_locs.push(locs[i]);
             } else {
                 // Loc does not contain the range...
                 // For example, Loc is 1500..2000 (length 500 in the
@@ -1709,7 +1709,7 @@ mod tests
         seqloc.sequence = 5;
         seqloc.add_locs(
             &[],
-            &vec![
+            &[
                 Loc::new(0, 0, 10),
                 Loc::new(1, 0, 10),
                 Loc::new(2, 0, 10),
@@ -1747,7 +1747,7 @@ mod tests
 
         seqloc.add_locs(
             &[],
-            &vec![
+            &[
                 Loc::new(3097440, 261735, 262144 - 261735),
                 Loc::new(3097441, 0, 1274),
             ],
@@ -1817,7 +1817,7 @@ mod tests
         let mut seqloc = SeqLoc::new();
         seqloc.sequence = 5;
         seqloc.add_locs(
-            &vec![
+            &[
                 Loc::new(0, 0, 10),
                 Loc::new(1, 0, 10),
                 Loc::new(2, 0, 10),
@@ -1940,7 +1940,7 @@ mod tests
     {
         let mut seqloc = SeqLoc::new();
         seqloc.add_locs(
-            &vec![
+            &[
                 Loc::new(0, 0, 10),
                 Loc::new(1, 0, 10),
                 Loc::new(2, 0, 10),
@@ -2066,7 +2066,7 @@ mod tests
         let mut seqloc = SeqLoc::new();
         seqloc.sequence = 5;
         seqloc.add_locs(
-            &vec![
+            &[
                 Loc::new(0, 0, 10),
                 Loc::new(1, 0, 10),
                 Loc::new(2, 0, 10),

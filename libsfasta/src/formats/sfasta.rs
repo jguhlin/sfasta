@@ -1491,9 +1491,11 @@ impl<'sfa> Sfasta<'sfa>
         }
         let mut seq =
             self.copy_sequence_window_from_seqloc(seqloc, start, end)?;
-        if seqloc.has_masking() && self.masking.is_some() {
+        if seqloc.has_masking()
+            && let Some(masking) = self.masking.as_mut()
+        {
             let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
-            self.masking.as_mut().unwrap().mask_sequence_slice(
+            masking.mask_sequence_slice(
                 &mut *buf,
                 seqloc.get_masking(),
                 start,
@@ -1907,8 +1909,7 @@ impl<'sfa> Sfasta<'sfa>
             .ok_or("Missing seqlocs store")?
             .preloaded_data;
 
-        let mut out = Vec::new();
-        out.reserve(preloaded.len().min(1024));
+        let mut out = Vec::with_capacity(preloaded.len().min(1024));
         for (ordinal, seqloc) in preloaded.iter().enumerate() {
             let len = self.seqloc_len(seqloc) as u32;
             if len >= min_len {
@@ -2374,8 +2375,9 @@ impl<'sfa> Sfasta<'sfa>
                 .append_loc(&mut *buf, l, out);
         }
 
-        if !maskingloc.is_empty() && self.masking.is_some() {
-            let masking = self.masking.as_mut().unwrap();
+        if !maskingloc.is_empty()
+            && let Some(masking) = self.masking.as_mut()
+        {
             masking.mask_sequence(&mut *buf, maskingloc, out);
         }
 
@@ -2409,8 +2411,9 @@ impl<'sfa> Sfasta<'sfa>
             );
         });
 
-        if seqloc.has_masking() && self.masking.is_some() {
-            let masking = self.masking.as_mut().unwrap();
+        if seqloc.has_masking()
+            && let Some(masking) = self.masking.as_mut()
+        {
             let locs = seqloc.get_masking();
             masking.mask_sequence(&mut *buf, locs, &mut seq);
         }
@@ -2469,12 +2472,10 @@ impl<'sfa> Sfasta<'sfa>
             }
         }
 
-        if seqloc.has_masking() && self.masking.is_some() {
-            self.masking.as_mut().unwrap().mask_sequence(
-                &mut *buf,
-                seqloc.get_masking(),
-                out,
-            );
+        if seqloc.has_masking()
+            && let Some(masking) = self.masking.as_mut()
+        {
+            masking.mask_sequence(&mut *buf, seqloc.get_masking(), out);
         }
 
         Ok(())
@@ -2860,7 +2861,7 @@ impl<'sfa> Sfasta<'sfa>
         let headers = self.headers.as_mut().unwrap();
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
 
-        Ok(headers.get(&mut buf, &locs))
+        Ok(headers.get(&mut buf, locs))
     }
 
     /// Decode an ID string from ID `Loc`s.
@@ -2919,6 +2920,11 @@ impl<'sfa> Sfasta<'sfa>
     {
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs.as_mut().unwrap().len(&mut buf)
+    }
+
+    pub fn is_empty(&mut self) -> bool
+    {
+        self.len() == 0
     }
 
     // Get length from SeqLoc (only for sequence)
@@ -3085,9 +3091,9 @@ impl<'sfa> SfastaParser<'sfa>
         // acceptable size...
         let buffer_length = in_buf.seek(SeekFrom::End(0)).unwrap();
         if buffer_length < 128 {
-            return Result::Err(format!(
-                "File is too small to be a valid SFASTA"
-            ));
+            return Result::Err(
+                "File is too small to be a valid SFASTA".to_string(),
+            );
         }
 
         in_buf.seek(SeekFrom::Start(0)).unwrap();
@@ -3101,9 +3107,10 @@ impl<'sfa> SfastaParser<'sfa>
         log::info!("Sfasta marker present");
 
         if sfasta_marker != "sfasta".as_bytes() {
-            return Result::Err(format!(
+            return Result::Err(
                 "Invalid SFASTA Format. File is missing sfasta magic bytes."
-            ));
+                    .to_string(),
+            );
         }
 
         let version = match read_u64_le(&mut in_buf) {
@@ -3156,12 +3163,9 @@ impl<'sfa> SfastaParser<'sfa>
         sfasta.directory = directory.into();
 
         log::info!("Loading Index");
-        if sfasta.directory.index_loc.is_some() {
-            let index = IdIndex::from_buffer(
-                &mut in_buf,
-                sfasta.directory.index_loc.unwrap().get(),
-            )
-            .map_err(|x| format!("Error reading SFASTA id index: {x}"))?;
+        if let Some(index_loc) = sfasta.directory.index_loc {
+            let index = IdIndex::from_buffer(&mut in_buf, index_loc.get())
+                .map_err(|x| format!("Error reading SFASTA id index: {x}"))?;
             sfasta.index = Some(index);
         } else {
             sfasta.index = None;
@@ -3226,11 +3230,11 @@ impl<'sfa> SfastaParser<'sfa>
         }
 
         log::info!("Opening Headers");
-        if sfasta.directory.headers_loc.is_some() {
+        if let Some(headers_loc) = sfasta.directory.headers_loc {
             let headers =
                 match StringBlockStore::from_buffer_with_compression_config(
                     &mut in_buf,
-                    sfasta.directory.headers_loc.unwrap().get(),
+                    headers_loc.get(),
                     Some(&active_profile.data.headers),
                 ) {
                     Ok(x) => x,
@@ -3245,26 +3249,24 @@ impl<'sfa> SfastaParser<'sfa>
         }
 
         log::info!("Opening IDs");
-        if sfasta.directory.ids_loc.is_some() {
-            let ids = match OrdinalIdStore::from_buffer(
-                sfasta.directory.ids_loc.unwrap().get(),
-                &mut in_buf,
-            ) {
-                Ok(x) => x,
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA ids: {y}"
-                    ));
-                }
-            };
+        if let Some(ids_loc) = sfasta.directory.ids_loc {
+            let ids =
+                match OrdinalIdStore::from_buffer(ids_loc.get(), &mut in_buf) {
+                    Ok(x) => x,
+                    Err(y) => {
+                        return Result::Err(format!(
+                            "Error reading SFASTA ids: {y}"
+                        ));
+                    }
+                };
             sfasta.ids = Some(ids);
         }
 
         log::info!("Opening Masking");
-        if sfasta.directory.masking_loc.is_some() {
+        if let Some(masking_loc) = sfasta.directory.masking_loc {
             sfasta.masking = match Masking::from_buffer_with_compression_config(
                 &mut in_buf,
-                sfasta.directory.masking_loc.unwrap().get(),
+                masking_loc.get(),
                 Some(&active_profile.data.masking),
             ) {
                 Ok(x) => Some(x),
@@ -3378,8 +3380,7 @@ impl<'sfa> SfastaParser<'sfa>
         .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
 
         let in_buf = std::io::BufReader::new(file);
-        let mut sfasta =
-            SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+        let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
         let required_len = window_len.max(min_len);
         let eligible =
             sfasta.eligible_ordinal_lengths_by_min_len(required_len)?;
@@ -3618,7 +3619,6 @@ impl<'sfa> SfastaParser<'sfa>
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
                 let filename = filename.clone();
-                let async_mode = async_mode;
                 handles.push(std::thread::spawn(move || {
                     sfasta_id_worker_lookup(filename, chunk, async_mode)
                 }));
@@ -3670,8 +3670,7 @@ fn sfasta_id_worker_lookup(
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
     })?);
-    let mut sfasta =
-        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
 
     let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
     let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
@@ -3703,12 +3702,9 @@ fn sfasta_id_worker_lookup(
                         ));
                     };
 
-                    let mut file = file.lock().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            "file lock poisoned",
-                        )
-                    })?;
+                    let mut file = file
+                        .lock()
+                        .map_err(|_| io::Error::other("file lock poisoned"))?;
                     let mut buffer = vec![0u8; byte_len];
                     file.seek(SeekFrom::Start(byte_offset))?;
                     file.read_exact(&mut buffer)?;
@@ -3717,12 +3713,10 @@ fn sfasta_id_worker_lookup(
             }
         };
 
-        let sequences = futures::executor::block_on(
+        futures::executor::block_on(
             sfasta.get_sequence_by_ids_async(&borrowed, &mut fetch_page),
         )
-        .map_err(|why: &'static str| why.to_string())?;
-
-        sequences
+        .map_err(|why: &'static str| why.to_string())?
     } else {
         sfasta
             .get_sequence_by_ids(&borrowed)
@@ -3731,7 +3725,7 @@ fn sfasta_id_worker_lookup(
 
     Ok(ids
         .into_iter()
-        .zip(sequences.into_iter())
+        .zip(sequences)
         .map(|((idx, _), sequence)| (idx, sequence))
         .collect())
 }
@@ -3761,8 +3755,7 @@ fn sfasta_id_worker_lookup_bytes(
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
     })?);
-    let mut sfasta =
-        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
 
     let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
     let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
@@ -3794,12 +3787,9 @@ fn sfasta_id_worker_lookup_bytes(
                         ));
                     };
 
-                    let mut file = file.lock().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            "file lock poisoned",
-                        )
-                    })?;
+                    let mut file = file
+                        .lock()
+                        .map_err(|_| io::Error::other("file lock poisoned"))?;
                     let mut buffer = vec![0u8; byte_len];
                     file.seek(SeekFrom::Start(byte_offset))?;
                     file.read_exact(&mut buffer)?;
@@ -3820,7 +3810,7 @@ fn sfasta_id_worker_lookup_bytes(
 
     Ok(ids
         .into_iter()
-        .zip(sequences.into_iter())
+        .zip(sequences)
         .map(|((idx, _), sequence)| (idx, sequence))
         .collect())
 }

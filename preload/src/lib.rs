@@ -1,3 +1,5 @@
+#![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
+
 use mimalloc::MiMalloc;
 use std::{
     collections::BTreeMap,

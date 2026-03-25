@@ -1619,8 +1619,8 @@ impl Converter
                     &masking_locs,
                     &score_locs,
                     &headers_loc,
-                    &vec![],
-                    &vec![],
+                    &[],
+                    &[],
                 );
                 let sequence_len =
                     u32::try_from(seq.len()).expect("sequence too long");
