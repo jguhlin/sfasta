@@ -2166,7 +2166,7 @@ impl<'sfa> Sfasta<'sfa>
         }
         let mut sequence_buf = Vec::new();
         let mut scores_buf = Vec::new();
-        let mut output_buf = Vec::with_capacity(1 << 20);
+        let mut output_buf = Vec::with_capacity(1 << 23);
 
         for ordinal in start..end {
             let Some(seqloc) = self.get_seqloc(ordinal)? else {
@@ -2198,16 +2198,27 @@ impl<'sfa> Sfasta<'sfa>
             }
             output_buf.push(b'\n');
 
-            self.get_sequence_from_seqloc_into(&seqloc, &mut sequence_buf)?;
             if !seqloc.has_scores() {
                 return Err("FASTQ output requires quality scores");
             }
-            output_buf.extend_from_slice(&sequence_buf);
+            if seqloc.has_fixed_sequence() && !seqloc.has_masking() {
+                self.append_sequence_from_seqloc_unmasked(
+                    &seqloc,
+                    &mut output_buf,
+                )?;
+            } else {
+                self.get_sequence_from_seqloc_into(&seqloc, &mut sequence_buf)?;
+                output_buf.extend_from_slice(&sequence_buf);
+            }
             output_buf.push(b'\n');
             output_buf.push(b'+');
             output_buf.push(b'\n');
-            self.get_scores_from_seqloc_into(&seqloc, &mut scores_buf)?;
-            output_buf.extend_from_slice(&scores_buf);
+            if seqloc.has_fixed_scores() {
+                self.append_scores_from_seqloc(&seqloc, &mut output_buf)?;
+            } else {
+                self.get_scores_from_seqloc_into(&seqloc, &mut scores_buf)?;
+                output_buf.extend_from_slice(&scores_buf);
+            }
             output_buf.push(b'\n');
 
             if output_buf.len() >= 1 << 20 {
@@ -2399,6 +2410,51 @@ impl<'sfa> Sfasta<'sfa>
         Ok(())
     }
 
+    fn append_sequence_from_seqloc_unmasked(
+        &mut self,
+        seqloc: &SeqLoc,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str>
+    {
+        if !seqloc.has_sequence() {
+            return Ok(());
+        }
+
+        let block_size = self.get_block_size();
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let store = self.sequenceblocks.as_mut().unwrap();
+
+        if seqloc.has_fixed_sequence() {
+            let mut logical_offset = seqloc.fixed_sequence_base_offset
+                + (u64::from(seqloc.fixed_record_index)
+                    * u64::from(seqloc.fixed_sequence_len));
+            let block_size_u64 = u64::from(block_size);
+            let mut remaining = seqloc.fixed_sequence_len;
+            while remaining > 0 {
+                let block = u32::try_from(logical_offset / block_size_u64)
+                    .map_err(|_| "fixed sequence block overflow")?;
+                let block_start =
+                    u32::try_from(logical_offset % block_size_u64)
+                        .map_err(|_| "fixed sequence start overflow")?;
+                let available = block_size.saturating_sub(block_start);
+                let take = remaining.min(available);
+                store.append_loc(
+                    &mut *buf,
+                    &Loc::new(block, block_start, take),
+                    out,
+                );
+                logical_offset = logical_offset.saturating_add(u64::from(take));
+                remaining = remaining.saturating_sub(take);
+            }
+        } else {
+            for loc in seqloc.get_sequence() {
+                store.append_loc(&mut *buf, loc, out);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Retrieve quality-score bytes for a `SeqLoc` into a
     /// caller-provided buffer.
     pub fn get_scores_from_seqloc_into(
@@ -2423,6 +2479,51 @@ impl<'sfa> Sfasta<'sfa>
         out.clear();
         if out.capacity() < total_len {
             out.reserve(total_len - out.capacity());
+        }
+
+        let block_size = self.get_block_size();
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let store = self.scoresblocks.as_mut().ok_or("Missing score store")?;
+
+        if seqloc.has_fixed_scores() {
+            let mut logical_offset = seqloc.fixed_scores_base_offset
+                + (u64::from(seqloc.fixed_record_index)
+                    * u64::from(seqloc.fixed_scores_len));
+            let block_size_u64 = u64::from(block_size);
+            let mut remaining = seqloc.fixed_scores_len;
+            while remaining > 0 {
+                let block = u32::try_from(logical_offset / block_size_u64)
+                    .map_err(|_| "fixed score block overflow")?;
+                let block_start =
+                    u32::try_from(logical_offset % block_size_u64)
+                        .map_err(|_| "fixed score start overflow")?;
+                let available = block_size.saturating_sub(block_start);
+                let take = remaining.min(available);
+                store.append_loc(
+                    &mut *buf,
+                    &Loc::new(block, block_start, take),
+                    out,
+                );
+                logical_offset = logical_offset.saturating_add(u64::from(take));
+                remaining = remaining.saturating_sub(take);
+            }
+        } else {
+            for loc in seqloc.get_scores() {
+                store.append_loc(&mut *buf, loc, out);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn append_scores_from_seqloc(
+        &mut self,
+        seqloc: &SeqLoc,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str>
+    {
+        if !seqloc.has_scores() {
+            return Ok(());
         }
 
         let block_size = self.get_block_size();
