@@ -56,6 +56,7 @@ use rust_openzl_sys as openzl_sys;
     Debug,
     Clone,
     Copy,
+    Default,
     bincode::Encode,
     bincode::Decode,
     Serialize,
@@ -65,7 +66,8 @@ use rust_openzl_sys as openzl_sys;
 /// Supported block codecs for `.sfasta` payloads and indexes.
 pub enum CompressionType
 {
-    ZSTD,     // 1 should be default compression ratio
+    #[default]
+    ZSTD, // 1 should be default compression ratio
     LZ4,      // 9 should be default compression ratio
     SNAPPY,   // Implemented
     GZIP,     // Implemented
@@ -84,6 +86,7 @@ pub enum CompressionType
     Debug,
     Clone,
     Copy,
+    Default,
     bincode::Encode,
     bincode::Decode,
     Serialize,
@@ -95,6 +98,7 @@ pub enum CompressionType
 pub enum CompressionTransform
 {
     /// No pre-compression transform.
+    #[default]
     None,
     /// Pack A/C/G/T into 2 bits.
     Pack2Bit,
@@ -106,14 +110,6 @@ pub enum CompressionTransform
     Pack2BitNpos,
     /// Pack A/C/G/T/N/U into 3 bits.
     Pack3Bit,
-}
-
-impl Default for CompressionTransform
-{
-    fn default() -> Self
-    {
-        Self::None
-    }
 }
 
 impl CompressionTransform
@@ -1811,14 +1807,6 @@ impl CompressionType
     }
 }
 
-impl Default for CompressionType
-{
-    fn default() -> CompressionType
-    {
-        CompressionType::ZSTD
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub fn zstd_encoder(
     compression_level: i32,
@@ -1826,7 +1814,7 @@ pub fn zstd_encoder(
 ) -> zstd::bulk::Compressor<'static>
 {
     let mut encoder = if let Some(dict) = dict {
-        zstd::bulk::Compressor::with_dictionary(compression_level, &dict)
+        zstd::bulk::Compressor::with_dictionary(compression_level, dict)
             .unwrap()
     } else {
         zstd::bulk::Compressor::new(compression_level).unwrap()

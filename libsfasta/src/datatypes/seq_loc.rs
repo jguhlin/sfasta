@@ -565,10 +565,7 @@ fn compression_type_to_code(compression_type: CompressionType) -> u8
 #[inline]
 fn compression_type_from_code(compression_type: u8) -> Option<CompressionType>
 {
-    match CompressionType::from_code(compression_type) {
-        Ok(compression_type) => Some(compression_type),
-        Err(_) => None,
-    }
+    CompressionType::from_code(compression_type).ok()
 }
 
 fn encode_seqloc_raw(seqloc: SeqLoc) -> Vec<u8>
@@ -625,7 +622,7 @@ fn decode_seqloc_raw(bytes: &[u8]) -> Result<SeqLoc, &'static str>
         fixed_record_index,
         mut offset,
     ) = if bytes.len() >= SEQLOC_HEADER_V2_BYTES {
-        let flags = decode_u16_le(&bytes, 14);
+        let flags = decode_u16_le(bytes, 14);
         let has_fixed_ref =
             (flags & (SEQLOC_FIXED_SEQUENCE | SEQLOC_FIXED_SCORES)) != 0;
         let expected_header = if has_fixed_ref {
@@ -635,24 +632,24 @@ fn decode_seqloc_raw(bytes: &[u8]) -> Result<SeqLoc, &'static str>
         };
 
         if bytes.len() >= expected_header
-            && (bytes.len() - expected_header) % LOC_BYTES == 0
+            && (bytes.len() - expected_header).is_multiple_of(LOC_BYTES)
         {
             (
-                decode_u16_le(&bytes, 0),
-                decode_u16_le(&bytes, 2),
-                decode_u16_le(&bytes, 4),
-                decode_u16_le(&bytes, 6),
-                decode_u16_le(&bytes, 8),
-                decode_u16_le(&bytes, 10),
-                decode_u16_le(&bytes, 12),
+                decode_u16_le(bytes, 0),
+                decode_u16_le(bytes, 2),
+                decode_u16_le(bytes, 4),
+                decode_u16_le(bytes, 6),
+                decode_u16_le(bytes, 8),
+                decode_u16_le(bytes, 10),
+                decode_u16_le(bytes, 12),
                 flags,
                 if has_fixed_ref {
-                    Some(decode_u32_le(&bytes, 16))
+                    Some(decode_u32_le(bytes, 16))
                 } else {
                     None
                 },
                 if has_fixed_ref {
-                    decode_u32_le(&bytes, 20)
+                    decode_u32_le(bytes, 20)
                 } else {
                     0
                 },
@@ -661,15 +658,15 @@ fn decode_seqloc_raw(bytes: &[u8]) -> Result<SeqLoc, &'static str>
         } else {
             return Err("Unable to decode SeqLoc");
         }
-    } else if (bytes.len() - SEQLOC_HEADER_V1_BYTES) % LOC_BYTES == 0 {
+    } else if (bytes.len() - SEQLOC_HEADER_V1_BYTES).is_multiple_of(LOC_BYTES) {
         (
-            decode_u16_le(&bytes, 0),
-            decode_u16_le(&bytes, 2),
-            decode_u16_le(&bytes, 4),
-            decode_u16_le(&bytes, 6),
-            decode_u16_le(&bytes, 8),
-            decode_u16_le(&bytes, 10),
-            decode_u16_le(&bytes, 12),
+            decode_u16_le(bytes, 0),
+            decode_u16_le(bytes, 2),
+            decode_u16_le(bytes, 4),
+            decode_u16_le(bytes, 6),
+            decode_u16_le(bytes, 8),
+            decode_u16_le(bytes, 10),
+            decode_u16_le(bytes, 12),
             0,
             None,
             0,
@@ -682,11 +679,11 @@ fn decode_seqloc_raw(bytes: &[u8]) -> Result<SeqLoc, &'static str>
     let mut locs =
         Vec::with_capacity((bytes.len().saturating_sub(offset)) / LOC_BYTES);
     while offset < bytes.len() {
-        let block = decode_u32_le(&bytes, offset);
+        let block = decode_u32_le(bytes, offset);
         offset += 4;
-        let start = decode_u32_le(&bytes, offset);
+        let start = decode_u32_le(bytes, offset);
         offset += 4;
-        let len = decode_u32_le(&bytes, offset);
+        let len = decode_u32_le(bytes, offset);
         offset += 4;
         locs.push(Loc::new(block, start, len));
     }

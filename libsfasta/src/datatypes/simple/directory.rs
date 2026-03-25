@@ -170,8 +170,8 @@ impl Directory
     pub fn dummy(&mut self)
     {
         // Dummy values...
-        self.index_loc = NonZeroU64::new(std::u64::MAX);
-        self.ids_loc = NonZeroU64::new(std::u64::MAX);
+        self.index_loc = NonZeroU64::new(u64::MAX);
+        self.ids_loc = NonZeroU64::new(u64::MAX);
     }
 }
 

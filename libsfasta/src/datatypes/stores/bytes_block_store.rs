@@ -344,7 +344,7 @@ impl BytesBlockStoreBuilder
             // How many bytes can we write to the current block?
             let remaining = self.block_size as usize - self.data.len();
 
-            let write_size = if input.len() - written <= remaining as usize {
+            let write_size = if input.len() - written <= remaining {
                 input.len() - written
             } else {
                 remaining
@@ -394,7 +394,7 @@ impl BytesBlockStoreBuilder
             // How many bytes can we write to the current block?
             let remaining = self.block_size as usize - self.data.len();
 
-            let write_size = if input.len() - written <= remaining as usize {
+            let write_size = if input.len() - written <= remaining {
                 input.len() - written
             } else {
                 remaining
@@ -545,7 +545,7 @@ impl BytesBlockStoreBuilder
     {
         assert!(self.compression_worker.is_some());
 
-        if self.data.len() == 0 {
+        if self.data.is_empty() {
             return Ok(());
         }
 
@@ -688,7 +688,7 @@ impl BytesBlockStore
     where
         R: Read + Seek + Send + Sync,
     {
-        let block_size = self.block_size as u32;
+        let block_size = self.block_size;
 
         // Calculate length from Loc
         // NOTE: This can under-estimate in some edge cases; keep as-is
@@ -699,7 +699,7 @@ impl BytesBlockStore
             loc.iter().fold(0usize, |acc, item| acc + item.len as usize);
         let mut result = Vec::with_capacity(total_len);
 
-        if self.data.is_some() {
+        if let Some(data) = self.data.as_ref() {
             let loc0 = &loc[0];
             let loc1 = &loc[loc.len() - 1];
 
@@ -713,7 +713,7 @@ impl BytesBlockStore
             debug_assert!(start + loc1.len as usize <= block_size as usize);
             debug_assert!(start + end <= block_size as usize);
 
-            result.extend_from_slice(&self.data.as_ref().unwrap()[start..end]);
+            result.extend_from_slice(&data[start..end]);
         } else {
             for l in loc.iter() {
                 #[cfg(test)]
@@ -729,9 +729,9 @@ impl BytesBlockStore
     {
         let mut result = Vec::with_capacity(64);
 
-        let block_size = self.block_size as u32;
+        let block_size = self.block_size;
 
-        if self.data.is_some() {
+        if let Some(data) = self.data.as_ref() {
             let loc0 = &loc[0];
             let loc1 = &loc[loc.len() - 1];
 
@@ -740,7 +740,7 @@ impl BytesBlockStore
             let end = loc1.block as usize * block_size as usize
                 + loc1.start as usize
                 + loc1.len as usize;
-            result.extend(&self.data.as_ref().unwrap()[start..=end]);
+            result.extend(&data[start..=end]);
         } else {
             panic!("Data not loaded");
         }

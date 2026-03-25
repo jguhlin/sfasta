@@ -109,6 +109,11 @@ impl OffsetLen12
         u16::try_from(len).expect("packed len should fit in u16")
     }
 
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
+    }
+
     fn to_le_bits(&self) -> u64
     {
         u64::from_le_bytes(self.0)
@@ -158,6 +163,11 @@ impl OffsetLen24
         let mut bytes = [0u8; 4];
         bytes.copy_from_slice(&self.0[8..12]);
         u32::from_le_bytes(bytes)
+    }
+
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
     }
 }
 
@@ -210,6 +220,11 @@ impl BlockLocator
     pub fn len(self) -> u32
     {
         u32::from_le_bytes(self.0[8..12].try_into().unwrap())
+    }
+
+    pub fn is_empty(self) -> bool
+    {
+        self.len() == 0
     }
 }
 

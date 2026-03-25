@@ -417,6 +417,14 @@ impl<K, V> SearchCursor<K, V>
     }
 }
 
+impl<K, V> Default for SearchCursor<K, V>
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

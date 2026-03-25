@@ -527,16 +527,13 @@ impl<T: FixedWidthValue> PagedArray<T>
                 "paged array has no page metadata",
             ));
         }
-        match page_meta.last() {
-            Some(last_page) => {
-                if last_page.end_key() != expected_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "paged array length does not match page metadata",
-                    ));
-                }
-            }
-            None => {}
+        if let Some(last_page) = page_meta.last()
+            && last_page.end_key() != expected_len
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "paged array length does not match page metadata",
+            ));
         }
 
         Ok(PagedArray {

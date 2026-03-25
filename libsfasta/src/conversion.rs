@@ -118,28 +118,27 @@ impl StoreCodecSamples
             self.ids.push(b'\n');
         }
 
-        if let Some(header) = &record.header {
-            if self.headers.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
-                let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
-                    .saturating_sub(self.headers.len());
-                let take = remaining.min(header.len());
-                self.headers.extend_from_slice(&header[..take]);
-                self.headers.push(b'\n');
-            }
+        if let Some(header) = &record.header
+            && self.headers.len() < AUTO_STORE_CODEC_SAMPLE_BYTES
+        {
+            let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
+                .saturating_sub(self.headers.len());
+            let take = remaining.min(header.len());
+            self.headers.extend_from_slice(&header[..take]);
+            self.headers.push(b'\n');
         }
 
-        if self.masking.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
-            if let Some(payload) =
+        if self.masking.len() < AUTO_STORE_CODEC_SAMPLE_BYTES
+            && let Some(payload) =
                 crate::datatypes::stores::masking::encode_mask_payload(
                     &record.sequence,
                 )
-            {
-                let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
-                    .saturating_sub(self.masking.len());
-                let take = remaining.min(payload.len());
-                self.masking.extend_from_slice(&payload[..take]);
-                self.masking.push(0);
-            }
+        {
+            let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
+                .saturating_sub(self.masking.len());
+            let take = remaining.min(payload.len());
+            self.masking.extend_from_slice(&payload[..take]);
+            self.masking.push(0);
         }
     }
 }
@@ -410,13 +409,13 @@ impl IdIndexBuildInput
         let mut prev_key: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
-            if let Some(prev) = prev_key.as_deref() {
-                if prev > id.as_slice() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "id index keys must be sorted",
-                    ));
-                }
+            if let Some(prev) = prev_key.as_deref()
+                && prev > id.as_slice()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "id index keys must be sorted",
+                ));
             }
 
             builder.append_sorted(id.clone(), loc)?;
@@ -437,7 +436,7 @@ impl IdIndexBuildInput
         match self {
             IdIndexBuildInput::InMemory(mut entries) => {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
-                Self::write_id_index_tree(out, entries.into_iter(), profile)
+                Self::write_id_index_tree(out, entries, profile)
             }
             IdIndexBuildInput::SortedRuns {
                 run_paths,
@@ -482,13 +481,13 @@ impl IdIndexBuildInput
                         break Ok(());
                     };
 
-                    if let Some(prev) = prev_key.as_deref() {
-                        if prev > id.as_slice() {
-                            break Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "id index keys must be sorted",
-                            ));
-                        }
+                    if let Some(prev) = prev_key.as_deref()
+                        && prev > id.as_slice()
+                    {
+                        break Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "id index keys must be sorted",
+                        ));
                     }
                     builder.append_sorted(id.clone(), loc)?;
                     prev_key = Some(id.clone());
@@ -1750,7 +1749,7 @@ impl Converter
         scores.finalize().expect("Unable to finalize scores store");
 
         let backoff = Backoff::new();
-        while compression_workers.len() > 0 || output_worker.len() > 0 {
+        while !compression_workers.is_empty() || !output_worker.is_empty() {
             backoff.snooze();
             if backoff.is_completed() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1834,8 +1833,7 @@ impl Converter
         log::info!("Scores block index size: {}", formatter(end - start));
 
         // Write the headers for each store...
-        if headers.is_some() {
-            let x = headers.as_mut().unwrap();
+        if let Some(x) = headers.as_mut() {
             headers_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
             x.write_header_with_profile_id(
@@ -1847,8 +1845,7 @@ impl Converter
             headers_location = None;
         }
 
-        if masking.is_some() {
-            let x = masking.as_mut().unwrap();
+        if let Some(x) = masking.as_mut() {
             masking_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
             x.write_header_with_profile_id(
@@ -1860,8 +1857,7 @@ impl Converter
             masking_location = None;
         }
 
-        if sequences.is_some() {
-            let x = sequences.as_mut().unwrap();
+        if let Some(x) = sequences.as_mut() {
             sequences_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
             x.write_header_with_profile_id(
@@ -1873,8 +1869,7 @@ impl Converter
             sequences_location = None;
         }
 
-        if scores.is_some() {
-            let x = scores.as_mut().unwrap();
+        if let Some(x) = scores.as_mut() {
             scores_location =
                 NonZeroU64::new(out_buffer.stream_position().unwrap());
             x.write_header_with_profile_id(
