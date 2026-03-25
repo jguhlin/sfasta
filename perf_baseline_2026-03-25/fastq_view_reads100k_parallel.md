@@ -12,9 +12,9 @@ Commands:
 | Path | Mean |
 | --- | ---: |
 | `sfa view --fastq` | `83.2 ms` |
-| `sfa view --fastq --threads 8` | `72.9 ms` |
+| `sfa view --fastq --threads 8` | `70.8 ms` |
 
 Interpretation:
 - chunked parallel FASTQ export is a real win on the fixed-read FASTQ fixture
-- gain is about `12.4%`
+- gain is about `14.9%` versus the single-thread `--fastq` path
 - this is still far from the earlier `binseq` linear dump result (`10.9 ms`), but it closes part of the gap with a format-preserving change
