@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+minimap2 -x sr 'perf_baseline_2026-03-25/preload_tool_matrix/work/ref.fa' 'perf_baseline_2026-03-25/preload_tool_matrix/work/reads_100k.fastq' >/dev/null,4.29963584426,0.03301636563930608,4.29901571666,6.173611339999999,1.43397774,4.25100458866,4.33852245366
+minimap2 -x sr 'perf_baseline_2026-03-25/preload_tool_matrix/work/ref.fa.gz' 'perf_baseline_2026-03-25/preload_tool_matrix/work/reads_100k.fastq' >/dev/null,4.44428417386,0.008131827144491151,4.4452819006599995,6.721294939999998,1.4067985399999998,4.433137686659999,4.45550397966

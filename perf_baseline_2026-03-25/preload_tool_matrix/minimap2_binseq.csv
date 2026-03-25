@@ -1,0 +1,2 @@
+command,mean,stddev,median,user,system,min,max
+./target/release/sfa run -- minimap2 -x sr 'perf_baseline_2026-03-25/preload_tool_matrix/work/ref.fa.cbq' 'perf_baseline_2026-03-25/preload_tool_matrix/work/reads_100k.fastq' >/dev/null,4.09733526628,0.016451892543289638,4.10658150868,5.68273746,1.4499559,4.07147323468,4.11018453768
