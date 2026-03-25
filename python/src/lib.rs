@@ -1,7 +1,7 @@
 use std::{
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use libsfasta::prelude::{
@@ -26,6 +26,15 @@ pub struct PySfasta
 fn map_err(err: impl ToString) -> PyErr
 {
     pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
+}
+
+fn lock_sfasta<'a>(
+    mutex: &'a Arc<Mutex<Sfasta<'static>>>,
+) -> PyResult<MutexGuard<'a, Sfasta<'static>>>
+{
+    mutex.lock().map_err(|_| {
+        pyo3::exceptions::PyRuntimeError::new_err("sfasta reader lock poisoned")
+    })
 }
 
 fn sequence_to_bytes(seq: Option<Sequence>) -> Option<Vec<u8>>
@@ -72,14 +81,14 @@ impl PySfasta
     /// Number of sequence entries in the file.
     pub fn __len__(&self) -> PyResult<usize>
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
+        let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
         Ok(sfasta.len())
     }
 
     /// Number of sequence entries in the file.
     pub fn sequence_count(&self) -> PyResult<usize>
     {
-        let mut sfasta = self.inner.sfasta.lock().unwrap();
+        let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
         Ok(sfasta.sequence_count())
     }
 
@@ -95,7 +104,7 @@ impl PySfasta
             pyo3::exceptions::PyValueError::new_err("ordinal exceeds u32")
         })?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta.sequence_len_by_ordinal(ordinal).map_err(map_err)
         })
     }
@@ -119,7 +128,7 @@ impl PySfasta
             })
             .collect::<PyResult<Vec<_>>>()?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta.sequence_lens_by_ordinals(&ordinals).map_err(map_err)
         })
     }
@@ -135,7 +144,7 @@ impl PySfasta
             pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
         })?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .eligible_ordinals_by_min_len(min_len)
                 .map(|ordinals| {
@@ -157,7 +166,7 @@ impl PySfasta
             pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
         })?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .eligible_ordinal_lengths_by_min_len(min_len)
                 .map(|entries| {
@@ -191,7 +200,7 @@ impl PySfasta
             pyo3::exceptions::PyValueError::new_err("min_len exceeds u32")
         })?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .sample_windows_by_length(count, window_len, min_len, seed)
                 .map(|requests| {
@@ -325,7 +334,7 @@ impl PySfasta
     {
         let id = id.to_owned();
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             Ok(optional_bytes_to_vec(sequence_to_bytes(
                 sfasta.get_sequence_by_id(&id).map_err(map_err)?,
             )))
@@ -342,7 +351,7 @@ impl PySfasta
     {
         py.detach(|| {
             let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta.get_sequence_bytes_by_ids(&borrowed).map_err(map_err)
         })
     }
@@ -387,7 +396,7 @@ impl PySfasta
                 start: range.start,
                 end: range.end,
             }];
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             Ok(sfasta
                 .get_sequence_slices_by_ids(&request)
                 .map_err(map_err)?
@@ -418,7 +427,7 @@ impl PySfasta
                     end: *end,
                 })
                 .collect::<Vec<_>>();
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .get_sequence_slices_by_ids(&borrowed)
                 .map_err(map_err)
@@ -482,7 +491,7 @@ impl PySfasta
             });
         }
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .get_sequence_slices_by_ordinals(&normalized)
                 .map_err(map_err)
@@ -504,7 +513,7 @@ impl PySfasta
         })?;
         let range = normalize_range(start, end)?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta
                 .get_sequence_window_by_ordinal(ordinal, range.start, range.end)
                 .map_err(map_err)
@@ -570,7 +579,7 @@ impl PySfasta
         })?;
 
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             Ok(sfasta
                 .get_kmers_by_ordinals_grouped(&[OrdinalKmerGroupRequest {
                     ordinal,
@@ -641,7 +650,7 @@ impl PySfasta
     {
         let id = id.to_owned();
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             let sequence = sfasta.get_sequence_by_id(&id).map_err(map_err)?;
             Ok(sequence.map(|seq| {
                 (
@@ -669,7 +678,7 @@ impl PySfasta
     >
     {
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             let sequence =
                 sfasta.get_sequence_by_index(idx).map_err(map_err)?;
             Ok(sequence.map(|seq| {
@@ -687,7 +696,7 @@ impl PySfasta
     pub fn list_ids(&self, py: Python<'_>) -> PyResult<Vec<String>>
     {
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta.get_seqlocs().map_err(map_err)?;
 
             let total = sfasta.len();
@@ -717,7 +726,7 @@ impl PySfasta
             })
             .collect::<PyResult<Vec<_>>>()?;
         py.detach(|| {
-            let mut sfasta = self.inner.sfasta.lock().unwrap();
+            let mut sfasta = lock_sfasta(&self.inner.sfasta)?;
             sfasta.get_ids_by_ordinals(&ordinals).map_err(map_err)
         })
     }

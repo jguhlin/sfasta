@@ -30,13 +30,15 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use libsfasta::{conversion::PagedStoreGeometry, prelude::*};
 
+type CliResult<T = ()> = Result<T, String>;
+
 // const GIT_VERSION: &str = git_version!();
 
 fn style_pb(pb: ProgressBar) -> ProgressBar
 {
     let style = ProgressStyle::default_bar()
         .template("[{spinner:.green}] 🧬 {bar:25.green/yellow} {bytes:.cyan}/{total_bytes:.blue} ({eta})")
-        .unwrap()
+        .expect("progress bar template should stay valid")
         .progress_chars("█▇▆▅▄▃▂▁  ")
         .tick_chars("ACTGN");
     pb.set_style(style);
@@ -390,7 +392,7 @@ fn main()
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let result = match cli.command {
         Commands::View {
             input,
             line_length,
@@ -512,16 +514,20 @@ fn main()
         Commands::Run { preload, command } => {
             run_with_preload(preload, command)
         }
+    };
+
+    if let Err(reason) = result {
+        eprintln!("{reason}");
+        std::process::exit(1);
     }
 
     // NOTE: command-specific implementations that are not yet
     // available are intentionally disabled in this release.
 }
 
-fn unsupported_subcommand(name: &str) -> !
+fn unsupported_subcommand(name: &str) -> CliResult
 {
-    eprintln!("{name} is not implemented in this build");
-    std::process::exit(1);
+    Err(format!("{name} is not implemented in this build"))
 }
 
 fn format_bytes(bytes: u64) -> String
@@ -814,11 +820,10 @@ fn run_faidx_batch(
     Ok((found, missing))
 }
 
-fn stats(input: &str)
+fn stats(input: &str) -> CliResult
 {
-    let stats = inspect_sfasta_file(input).unwrap_or_else(|reason| {
-        panic!("Unable to inspect {input}: {reason}");
-    });
+    let stats = inspect_sfasta_file(input)
+        .map_err(|reason| format!("Unable to inspect {input}: {reason}"))?;
 
     println!("file: {input}");
     println!("version: {}", stats.version);
@@ -972,6 +977,8 @@ fn stats(input: &str)
     if stats.residual_bytes > 0 {
         print_line("residual", stats.residual_bytes, stats.file_bytes, None);
     }
+
+    Ok(())
 }
 
 fn log_sfasta_stats_debug(path: &Path)
@@ -1079,23 +1086,25 @@ fn faidx(
     line_length: usize,
     no_wrap: bool,
     strict: bool,
-)
+) -> CliResult
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        panic!("{reason}");
+        return Err(reason);
     }
 
     let line_length = if no_wrap { usize::MAX } else { line_length };
-    assert!(line_length > 0, "--line-length must be greater than 0");
+    if line_length == 0 {
+        return Err("--line-length must be greater than 0".to_string());
+    }
 
     let mut total_queries = 0usize;
     let mut total_missing = 0usize;
 
     if ids_file.is_none() && !stdin_ids {
         let query_ids = collect_query_ids(ids.to_vec(), ids_file, stdin_ids)
-            .unwrap_or_else(|reason| {
-                panic!("Unable to collect query IDs: {reason}");
-            });
+            .map_err(|reason| {
+                format!("Unable to collect query IDs: {reason}")
+            })?;
         total_queries = query_ids.len();
         let (_found, missing) = run_faidx_batch(
             input,
@@ -1104,7 +1113,7 @@ fn faidx(
             async_mode,
             line_length,
         )
-        .unwrap_or_else(|reason| panic!("{reason}"));
+        .map_err(|reason| reason)?;
         total_missing = missing;
 
         if total_missing > 0 {
@@ -1113,7 +1122,7 @@ fn faidx(
             );
         }
         let _ = std::io::stdout().lock().flush();
-        return;
+        return Ok(());
     }
 
     if !ids.is_empty() {
@@ -1125,17 +1134,19 @@ fn faidx(
             async_mode,
             line_length,
         )
-        .unwrap_or_else(|reason| panic!("Unable to execute faidx: {reason}"));
+        .map_err(|reason| format!("Unable to execute faidx: {reason}"))?;
         total_missing += missing;
     }
 
     if let Some(path) = ids_file {
-        let file = File::open(&path).unwrap_or_else(|reason| {
-            panic!("Unable to open ID file {path}: {reason}")
-        });
+        let file = File::open(&path).map_err(|reason| {
+            format!("Unable to open ID file {path}: {reason}")
+        })?;
         let mut reader = QueryBatchReader::new(file);
-        while let Ok(Some(batch)) =
-            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE)
+        while let Some(batch) =
+            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE).map_err(
+                |reason| format!("Unable to read ID file {path}: {reason}"),
+            )?
         {
             total_queries += batch.len();
             let (_found, missing) = run_faidx_batch(
@@ -1145,9 +1156,9 @@ fn faidx(
                 async_mode,
                 line_length,
             )
-            .unwrap_or_else(|reason| {
-                panic!("Unable to process query batch: {reason}")
-            });
+            .map_err(|reason| {
+                format!("Unable to process query batch: {reason}")
+            })?;
             total_missing += missing;
         }
     }
@@ -1156,8 +1167,10 @@ fn faidx(
         let stdin = std::io::stdin();
         let stdin = stdin.lock();
         let mut reader = QueryBatchReader::new(stdin);
-        while let Ok(Some(batch)) =
-            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE)
+        while let Some(batch) =
+            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE).map_err(
+                |reason| format!("Unable to read IDs from stdin: {reason}"),
+            )?
         {
             total_queries += batch.len();
             let (_found, missing) = run_faidx_batch(
@@ -1167,21 +1180,22 @@ fn faidx(
                 async_mode,
                 line_length,
             )
-            .unwrap_or_else(|reason| {
-                panic!("Unable to process query batch: {reason}")
-            });
+            .map_err(|reason| {
+                format!("Unable to process query batch: {reason}")
+            })?;
             total_missing += missing;
         }
     }
 
     if total_queries == 0 {
-        panic!("No query IDs provided");
+        return Err("No query IDs provided".to_string());
     }
 
     if total_missing > 0 {
         eprintln!("warning: {total_missing} / {total_queries} IDs not found");
     }
     let _ = std::io::stdout().lock().flush();
+    Ok(())
 }
 
 fn format_faidx_record(
@@ -1192,7 +1206,7 @@ fn format_faidx_record(
 {
     let mut out = String::new();
     let header = sequence.header.as_ref().map_or_else(String::new, |header| {
-        format!(" {}", std::str::from_utf8(header).unwrap())
+        format!(" {}", String::from_utf8_lossy(header))
     });
 
     out.push('>');
@@ -1201,15 +1215,15 @@ fn format_faidx_record(
     out.push('\n');
     if let Some(sequence) = &sequence.sequence {
         if line_length == usize::MAX {
-            out.push_str(std::str::from_utf8(sequence).unwrap());
+            out.push_str(&String::from_utf8_lossy(sequence));
         } else {
             let iter = sequence.chunks_exact(line_length);
             let remainder = iter.remainder();
             iter.for_each(|chunk| {
-                out.push_str(std::str::from_utf8(chunk).unwrap());
+                out.push_str(&String::from_utf8_lossy(chunk));
                 out.push('\n');
             });
-            out.push_str(std::str::from_utf8(remainder).unwrap());
+            out.push_str(&String::from_utf8_lossy(remainder));
         }
         out.push('\n');
     } else {
@@ -1227,15 +1241,16 @@ fn view(
     fastq: bool,
     threads: usize,
     strict: bool,
-)
+) -> CliResult
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        panic!("{reason}");
+        return Err(reason);
     }
 
     let sfasta_filename = input;
 
-    let in_buf = File::open(sfasta_filename).expect("Unable to open file");
+    let in_buf = File::open(sfasta_filename)
+        .map_err(|reason| format!("Unable to open file: {reason}"))?;
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
@@ -1244,17 +1259,19 @@ fn view(
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
     )
-    .expect("Fadvise Failed");
+    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
 
-    let mut sfasta =
-        SfastaParser::open_from_buffer(BufReader::new(in_buf)).unwrap();
+    let mut sfasta = SfastaParser::open_from_buffer(BufReader::new(in_buf))
+        .map_err(|reason| format!("Unable to open sfasta: {reason}"))?;
 
     if sfasta.seqlocs.is_none() {
-        panic!("File is empty or corrupt");
+        return Err("File is empty or corrupt".to_string());
     }
 
     let line_length = if no_wrap { usize::MAX } else { line_length };
-    assert!(line_length > 0, "--line-length must be greater than 0");
+    if line_length == 0 {
+        return Err("--line-length must be greater than 0".to_string());
+    }
 
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
@@ -1295,25 +1312,31 @@ fn view(
             for handle in handles {
                 let chunk = handle
                     .join()
-                    .map_err(|_| "FASTQ export worker panicked")
-                    .expect("FASTQ export worker failed")
-                    .expect("FASTQ export worker failed");
-                stdout
-                    .write_all(&chunk)
-                    .expect("Unable to stream FASTQ output");
+                    .map_err(|_| "FASTQ export worker panicked".to_string())?
+                    .map_err(|reason| {
+                        format!("FASTQ export worker failed: {reason}")
+                    })?;
+                stdout.write_all(&chunk).map_err(|reason| {
+                    format!("Unable to stream FASTQ output: {reason}")
+                })?;
             }
         } else {
-            sfasta
-                .write_fastq(&mut stdout)
-                .expect("Unable to stream FASTQ output");
+            sfasta.write_fastq(&mut stdout).map_err(|reason| {
+                format!("Unable to stream FASTQ output: {reason}")
+            })?;
         }
     } else {
         sfasta
             .write_fasta(&mut stdout, line_length)
-            .expect("Unable to stream FASTA output");
+            .map_err(|reason| {
+                format!("Unable to stream FASTA output: {reason}")
+            })?;
     }
 
-    stdout.flush().expect("Unable to flush stdout buffer");
+    stdout
+        .flush()
+        .map_err(|reason| format!("Unable to flush stdout buffer: {reason}"))?;
+    Ok(())
 }
 
 fn split_ranges(total: usize, parts: usize) -> Vec<(usize, usize)>
@@ -1334,15 +1357,16 @@ fn split_ranges(total: usize, parts: usize) -> Vec<(usize, usize)>
     out
 }
 
-fn list(input: &str, strict: bool)
+fn list(input: &str, strict: bool) -> CliResult
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        panic!("{reason}");
+        return Err(reason);
     }
 
     let sfasta_filename = input;
 
-    let in_buf = File::open(sfasta_filename).expect("Unable to open file");
+    let in_buf = File::open(sfasta_filename)
+        .map_err(|reason| format!("Unable to open file: {reason}"))?;
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
@@ -1351,25 +1375,32 @@ fn list(input: &str, strict: bool)
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
     )
-    .expect("Fadvise Failed");
+    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
 
     let in_buf = BufReader::new(in_buf);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf).unwrap();
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)
+        .map_err(|reason| format!("Unable to open sfasta: {reason}"))?;
 
     if sfasta.seqlocs.is_none() {
-        panic!("File is empty of corrupt");
+        return Err("File is empty or corrupt".to_string());
     }
 
     for i in 0..sfasta.len() {
         let _seqloc = match sfasta.get_seqloc(i) {
             Ok(Some(x)) => x,
-            Ok(None) => panic!("No SeqLoc found"),
-            Err(_) => panic!("Unable to fetch seqloc"),
+            Ok(None) => return Err("No SeqLoc found".to_string()),
+            Err(reason) => {
+                return Err(format!("Unable to fetch seqloc: {reason}"))
+            }
         }
         .clone();
-        let id = &sfasta.get_id_by_ordinal(i as u32).unwrap();
+        let id = sfasta
+            .get_id_by_ordinal(i as u32)
+            .map_err(|reason| format!("Unable to fetch ID: {reason}"))?;
         println!("{}", id);
     }
+
+    Ok(())
 }
 
 // NOTE: Set metadata
@@ -1413,22 +1444,20 @@ fn convert(
     id_index_order: Option<usize>,
     id_index_branch_factor: Option<usize>,
     id_index_front_coded_restart: Option<usize>,
-)
+) -> CliResult
 {
-    let fs_metadata =
-        fs::metadata(fasta_filename).expect("Unable to get filesize");
+    let fs_metadata = fs::metadata(fasta_filename)
+        .map_err(|reason| format!("Unable to get filesize: {reason}"))?;
     let pb = ProgressBar::new(fs_metadata.len());
     let pb = style_pb(pb);
 
     let path = Path::new(fasta_filename);
     let output_name = path.with_extension("sfasta");
-    let output = match File::create(&output_name) {
-        Err(why) => panic!("couldn't create: {}", why),
-        Ok(file) => file,
-    };
+    let output = File::create(&output_name).map_err(|why| {
+        format!("Unable to create {}: {why}", output_name.display())
+    })?;
 
-    let buf = generic_open_file_pb(pb, fasta_filename);
-    let buf = buf.1;
+    let (_, buf) = generic_open_file_pb(pb, fasta_filename)?;
 
     let mut converter = Converter::default();
     converter.with_threads(threads);
@@ -1480,12 +1509,12 @@ fn convert(
         converter.with_compression_profile(profile);
     }
 
-    if profile.is_some() {
-        let profile = profile.as_ref().unwrap();
-        let profile = std::fs::read_to_string(profile)
-            .expect("Unable to read profile file");
-        let profile: CompressionProfile =
-            serde_yml::from_str(&profile).expect("Unable to parse profile");
+    if let Some(profile) = profile.as_ref() {
+        let profile = std::fs::read_to_string(profile).map_err(|reason| {
+            format!("Unable to read profile file: {reason}")
+        })?;
+        let profile: CompressionProfile = serde_yml::from_str(&profile)
+            .map_err(|reason| format!("Unable to parse profile: {reason}"))?;
         converter.with_compression_profile(profile);
     }
 
@@ -1569,12 +1598,12 @@ fn convert(
         id_index_front_coded_restart_final
     );
 
-    if metadata.is_some() {
-        let metadata = metadata.as_ref().unwrap();
-        let metadata = std::fs::read_to_string(metadata)
-            .expect("Unable to read metadata file");
-        let metadata: Metadata =
-            serde_yml::from_str(&metadata).expect("Unable to parse metadata");
+    if let Some(metadata) = metadata.as_ref() {
+        let metadata = std::fs::read_to_string(metadata).map_err(|reason| {
+            format!("Unable to read metadata file: {reason}")
+        })?;
+        let metadata: Metadata = serde_yml::from_str(&metadata)
+            .map_err(|reason| format!("Unable to parse metadata: {reason}"))?;
         converter.with_metadata(metadata);
     }
 
@@ -1669,7 +1698,7 @@ fn convert(
 
     if let Some(size) = blocksize {
         if size as usize * 1024 > u32::MAX as usize {
-            panic!("Block size too large");
+            return Err("Block size too large".to_string());
         }
         converter.with_block_size(size as usize);
     }
@@ -1678,7 +1707,7 @@ fn convert(
         converter.with_parse_reader_buffer_bytes(
             parse_buffer_kb
                 .checked_mul(1024)
-                .expect("Parse buffer size overflow"),
+                .ok_or("Parse buffer size overflow")?,
         );
     }
 
@@ -1700,23 +1729,20 @@ fn convert(
     let _out_fh = converter.convert(&mut in_buf, out_fh);
 
     log_sfasta_stats_debug(&output_name);
+    Ok(())
 }
 
 pub fn generic_open_file_pb(
     pb: ProgressBar,
     filename: &str,
-) -> (usize, indicatif::ProgressBarIter<File>)
+) -> CliResult<(usize, indicatif::ProgressBarIter<File>)>
 {
     let filesize = fs::metadata(filename)
-        .unwrap_or_else(|_| {
-            panic!("{}", &format!("Unable to open file: {}", filename))
-        })
+        .map_err(|_| format!("Unable to open file: {}", filename))?
         .len();
 
-    let file = match File::open(filename) {
-        Err(why) => panic!("Couldn't open {}: {}", filename, why),
-        Ok(file) => file,
-    };
+    let file = File::open(filename)
+        .map_err(|why| format!("Couldn't open {}: {}", filename, why))?;
 
     #[cfg(unix)]
     nix::fcntl::posix_fadvise(
@@ -1725,7 +1751,7 @@ pub fn generic_open_file_pb(
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
     )
-    .expect("Fadvise Failed");
+    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
 
     // let mut compressed: bool = false;
     let file = pb.wrap_read(file);
@@ -1740,22 +1766,19 @@ pub fn generic_open_file_pb(
     // Box::new(file)
     // };
 
-    (filesize as usize, file)
+    Ok((filesize as usize, file))
 }
 
-pub fn generic_open_file(filename: &str)
-    -> (usize, bool, Box<dyn Read + Send>)
+pub fn generic_open_file(
+    filename: &str,
+) -> CliResult<(usize, bool, Box<dyn Read + Send>)>
 {
     let filesize = fs::metadata(filename)
-        .unwrap_or_else(|_| {
-            panic!("{}", &format!("Unable to open file: {}", filename))
-        })
+        .map_err(|_| format!("Unable to open file: {}", filename))?
         .len();
 
-    let file = match File::open(filename) {
-        Err(why) => panic!("Couldn't open {}: {}", filename, why),
-        Ok(file) => file,
-    };
+    let file = File::open(filename)
+        .map_err(|why| format!("Couldn't open {}: {}", filename, why))?;
 
     let mut compressed: bool = false;
 
@@ -1772,5 +1795,5 @@ pub fn generic_open_file(filename: &str)
         Box::new(file)
     };
 
-    (filesize as usize, compressed, fasta)
+    Ok((filesize as usize, compressed, fasta))
 }

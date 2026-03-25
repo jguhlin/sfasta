@@ -93,3 +93,7 @@ num-traits = "0.2.18"
 [[bench]]
 name = "front_coded"
 harness = false
+
+[[bench]]
+name = "retrieval"
+harness = false

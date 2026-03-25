@@ -1729,18 +1729,18 @@ fn resolve_munmap() -> MUnmapFn
     })
 }
 
-fn resolve_fopen() -> FOpenFn
+fn resolve_fopen() -> Option<FOpenFn>
 {
     unsafe {
         let sym = libc::dlsym(libc::RTLD_NEXT, b"fopen\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol fopen");
+            return None;
         }
-        std::mem::transmute(sym)
+        Some(std::mem::transmute(sym))
     }
 }
 
-fn resolve_fopen64() -> FOpenFn
+fn resolve_fopen64() -> Option<FOpenFn>
 {
     unsafe {
         let sym =
@@ -1748,48 +1748,48 @@ fn resolve_fopen64() -> FOpenFn
         if sym.is_null() {
             return resolve_fopen();
         }
-        std::mem::transmute(sym)
+        Some(std::mem::transmute(sym))
     }
 }
 
-fn resolve_access() -> AccessFn
+fn resolve_access() -> Option<AccessFn>
 {
     unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"access\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol access");
+            return None;
         }
-        std::mem::transmute(sym)
+        Some(std::mem::transmute(sym))
     }
 }
 
-fn resolve_faccessat() -> FAccessAtFn
+fn resolve_faccessat() -> Option<FAccessAtFn>
 {
     unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"faccessat\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol faccessat");
+            return None;
         }
-        std::mem::transmute(sym)
+        Some(std::mem::transmute(sym))
     }
 }
 
-fn resolve_newfstatat() -> NewFStatAtFn
+fn resolve_newfstatat() -> Option<NewFStatAtFn>
 {
     unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"newfstatat\0".as_ptr() as *const _);
         if !sym.is_null() {
-            return std::mem::transmute(sym);
+            return Some(std::mem::transmute(sym));
         }
         let fallback =
             libc::dlsym(libc::RTLD_NEXT, b"fstatat\0".as_ptr() as *const _);
         if fallback.is_null() {
-            panic!("preload: unable to resolve symbol newfstatat/fstatat");
+            return None;
         }
-        std::mem::transmute(fallback)
+        Some(std::mem::transmute(fallback))
     }
 }
 
@@ -1824,27 +1824,27 @@ fn real_gzopen() -> GzOpenFn
     resolve_gzopen()
 }
 
-fn real_fopen() -> FOpenFn
+fn real_fopen() -> Option<FOpenFn>
 {
     resolve_fopen()
 }
 
-fn real_fopen64() -> FOpenFn
+fn real_fopen64() -> Option<FOpenFn>
 {
     resolve_fopen64()
 }
 
-fn real_access() -> AccessFn
+fn real_access() -> Option<AccessFn>
 {
     resolve_access()
 }
 
-fn real_faccessat() -> FAccessAtFn
+fn real_faccessat() -> Option<FAccessAtFn>
 {
     resolve_faccessat()
 }
 
-fn real_newfstatat() -> NewFStatAtFn
+fn real_newfstatat() -> Option<NewFStatAtFn>
 {
     resolve_newfstatat()
 }
@@ -2400,9 +2400,13 @@ pub unsafe extern "C" fn sfasta_fopen_impl(
 {
     let passthrough = || {
         if use_fopen64 != 0 {
-            real_fopen64()(pathname, mode)
+            real_fopen64()
+                .map(|fopen| fopen(pathname, mode))
+                .unwrap_or(core::ptr::null_mut())
         } else {
-            real_fopen()(pathname, mode)
+            real_fopen()
+                .map(|fopen| fopen(pathname, mode))
+                .unwrap_or(core::ptr::null_mut())
         }
     };
 
@@ -2498,19 +2502,27 @@ pub unsafe extern "C" fn openat64(
 #[no_mangle]
 pub unsafe extern "C" fn access(pathname: *const c_char, mode: c_int) -> c_int
 {
+    let passthrough = || {
+        real_access()
+            .map(|access| access(pathname, mode))
+            .unwrap_or(-1)
+    };
+
     if pathname.is_null() || plain_hook_reentry_active() {
-        return real_access()(pathname, mode);
+        return passthrough();
     }
     let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
     else {
-        return real_access()(pathname, mode);
+        return passthrough();
     };
     if let Some(redirected) = plain_virtual_metadata_path(path_str) {
         if let Ok(c_redirected) = CString::new(redirected) {
-            return real_access()(c_redirected.as_ptr(), mode);
+            return real_access()
+                .map(|access| access(c_redirected.as_ptr(), mode))
+                .unwrap_or(-1);
         }
     }
-    real_access()(pathname, mode)
+    passthrough()
 }
 
 #[no_mangle]
@@ -2521,19 +2533,29 @@ pub unsafe extern "C" fn faccessat(
     flags: c_int,
 ) -> c_int
 {
+    let passthrough = || {
+        real_faccessat()
+            .map(|faccessat| faccessat(dirfd, pathname, mode, flags))
+            .unwrap_or(-1)
+    };
+
     if pathname.is_null() || plain_hook_reentry_active() {
-        return real_faccessat()(dirfd, pathname, mode, flags);
+        return passthrough();
     }
     let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
     else {
-        return real_faccessat()(dirfd, pathname, mode, flags);
+        return passthrough();
     };
     if let Some(redirected) = plain_virtual_metadata_path(path_str) {
         if let Ok(c_redirected) = CString::new(redirected) {
-            return real_faccessat()(dirfd, c_redirected.as_ptr(), mode, flags);
+            return real_faccessat()
+                .map(|faccessat| {
+                    faccessat(dirfd, c_redirected.as_ptr(), mode, flags)
+                })
+                .unwrap_or(-1);
         }
     }
-    real_faccessat()(dirfd, pathname, mode, flags)
+    passthrough()
 }
 
 #[no_mangle]
@@ -2544,24 +2566,29 @@ pub unsafe extern "C" fn newfstatat(
     flags: c_int,
 ) -> c_int
 {
+    let passthrough = || {
+        real_newfstatat()
+            .map(|newfstatat| newfstatat(dirfd, pathname, statbuf, flags))
+            .unwrap_or(-1)
+    };
+
     if pathname.is_null() || plain_hook_reentry_active() {
-        return real_newfstatat()(dirfd, pathname, statbuf, flags);
+        return passthrough();
     }
     let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
     else {
-        return real_newfstatat()(dirfd, pathname, statbuf, flags);
+        return passthrough();
     };
     if let Some(redirected) = plain_virtual_metadata_path(path_str) {
         if let Ok(c_redirected) = CString::new(redirected) {
-            return real_newfstatat()(
-                dirfd,
-                c_redirected.as_ptr(),
-                statbuf,
-                flags,
-            );
+            return real_newfstatat()
+                .map(|newfstatat| {
+                    newfstatat(dirfd, c_redirected.as_ptr(), statbuf, flags)
+                })
+                .unwrap_or(-1);
         }
     }
-    real_newfstatat()(dirfd, pathname, statbuf, flags)
+    passthrough()
 }
 
 #[no_mangle]
