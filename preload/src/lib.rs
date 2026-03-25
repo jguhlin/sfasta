@@ -11,6 +11,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+#[cfg(feature = "binseq-backend")]
+use binseq::{BinseqReader, BinseqRecord, ParallelProcessor};
 use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use libsfasta::prelude::*;
 
@@ -74,8 +76,16 @@ type MUnmapFn = unsafe extern "C" fn(*mut c_void, libc::size_t) -> c_int;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GzMode
 {
-    Sfasta,
+    Virtual,
     Passthrough,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualFormat
+{
+    Sfasta,
+    #[cfg(feature = "binseq-backend")]
+    Binseq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +127,7 @@ struct PrefetchedRecord
 
 enum ReaderBackend
 {
-    Direct(Sfasta<'static>),
+    DirectSfasta(Sfasta<'static>),
     Parallel
     {
         next_fetch_index: usize,
@@ -127,7 +137,7 @@ enum ReaderBackend
     },
 }
 
-struct SfastaVirtualReader
+struct VirtualReader
 {
     backend: ReaderBackend,
     next_index: usize,
@@ -137,47 +147,11 @@ struct SfastaVirtualReader
     exhausted: bool,
 }
 
-impl SfastaVirtualReader
+impl VirtualReader
 {
-    fn open(path: &str) -> io::Result<Self>
+    fn open(path: &str, format: VirtualFormat) -> io::Result<Self>
     {
-        let metadata = std::fs::metadata(path)?;
-        if metadata.len() < 128 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file too small to be a valid SFASTA",
-            ));
-        }
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
-        let mut sfasta = SfastaParser::open_from_buffer(reader)
-            .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
-        let total = sfasta.len();
-        let config = preload_config();
-        let backend = if config.decode_threads <= 1 || total <= 1 {
-            ReaderBackend::Direct(sfasta)
-        } else {
-            let (sender, receiver) =
-                mpsc::sync_channel(config.prefetch_records.max(1));
-            let next = Arc::new(AtomicUsize::new(0));
-            let path = Arc::new(path.to_string());
-            let mut handles = Vec::with_capacity(config.decode_threads);
-            for _ in 0..config.decode_threads {
-                let sender = sender.clone();
-                let next = Arc::clone(&next);
-                let path = Arc::clone(&path);
-                handles.push(thread::spawn(move || {
-                    worker_decode_loop(path, total, next, sender);
-                }));
-            }
-            drop(sender);
-            ReaderBackend::Parallel {
-                next_fetch_index: 0,
-                receiver,
-                pending: BTreeMap::new(),
-                handles,
-            }
-        };
+        let (backend, total) = open_virtual_backend(path, format)?;
 
         Ok(Self {
             backend,
@@ -238,7 +212,9 @@ impl SfastaVirtualReader
     fn fetch_record(&mut self, idx: usize) -> io::Result<Option<Vec<u8>>>
     {
         match &mut self.backend {
-            ReaderBackend::Direct(sfasta) => format_record(sfasta, idx),
+            ReaderBackend::DirectSfasta(sfasta) => {
+                format_sfasta_record(sfasta, idx)
+            }
             ReaderBackend::Parallel {
                 next_fetch_index,
                 receiver,
@@ -266,7 +242,7 @@ impl SfastaVirtualReader
     }
 }
 
-impl Drop for SfastaVirtualReader
+impl Drop for VirtualReader
 {
     fn drop(&mut self)
     {
@@ -282,7 +258,7 @@ pub struct GzFile
 {
     mode: GzMode,
     passthrough_handle: Option<RawGzFile>,
-    sfasta_reader: Option<SfastaVirtualReader>,
+    virtual_reader: Option<VirtualReader>,
     pushback: Option<u8>,
 }
 
@@ -296,29 +272,31 @@ impl GzFile
 
         let path_str = unsafe { CStr::from_ptr(path).to_string_lossy() };
         let mode_str = unsafe { CStr::from_ptr(mode).to_string_lossy() };
-        let resolved_path = resolve_sfasta_path(&path_str, &mode_str);
+        let resolved_path = resolve_virtual_path(&path_str, &mode_str);
         let Ok(fallback_path) = CString::new(resolved_path.clone()) else {
             return core::ptr::null_mut();
         };
 
         let is_read = is_read_mode(&mode_str);
-        let is_sfasta = should_treat_as_sfasta(&resolved_path);
+        let format = detect_virtual_format(&resolved_path);
 
-        let file = if is_read && is_sfasta {
-            match SfastaVirtualReader::open(&resolved_path) {
-                Ok(reader) => {
+        let file = if is_read {
+            match format.and_then(|format| {
+                VirtualReader::open(&resolved_path, format).ok()
+            }) {
+                Some(reader) => {
                     if let Ok(file) = std::fs::File::open(&*resolved_path) {
                         let _ = apply_fadvise(&file);
                     }
 
                     GzFile {
-                        mode: GzMode::Sfasta,
+                        mode: GzMode::Virtual,
                         passthrough_handle: None,
-                        sfasta_reader: Some(reader),
+                        virtual_reader: Some(reader),
                         pushback: None,
                     }
                 }
-                Err(_) => {
+                None => {
                     GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
                 }
             }
@@ -335,7 +313,7 @@ impl GzFile
         GzFile {
             mode: GzMode::Passthrough,
             passthrough_handle: Some(fallback),
-            sfasta_reader: None,
+            virtual_reader: None,
             pushback: None,
         }
     }
@@ -375,7 +353,7 @@ impl GzFile
                 Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
                 Err(_) => -1,
             },
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 if let Some(byte) = self.pushback.take() {
                     if buf.is_empty() {
                         return 0;
@@ -384,7 +362,7 @@ impl GzFile
                     return 1;
                 }
 
-                match self.sfasta_reader.as_mut() {
+                match self.virtual_reader.as_mut() {
                     Some(reader) => match reader.read(buf) {
                         Ok(size) => c_int::try_from(size).unwrap_or(c_int::MAX),
                         Err(_) => -1,
@@ -409,7 +387,7 @@ impl GzFile
                     )
                 }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 // Writing to sfasta-backed virtual streams is intentionally not
                 // supported.
                 -1
@@ -429,7 +407,7 @@ impl GzFile
                     unsafe { real_gzclose()(handle) }
                 }
             }
-            GzMode::Sfasta => 0,
+            GzMode::Virtual => 0,
         }
     }
 
@@ -441,7 +419,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzseek()(handle, offset, whence) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -453,7 +431,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gztell()(handle) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -465,7 +443,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzrewind()(handle) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -486,7 +464,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzgets()(handle, buf, len) }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 if max_len == 0 {
                     return core::ptr::null_mut();
                 }
@@ -528,7 +506,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzputc()(handle, c) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -540,7 +518,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzputs()(handle, s) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -552,7 +530,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzgetc()(handle) }
             }
-            GzMode::Sfasta => match self.read_one() {
+            GzMode::Virtual => match self.read_one() {
                 Ok(Some(v)) => c_int::from(v),
                 Ok(None) => -1,
                 Err(_) => -1,
@@ -568,7 +546,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzungetc()(c, handle) }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 let byte = u8::try_from(c).unwrap_or_default();
                 self.pushback = Some(byte);
                 c
@@ -586,7 +564,7 @@ impl GzFile
                     1
                 }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 if self.pushback.is_some() {
                     0
                 } else {
@@ -613,7 +591,7 @@ impl GzFile
                     core::ptr::null()
                 }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 if !errnum.is_null() {
                     unsafe {
                         *errnum = 0;
@@ -639,7 +617,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzsetparams()(handle, level, strategy) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -655,7 +633,7 @@ impl GzFile
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe { real_gzbuffer()(handle, size) }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -669,7 +647,7 @@ impl GzFile
                     -1
                 }
             }
-            GzMode::Sfasta => -1,
+            GzMode::Virtual => -1,
         }
     }
 
@@ -689,9 +667,9 @@ impl GzFile
                     Ok(Some(one[0]))
                 }
             }
-            GzMode::Sfasta => {
+            GzMode::Virtual => {
                 let mut one = [0u8; 1];
-                if let Some(reader) = self.sfasta_reader.as_mut() {
+                if let Some(reader) = self.virtual_reader.as_mut() {
                     match reader.read(&mut one) {
                         Ok(0) => Ok(None),
                         Ok(_) => Ok(Some(one[0])),
@@ -721,6 +699,37 @@ fn should_treat_as_sfasta(path: &str) -> bool
         }
     }
     false
+}
+
+#[cfg(feature = "binseq-backend")]
+fn should_treat_as_binseq(path: &str) -> bool
+{
+    matches!(
+        std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str()),
+        Some("cbq" | "vbq" | "bq")
+    )
+}
+
+#[cfg(not(feature = "binseq-backend"))]
+fn should_treat_as_binseq(_: &str) -> bool
+{
+    false
+}
+
+fn detect_virtual_format(path: &str) -> Option<VirtualFormat>
+{
+    if should_treat_as_sfasta(path) {
+        return Some(VirtualFormat::Sfasta);
+    }
+    if should_treat_as_binseq(path) {
+        #[cfg(feature = "binseq-backend")]
+        {
+            return Some(VirtualFormat::Binseq);
+        }
+    }
+    None
 }
 
 fn is_read_mode(mode: &str) -> bool
@@ -755,7 +764,41 @@ fn fallback_sfasta_path(path: &str) -> Option<String>
     }
 }
 
-fn resolve_sfasta_path(original: &str, mode: &str) -> String
+#[cfg(feature = "binseq-backend")]
+fn fallback_binseq_path(path: &str) -> Option<String>
+{
+    let lower = path.to_ascii_lowercase();
+    let mut mapped = None;
+    for suffix in COMPRESSED_FASTA_SUFFIXES {
+        if lower.ends_with(suffix) {
+            let idx = path.len() - suffix.len();
+            mapped = Some(&path[..idx]);
+            break;
+        }
+    }
+
+    let mapped = mapped?;
+    for ext in ["cbq", "vbq", "bq"] {
+        let candidate = format!("{}.{}", mapped, ext);
+        if std::path::Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "binseq-backend"))]
+fn fallback_binseq_path(_: &str) -> Option<String>
+{
+    None
+}
+
+fn fallback_virtual_path(path: &str) -> Option<String>
+{
+    fallback_sfasta_path(path).or_else(|| fallback_binseq_path(path))
+}
+
+fn resolve_virtual_path(original: &str, mode: &str) -> String
 {
     if !is_read_mode(mode) {
         return original.to_string();
@@ -766,7 +809,7 @@ fn resolve_sfasta_path(original: &str, mode: &str) -> String
     }
 
     if preload_config().path_fallback {
-        fallback_sfasta_path(original).unwrap_or_else(|| original.to_string())
+        fallback_virtual_path(original).unwrap_or_else(|| original.to_string())
     } else {
         original.to_string()
     }
@@ -860,7 +903,94 @@ fn preload_config() -> &'static PreloadConfig
     CONFIG.get_or_init(|| build_preload_config(|key| std::env::var(key).ok()))
 }
 
-fn format_record(
+fn open_virtual_backend(
+    path: &str,
+    format: VirtualFormat,
+) -> io::Result<(ReaderBackend, usize)>
+{
+    match format {
+        VirtualFormat::Sfasta => open_sfasta_backend(path),
+        #[cfg(feature = "binseq-backend")]
+        VirtualFormat::Binseq => open_binseq_backend(path),
+    }
+}
+
+fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
+{
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() < 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file too small to be a valid SFASTA",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::new(file);
+    let mut sfasta = SfastaParser::open_from_buffer(reader)
+        .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
+    let total = sfasta.len();
+    let config = preload_config();
+    let backend = if config.decode_threads <= 1 || total <= 1 {
+        ReaderBackend::DirectSfasta(sfasta)
+    } else {
+        let (sender, receiver) =
+            mpsc::sync_channel(config.prefetch_records.max(1));
+        let next = Arc::new(AtomicUsize::new(0));
+        let path = Arc::new(path.to_string());
+        let mut handles = Vec::with_capacity(config.decode_threads);
+        for _ in 0..config.decode_threads {
+            let sender = sender.clone();
+            let next = Arc::clone(&next);
+            let path = Arc::clone(&path);
+            handles.push(thread::spawn(move || {
+                worker_decode_loop_sfasta(path, total, next, sender);
+            }));
+        }
+        drop(sender);
+        ReaderBackend::Parallel {
+            next_fetch_index: 0,
+            receiver,
+            pending: BTreeMap::new(),
+            handles,
+        }
+    };
+    Ok((backend, total))
+}
+
+#[cfg(feature = "binseq-backend")]
+fn open_binseq_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
+{
+    let reader = BinseqReader::new(path).map_err(|err| {
+        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+    })?;
+    let total = reader.num_records().map_err(|err| {
+        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+    })?;
+    let config = preload_config();
+    let (sender, receiver) = mpsc::sync_channel(config.prefetch_records.max(1));
+    let worker_count = config.decode_threads.min(total.max(1));
+    let mut handles = Vec::with_capacity(worker_count);
+    let path = Arc::new(path.to_string());
+    for range in split_ranges(total, worker_count) {
+        let sender = sender.clone();
+        let path = Arc::clone(&path);
+        handles.push(thread::spawn(move || {
+            worker_decode_loop_binseq(path, range, sender);
+        }));
+    }
+    drop(sender);
+    Ok((
+        ReaderBackend::Parallel {
+            next_fetch_index: 0,
+            receiver,
+            pending: BTreeMap::new(),
+            handles,
+        },
+        total,
+    ))
+}
+
+fn format_sfasta_record(
     sfasta: &mut Sfasta<'static>,
     idx: usize,
 ) -> io::Result<Option<Vec<u8>>>
@@ -904,7 +1034,27 @@ fn format_record(
     Ok(Some(out))
 }
 
-fn worker_decode_loop(
+#[cfg(feature = "binseq-backend")]
+fn format_binseq_record<R: BinseqRecord>(record: &R) -> io::Result<Vec<u8>>
+{
+    let mut out = Vec::new();
+    out.push(b'>');
+    let header = record.sheader();
+    if header.is_empty() {
+        let fallback = record.index().to_string();
+        out.extend_from_slice(fallback.as_bytes());
+    } else {
+        out.extend_from_slice(header);
+    }
+    out.push(b'\n');
+    out.extend_from_slice(record.sseq());
+    if !record.sseq().ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn worker_decode_loop_sfasta(
     path: Arc<String>,
     total: usize,
     next: Arc<AtomicUsize>,
@@ -927,11 +1077,15 @@ fn worker_decode_loop(
         if idx >= total {
             break;
         }
-        let payload = format_record(&mut sfasta, idx).and_then(|record| {
-            record.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "missing record")
-            })
-        });
+        let payload =
+            format_sfasta_record(&mut sfasta, idx).and_then(|record| {
+                record.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "missing record",
+                    )
+                })
+            });
         if sender
             .send(PrefetchedRecord {
                 index: idx,
@@ -942,6 +1096,94 @@ fn worker_decode_loop(
             break;
         }
     }
+}
+
+#[cfg(feature = "binseq-backend")]
+#[derive(Clone)]
+struct BinseqSender
+{
+    sender: SyncSender<PrefetchedRecord>,
+}
+
+#[cfg(feature = "binseq-backend")]
+impl ParallelProcessor for BinseqSender
+{
+    fn process_record<R: BinseqRecord>(
+        &mut self,
+        record: R,
+    ) -> binseq::Result<()>
+    {
+        let index = record.index() as usize;
+        let payload =
+            format_binseq_record(&record).map_err(binseq::Error::from)?;
+        self.sender
+            .send(PrefetchedRecord {
+                index,
+                payload: Ok(payload),
+            })
+            .map_err(|_| {
+                binseq::Error::from(io::Error::other("receiver dropped"))
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "binseq-backend")]
+fn worker_decode_loop_binseq(
+    path: Arc<String>,
+    range: std::ops::Range<usize>,
+    sender: SyncSender<PrefetchedRecord>,
+)
+{
+    let reader = match BinseqReader::new(path.as_str()) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = sender.send(PrefetchedRecord {
+                index: usize::MAX,
+                payload: Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    err.to_string(),
+                )),
+            });
+            return;
+        }
+    };
+
+    let processor = BinseqSender {
+        sender: sender.clone(),
+    };
+    if let Err(err) = reader.process_parallel_range(processor, 1, range) {
+        let _ = sender.send(PrefetchedRecord {
+            index: usize::MAX,
+            payload: Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                err.to_string(),
+            )),
+        });
+    }
+}
+
+#[cfg(feature = "binseq-backend")]
+fn split_ranges(total: usize, parts: usize) -> Vec<std::ops::Range<usize>>
+{
+    if total == 0 || parts == 0 {
+        return Vec::new();
+    }
+
+    let base = total / parts;
+    let extra = total % parts;
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(parts);
+    for i in 0..parts {
+        let len = base + usize::from(i < extra);
+        if len == 0 {
+            continue;
+        }
+        let end = start + len;
+        out.push(start..end);
+        start = end;
+    }
+    out
 }
 
 fn resolve_gzopen() -> GzOpenFn
@@ -1538,7 +1780,7 @@ pub extern "C" fn bgzf_dopen(fd: c_int, mode: *const c_char) -> *mut GzFile
     let file = GzFile {
         mode: GzMode::Passthrough,
         passthrough_handle: Some(handle),
-        sfasta_reader: None,
+        virtual_reader: None,
         pushback: None,
     };
     Box::into_raw(Box::new(file))
@@ -1565,7 +1807,7 @@ pub extern "C" fn bgzf_read(
 
             unsafe { real_bgzf_read()(handle, buf, len) }
         }
-        GzMode::Sfasta => {
+        GzMode::Virtual => {
             let buffer =
                 unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, len) };
             gz_file.read(buffer) as libc::ssize_t
@@ -1594,7 +1836,7 @@ pub extern "C" fn bgzf_write(
 
             unsafe { real_bgzf_write()(handle, buf, len) }
         }
-        GzMode::Sfasta => -1,
+        GzMode::Virtual => -1,
     }
 }
 
@@ -1615,7 +1857,7 @@ pub extern "C" fn bgzf_close(file: *mut GzFile) -> c_int
                 unsafe { real_bgzf_close()(handle) }
             }
         }
-        GzMode::Sfasta => 0,
+        GzMode::Virtual => 0,
     }
 }
 
@@ -1673,7 +1915,7 @@ pub extern "C" fn bgzf_flush(file: *mut GzFile) -> c_int
                 unsafe { real_bgzf_flush()(handle) }
             }
         }
-        GzMode::Sfasta => 0,
+        GzMode::Virtual => 0,
     }
 }
 
@@ -1925,7 +2167,7 @@ pub extern "C" fn gzdopen(fd: c_int, mode: *const c_char) -> *mut GzFile
     let file = GzFile {
         mode: GzMode::Passthrough,
         passthrough_handle: Some(handle),
-        sfasta_reader: None,
+        virtual_reader: None,
         pushback: None,
     };
     Box::into_raw(Box::new(file))
@@ -1946,7 +2188,7 @@ pub extern "C" fn gzclose_r(file: *mut GzFile) -> c_int
                 0
             }
         }
-        GzMode::Sfasta => -1,
+        GzMode::Virtual => -1,
     }
 }
 
@@ -1965,7 +2207,7 @@ pub extern "C" fn gzclose_w(file: *mut GzFile) -> c_int
                 0
             }
         }
-        GzMode::Sfasta => -1,
+        GzMode::Virtual => -1,
     }
 }
 
@@ -2001,6 +2243,20 @@ mod tests
         assert!(should_treat_as_sfasta("sample.sfa"));
     }
 
+    #[cfg(feature = "binseq-backend")]
+    #[test]
+    fn detect_binseq_extension()
+    {
+        assert_eq!(
+            detect_virtual_format("sample.cbq"),
+            Some(VirtualFormat::Binseq)
+        );
+        assert_eq!(
+            detect_virtual_format("sample.vbq"),
+            Some(VirtualFormat::Binseq)
+        );
+    }
+
     fn mk_temp_dir() -> PathBuf
     {
         let pid = std::process::id();
@@ -2031,11 +2287,11 @@ mod tests
             let sfasta = path.with_extension("sfasta");
             fs::write(&sfasta, b"").expect("write sfasta");
             let resolved =
-                resolve_sfasta_path(path.to_str().expect("path"), "r");
+                resolve_virtual_path(path.to_str().expect("path"), "r");
             assert_eq!(resolved, sfasta.to_str().expect("path"));
             fs::write(&path, b"").expect("write compressed");
             let resolved_existing =
-                resolve_sfasta_path(path.to_str().expect("path"), "r");
+                resolve_virtual_path(path.to_str().expect("path"), "r");
             assert_eq!(resolved_existing, path.to_str().expect("path"));
             fs::remove_file(&path).ok();
             fs::remove_file(&sfasta).ok();
@@ -2052,7 +2308,7 @@ mod tests
         let sfasta = dir.join("assembly.fa.sfasta");
         fs::write(&sfasta, b"").expect("write sfasta");
 
-        let resolved = resolve_sfasta_path(gz.to_str().expect("path"), "w");
+        let resolved = resolve_virtual_path(gz.to_str().expect("path"), "w");
         assert_eq!(resolved, gz.to_str().expect("path"));
 
         fs::remove_dir_all(&dir).ok();
@@ -2065,7 +2321,7 @@ mod tests
         let gz = dir.join("assembly.fna.bgz");
         let sfasta = dir.join("assembly.fna.sfasta");
         fs::write(&sfasta, b"").expect("write sfasta");
-        let resolved = resolve_sfasta_path(gz.to_str().expect("path"), "rb");
+        let resolved = resolve_virtual_path(gz.to_str().expect("path"), "rb");
         assert_eq!(resolved, sfasta.to_str().expect("path"));
         fs::remove_dir_all(&dir).ok();
     }
@@ -2078,7 +2334,7 @@ mod tests
         let sfasta = dir.join("assembly.fasta.sfasta");
         fs::write(&bgz, b"").expect("write original bgz");
         fs::write(&sfasta, b"").expect("write sfasta");
-        let resolved = resolve_sfasta_path(bgz.to_str().expect("path"), "rb");
+        let resolved = resolve_virtual_path(bgz.to_str().expect("path"), "rb");
         assert_eq!(resolved, bgz.to_str().expect("path"));
         fs::remove_dir_all(&dir).ok();
     }
@@ -2090,8 +2346,40 @@ mod tests
         let fgz = dir.join("assembly.fgz");
         let sfasta = dir.join("assembly.sfasta");
         fs::write(&sfasta, b"").expect("write sfasta");
-        let resolved = resolve_sfasta_path(fgz.to_str().expect("path"), "rb");
+        let resolved = resolve_virtual_path(fgz.to_str().expect("path"), "rb");
         assert_eq!(resolved, sfasta.to_str().expect("path"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "binseq-backend")]
+    #[test]
+    fn resolves_missing_compressed_path_to_cbq_if_present()
+    {
+        let dir = mk_temp_dir();
+        let gz = dir.join("assembly.fa.gz");
+        let cbq = dir.join("assembly.fa.cbq");
+        fs::write(&cbq, b"").expect("write cbq");
+
+        let resolved = resolve_virtual_path(gz.to_str().expect("path"), "rb");
+        assert_eq!(resolved, cbq.to_str().expect("path"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "binseq-backend")]
+    #[test]
+    fn prefers_sfasta_over_cbq_when_both_exist()
+    {
+        let dir = mk_temp_dir();
+        let gz = dir.join("assembly.fa.gz");
+        let sfasta = dir.join("assembly.fa.sfasta");
+        let cbq = dir.join("assembly.fa.cbq");
+        fs::write(&sfasta, b"").expect("write sfasta");
+        fs::write(&cbq, b"").expect("write cbq");
+
+        let resolved = resolve_virtual_path(gz.to_str().expect("path"), "rb");
+        assert_eq!(resolved, sfasta.to_str().expect("path"));
+
         fs::remove_dir_all(&dir).ok();
     }
 

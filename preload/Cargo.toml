@@ -3,10 +3,15 @@ name = "preload"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+binseq-backend = ["dep:binseq"]
+
 [dependencies]
 libc = "0.2"
 mimalloc = "0.1.48"
 libsfasta = { path = "../libsfasta", version = "0.3.5" }
+binseq = { path = "../../binseq", optional = true, default-features = false, features = ["anyhow"] }
 
 # Unix only
 [target.'cfg(unix)'.dependencies]

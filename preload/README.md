@@ -14,12 +14,15 @@ For `.sfasta` / `.sfa` paths opened through `gzopen*`, it converts stream output
 on the fly into FASTA text so legacy consumers can process SFASTA files without code
 changes.
 
+With the optional `binseq-backend` cargo feature enabled, the same shim can also
+serve `.cbq` / `.vbq` / `.bq` BINSEQ files through the same zlib-facing path.
+
 It also supports filename substitution for common compressed FASTA suffixes:
 `.fa.gz`, `.fna.gz`, `.fasta.gz`, `.bgz`, `.fgz`, etc.  
 If a file is opened read-only and the exact filename is missing, preload will try
-`<base>.sfasta` (where `<base>` is the requested filename with only the final
-compression suffix removed). If the `.sfasta` file exists, it is opened directly.
-If the original file exists, it is always preferred.
+`<base>.sfasta` first, then `<base>.cbq` / `<base>.vbq` / `<base>.bq` when the
+`binseq-backend` feature is enabled. `<base>` is the requested filename with only
+the final compression suffix removed. If the original file exists, it is always preferred.
 
 Read-path behavior for SFASTA is supported; write support continues to passthrough
 to the system `zlib`.
@@ -28,6 +31,12 @@ to the system `zlib`.
 
 ```bash
 cargo build -p preload --release
+```
+
+Optional BINSEQ backend:
+
+```bash
+cargo build -p preload --release --features binseq-backend
 ```
 
 Shared object is emitted as:
@@ -50,6 +59,7 @@ LD_PRELOAD=$PWD/target/release/libsfasta_translator.so \
 - read of `.sfasta`/`.sfa` (and magic `sfasta` header) inputs through `libsfasta`
 - mmap and munmap are passthrough to the system `libc`
 - read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
+- optional BINSEQ substitution to `.cbq` / `.vbq` / `.bq` when built with `binseq-backend`
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
 
 ## Runtime environment
