@@ -66,10 +66,11 @@ impl BPlusPageMeta
 enum LeafSerializer<K, V>
 {
     Binary,
-    FrontCodedStringU32(
-        Box<dyn Fn(&[K], &[V]) -> io::Result<Vec<u8>> + 'static>,
-    ),
+    FrontCodedStringU32(Box<FrontCodedLeafSerializer<K, V>>),
 }
+
+type FrontCodedLeafSerializer<K, V> =
+    dyn Fn(&[K], &[V]) -> io::Result<Vec<u8>> + 'static;
 
 #[derive(Debug, Clone)]
 struct PromotedPage<K>

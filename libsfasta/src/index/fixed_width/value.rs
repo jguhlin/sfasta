@@ -43,6 +43,7 @@ impl OffsetOnly
         self.to_le_bits()
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_le_bits(&self) -> u64
     {
         u64::from_le_bytes(self.0)
@@ -114,6 +115,7 @@ impl OffsetLen12
         self.len() == 0
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_le_bits(&self) -> u64
     {
         u64::from_le_bytes(self.0)

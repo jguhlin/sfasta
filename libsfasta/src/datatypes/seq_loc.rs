@@ -202,6 +202,7 @@ impl SeqLoc
 
     /// Replaces the current locator layout with the provided stream
     /// slices.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_locs(
         &mut self,
         ids: &[Loc],

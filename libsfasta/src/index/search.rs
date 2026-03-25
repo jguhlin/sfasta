@@ -263,7 +263,7 @@ impl SearchFrame<Vec<u8>, u32>
             ));
         }
 
-        let mut decoder = FrontCodedStringU32PageDecoder::new(&bytes[1..])
+        let decoder = FrontCodedStringU32PageDecoder::new(&bytes[1..])
             .map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData, err.to_string())
             })?;
@@ -271,7 +271,7 @@ impl SearchFrame<Vec<u8>, u32>
         let mut keys = Vec::new();
         let mut values = Vec::new();
 
-        while let Some(item) = decoder.next() {
+        for item in decoder {
             let (key, value) = item.map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData, err.to_string())
             })?;

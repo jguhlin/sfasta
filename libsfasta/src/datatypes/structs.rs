@@ -16,6 +16,13 @@ impl<T: Read + Seek> ReadAndSeekAndSend for T {}
 pub trait WriteAndSeek: Write + Seek {}
 impl<T: Write + Seek + Any> WriteAndSeek for T {}
 
+type SequenceParts = (
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
 /// Internal object-safety shim used where `Any` is required.
 pub trait T: Any {}
 impl T for dyn WriteAndSeek {}
@@ -63,14 +70,7 @@ pub struct Sequence
 impl Sequence
 {
     /// Splits the record into `(id, header, sequence, scores)`.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-    )
+    pub fn into_parts(self) -> SequenceParts
     {
         (self.id, self.header, self.sequence, self.scores)
     }

@@ -19,6 +19,13 @@ use rand_chacha::ChaCha20Rng;
 
 use crate::datatypes::*;
 
+type OrdinalSliceResult =
+    Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>;
+type IndexedBytesResult = Result<Vec<(usize, Option<Vec<u8>>)>, String>;
+type IndexedSequenceResult = Result<Vec<(usize, Option<Sequence>)>, String>;
+type IndexedKmerGroupResult =
+    Result<Vec<(usize, Vec<Option<Vec<u8>>>)>, String>;
+
 #[derive(Debug, Clone)]
 enum IdIndexStorage
 {
@@ -3362,7 +3369,7 @@ impl<'sfa> SfastaParser<'sfa>
         min_len: u32,
         seed: u64,
         threads: usize,
-    ) -> Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>
+    ) -> OrdinalSliceResult
     where
         P: AsRef<std::path::Path>,
     {
@@ -3403,7 +3410,7 @@ impl<'sfa> SfastaParser<'sfa>
         window_len: u32,
         seed: u64,
         threads: usize,
-    ) -> Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>
+    ) -> OrdinalSliceResult
     where
         P: AsRef<std::path::Path>,
     {
@@ -3649,7 +3656,7 @@ fn sfasta_id_worker_lookup(
     filename: String,
     ids: Vec<(usize, String)>,
     async_mode: bool,
-) -> Result<Vec<(usize, Option<Sequence>)>, String>
+) -> IndexedSequenceResult
 {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -3734,7 +3741,7 @@ fn sfasta_id_worker_lookup_bytes(
     filename: String,
     ids: Vec<(usize, String)>,
     async_mode: bool,
-) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
+) -> IndexedBytesResult
 {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -3818,7 +3825,7 @@ fn sfasta_id_worker_lookup_bytes(
 fn sfasta_ordinal_slice_worker(
     filename: String,
     mut requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
-) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
+) -> IndexedBytesResult
 {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -3939,7 +3946,7 @@ fn sfasta_id_slice_worker(
     filename: String,
     requests: Vec<(usize, (String, u32, u32))>,
     async_mode: bool,
-) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
+) -> IndexedBytesResult
 {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -4047,7 +4054,7 @@ fn sfasta_id_slice_worker(
 fn sfasta_ordinal_kmer_group_worker(
     filename: String,
     requests: Vec<(usize, OrdinalKmerGroupRequest)>,
-) -> Result<Vec<(usize, Vec<Option<Vec<u8>>>)>, String>
+) -> IndexedKmerGroupResult
 {
     if requests.is_empty() {
         return Ok(Vec::new());

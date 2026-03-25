@@ -1076,6 +1076,7 @@ fn log_sfasta_stats_debug(path: &Path)
 }
 
 // NOTE: Subsequence support
+#[allow(clippy::too_many_arguments)]
 fn faidx(
     input: &str,
     ids: &Vec<String>,
@@ -1399,6 +1400,7 @@ fn list(input: &str, strict: bool) -> CliResult
 // NOTE: Set metadata
 // NOTE: Set masking option
 // NOTE: Set block sizes, index compression type, etc...
+#[allow(clippy::too_many_arguments)]
 fn convert(
     fasta_filename: &str,
     threads: usize,

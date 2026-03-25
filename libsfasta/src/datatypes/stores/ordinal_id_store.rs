@@ -16,6 +16,9 @@ const PAGE_HEADER_BYTES: usize = 16;
 const DEFAULT_PAGE_TARGET_RECORDS: usize = 256;
 const DEFAULT_RESTART_INTERVAL: usize = 16;
 
+type DecodedOrdinalIdPage<'a> = (u32, &'a [u8], &'a [(u32, u32)]);
+type DecodedOrdinalIdPageOwned = (Vec<u8>, Vec<(u32, u32)>);
+
 #[derive(Debug, Clone)]
 struct OrdinalIdPageMeta
 {
@@ -352,7 +355,7 @@ impl OrdinalIdStore
         &mut self,
         input: &mut R,
         ordinal: u32,
-    ) -> Result<(u32, &[u8], &[(u32, u32)]), &'static str>
+    ) -> Result<DecodedOrdinalIdPage<'_>, &'static str>
     where
         R: Read + Seek,
     {
@@ -529,7 +532,7 @@ fn encode_page(
 fn decode_page(
     page_bytes: &[u8],
     compression: &CompressionConfig,
-) -> Result<(Vec<u8>, Vec<(u32, u32)>), &'static str>
+) -> Result<DecodedOrdinalIdPageOwned, &'static str>
 {
     if page_bytes.len() < 4 {
         return Err("ordinal id page too small");

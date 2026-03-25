@@ -21,6 +21,16 @@ use std::{
 use crate::{datatypes::*, formats::*, libcompression::*};
 use std::cmp::Reverse;
 
+type ProcessOutput = (
+    SeqLocsStoreBuilder,
+    Option<NonZeroU64>,
+    Option<NonZeroU64>,
+    Option<NonZeroU64>,
+    Option<NonZeroU64>,
+    Option<NonZeroU64>,
+    IdIndexBuildInput,
+);
+
 /// Main conversion entry point for building `.sfasta` files from
 /// FASTA/FASTQ input.
 ///
@@ -1203,15 +1213,7 @@ impl Converter
         in_buf: &mut R,
         out_fh: Arc<Mutex<Box<W>>>,
         block_size: u32,
-    ) -> (
-        SeqLocsStoreBuilder,
-        Option<NonZeroU64>,
-        Option<NonZeroU64>,
-        Option<NonZeroU64>,
-        Option<NonZeroU64>,
-        Option<NonZeroU64>,
-        IdIndexBuildInput,
-    )
+    ) -> ProcessOutput
     where
         W: WriteAndSeek + 'convert + Send + Sync + 'static,
         R: Read + Send + 'convert,
