@@ -624,7 +624,7 @@ impl BytesBlockStore
 
     fn read_block_uncached_into_vec<R>(
         &mut self,
-        mut in_buf: &mut R,
+        in_buf: &mut R,
         block: u32,
         buffer: &mut Vec<u8>,
     ) where
@@ -634,7 +634,7 @@ impl BytesBlockStore
             self.block_locations.lookup(block as u64).unwrap().offset();
 
         in_buf.seek(SeekFrom::Start(block_location)).unwrap();
-        let compressed_len = read_u32_le(&mut in_buf).unwrap() as usize;
+        let compressed_len = read_u32_le(in_buf).unwrap() as usize;
         self.compressed_scratch.resize(compressed_len, 0);
         in_buf
             .read_exact(&mut self.compressed_scratch[..compressed_len])
@@ -750,14 +750,14 @@ impl BytesBlockStore
 
     /// Loads a `BytesBlockStore` from a seekable reader.
     pub fn from_buffer<R>(
-        mut in_buf: &mut R,
+        in_buf: &mut R,
         starting_pos: u64,
     ) -> Result<Self, String>
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
         Self::from_buffer_with_compression_config::<R>(
-            &mut in_buf,
+            in_buf,
             starting_pos,
             None,
         )

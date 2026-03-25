@@ -1050,7 +1050,7 @@ impl Converter
         // requirements
 
         sfasta.parameters.as_mut().unwrap().block_size =
-            self.compression_profile.block_size as u32;
+            self.compression_profile.block_size;
 
         // Set dummy values for the directory
         sfasta.directory.dummy();

@@ -1204,11 +1204,11 @@ impl IdIndex
     }
 
     #[inline]
-    fn page_meta_by_id<'a>(
-        pages: &'a [IdIndexPageIndex],
+    fn page_meta_by_id(
+        pages: &[IdIndexPageIndex],
         page_ids_contiguous: bool,
         page_id: u64,
-    ) -> Option<&'a IdIndexPageIndex>
+    ) -> Option<&IdIndexPageIndex>
     {
         if page_ids_contiguous {
             let idx = usize::try_from(page_id).ok()?;

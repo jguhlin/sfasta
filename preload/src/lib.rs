@@ -139,7 +139,7 @@ struct PrefetchedRecord
 
 enum ReaderBackend
 {
-    DirectSfasta(Sfasta<'static>),
+    DirectSfasta(Box<Sfasta<'static>>),
     Parallel
     {
         next_fetch_index: usize,
@@ -744,7 +744,7 @@ impl GzFile
                         *errnum = 0;
                     }
                 }
-                b"\0".as_ptr().cast()
+                c"".as_ptr()
             }
         }
     }
@@ -1216,7 +1216,7 @@ fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
     let mut sfasta = SfastaParser::open_from_buffer(reader)
         .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
     let total = sfasta.len();
-    Ok((ReaderBackend::DirectSfasta(sfasta), total))
+    Ok((ReaderBackend::DirectSfasta(Box::new(sfasta)), total))
 }
 
 #[cfg(feature = "binseq-backend")]
@@ -1796,35 +1796,33 @@ fn resolve_munmap() -> Option<MUnmapFn>
 fn resolve_fopen() -> Option<FOpenFn>
 {
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_NEXT, b"fopen\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"fopen".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
-        Some(std::mem::transmute(sym))
+        Some(std::mem::transmute::<*mut libc::c_void, FOpenFn>(sym))
     }
 }
 
 fn resolve_fopen64() -> Option<FOpenFn>
 {
     unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"fopen64\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"fopen64".as_ptr() as *const _);
         if sym.is_null() {
             return resolve_fopen();
         }
-        Some(std::mem::transmute(sym))
+        Some(std::mem::transmute::<*mut libc::c_void, FOpenFn>(sym))
     }
 }
 
 fn resolve_access() -> Option<AccessFn>
 {
     unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"access\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"access".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
-        Some(std::mem::transmute(sym))
+        Some(std::mem::transmute::<*mut libc::c_void, AccessFn>(sym))
     }
 }
 
@@ -1832,11 +1830,11 @@ fn resolve_faccessat() -> Option<FAccessAtFn>
 {
     unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"faccessat\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"faccessat".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
-        Some(std::mem::transmute(sym))
+        Some(std::mem::transmute::<*mut libc::c_void, FAccessAtFn>(sym))
     }
 }
 
@@ -1844,16 +1842,20 @@ fn resolve_newfstatat() -> Option<NewFStatAtFn>
 {
     unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"newfstatat\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"newfstatat".as_ptr() as *const _);
         if !sym.is_null() {
-            return Some(std::mem::transmute(sym));
+            return Some(
+                std::mem::transmute::<*mut libc::c_void, NewFStatAtFn>(sym),
+            );
         }
         let fallback =
-            libc::dlsym(libc::RTLD_NEXT, b"fstatat\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"fstatat".as_ptr() as *const _);
         if fallback.is_null() {
             return None;
         }
-        Some(std::mem::transmute(fallback))
+        Some(std::mem::transmute::<*mut libc::c_void, NewFStatAtFn>(
+            fallback,
+        ))
     }
 }
 
