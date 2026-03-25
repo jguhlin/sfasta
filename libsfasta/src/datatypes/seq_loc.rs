@@ -441,7 +441,7 @@ impl SeqLoc
                 let end = range.end.saturating_sub(split.start);
                 new_locs.push(locs[i].slice(start..end));
                 break; // We are done if it contains the entire
-            // range...
+                       // range...
             } else if split.contains(&range.start) {
                 // Loc contains the start of the range...
                 // For example, Loc is 1500..2000 (length 500 in this Loc) and
@@ -459,7 +459,7 @@ impl SeqLoc
                 let end = range.end.saturating_sub(split.start);
                 new_locs.push(locs[i].slice(start..end));
                 break; // We are done if it contains the end of the
-            // range...
+                       // range...
             } else if split.start > range.start && split.end < range.end {
                 // Loc contains the entire range...
                 // For example, Loc is 1500..2000 (length 500 in the Loc) and
@@ -528,7 +528,7 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
 
 #[inline]
 fn decode_u16_prefix(bytes: &[u8], offset: usize)
--> Result<usize, &'static str>
+    -> Result<usize, &'static str>
 {
     let end = offset
         .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)
@@ -1495,57 +1495,103 @@ impl SeqLocsStore
         if self.preloaded {
             return Ok(self.preloaded_data.get(loc as usize).cloned());
         }
-        let page_index = self.pages.partition_point(|page| {
-            page.first_ordinal.saturating_add(page.record_count) <= loc
-        });
-        let Some(page) = self.pages.get(page_index) else {
+        let Some(page_index) = self.page_index_for_ordinal(loc) else {
             return Ok(None);
         };
-        let start = page.first_ordinal;
-        let end = start.saturating_add(page.record_count);
-        if loc < start || loc >= end {
-            return Ok(None);
-        }
-
+        let page = &self.pages[page_index];
         let idx = usize::try_from(loc.saturating_sub(page.first_ordinal))
             .map_err(|_| "SeqLoc page index overflow")?;
+        self.ensure_page_cached(in_buf, page_index)?;
 
-        if self.cached_page_index != Some(page_index) {
-            let mut data = vec![0u8; page.page_len as usize];
-
-            let data_offset = self.page_data_start + page.page_offset;
-            in_buf
-                .seek(SeekFrom::Start(data_offset))
-                .map_err(|_| "Unable to seek seqloc payload")?;
-
-            in_buf
-                .read_exact(&mut data)
-                .map_err(|_| "Unable to read seqloc payload")?;
-
-            self.cached_page_records =
-                decode_seqloc_page_all(&data, &self.compression)
-                    .map_err(|_| "Unable to decode seqloc page")?;
-            self.cached_page_index = Some(page_index);
-        }
-
-        let mut seqloc = self
+        let seqloc = self
             .cached_page_records
             .get(idx)
             .cloned()
             .ok_or("Unable to decode seqloc page")?;
-        if let Some(layout_id) = seqloc.fixed_layout_id {
-            let layout = self
-                .fixed_layouts
-                .get(layout_id as usize)
-                .ok_or("Invalid fixed layout id")?;
-            seqloc.resolve_fixed_layout(
-                layout_id,
-                seqloc.fixed_record_index,
-                layout,
-            );
-        }
 
         Ok(Some(seqloc))
+    }
+
+    fn page_index_for_ordinal(&self, loc: u32) -> Option<usize>
+    {
+        let page_index = self.pages.partition_point(|page| {
+            page.first_ordinal.saturating_add(page.record_count) <= loc
+        });
+        let page = self.pages.get(page_index)?;
+        let start = page.first_ordinal;
+        let end = start.saturating_add(page.record_count);
+        if loc < start || loc >= end {
+            return None;
+        }
+        Some(page_index)
+    }
+
+    fn ensure_page_cached<R>(
+        &mut self,
+        in_buf: &mut R,
+        page_index: usize,
+    ) -> Result<(), &'static str>
+    where
+        R: Read + Seek,
+    {
+        if self.cached_page_index == Some(page_index) {
+            return Ok(());
+        }
+
+        let page = self
+            .pages
+            .get(page_index)
+            .ok_or("Unable to decode seqloc page")?;
+        let mut data = vec![0u8; page.page_len as usize];
+
+        let data_offset = self.page_data_start + page.page_offset;
+        in_buf
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|_| "Unable to seek seqloc payload")?;
+
+        in_buf
+            .read_exact(&mut data)
+            .map_err(|_| "Unable to read seqloc payload")?;
+
+        self.cached_page_records =
+            decode_seqloc_page_all(&data, &self.compression)
+                .map_err(|_| "Unable to decode seqloc page")?;
+        for seqloc in &mut self.cached_page_records {
+            if let Some(layout_id) = seqloc.fixed_layout_id {
+                let layout = self
+                    .fixed_layouts
+                    .get(layout_id as usize)
+                    .ok_or("Invalid fixed layout id")?;
+                seqloc.resolve_fixed_layout(
+                    layout_id,
+                    seqloc.fixed_record_index,
+                    layout,
+                );
+            }
+        }
+        self.cached_page_index = Some(page_index);
+        Ok(())
+    }
+
+    pub fn page_records_from_ordinal<R>(
+        &mut self,
+        in_buf: &mut R,
+        loc: u32,
+    ) -> Result<Option<(u32, &[SeqLoc])>, &'static str>
+    where
+        R: Read + Seek,
+    {
+        if self.preloaded {
+            return Ok(Some((loc, &self.preloaded_data[loc as usize..])));
+        }
+        let Some(page_index) = self.page_index_for_ordinal(loc) else {
+            return Ok(None);
+        };
+        self.ensure_page_cached(in_buf, page_index)?;
+        Ok(Some((
+            self.pages[page_index].first_ordinal,
+            &self.cached_page_records,
+        )))
     }
 
     pub fn payload_len_bytes(&self) -> u64
