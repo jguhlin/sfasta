@@ -1409,8 +1409,7 @@ fn resolve_gzopen() -> Option<GzOpenFn>
 {
     static SYMBOL: OnceLock<Option<GzOpenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzopen\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzopen".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1422,8 +1421,7 @@ fn resolve_gzread() -> Option<GzReadFn>
 {
     static SYMBOL: OnceLock<Option<GzReadFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzread\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzread".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1435,8 +1433,7 @@ fn resolve_gzwrite() -> Option<GzWriteFn>
 {
     static SYMBOL: OnceLock<Option<GzWriteFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzwrite\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzwrite".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1448,8 +1445,7 @@ fn resolve_gzclose() -> Option<GzCloseFn>
 {
     static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzclose\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzclose".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1461,8 +1457,7 @@ fn resolve_gzseek() -> Option<GzSeekFn>
 {
     static SYMBOL: OnceLock<Option<GzSeekFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzseek\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzseek".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1474,8 +1469,7 @@ fn resolve_gztell() -> Option<GzTellFn>
 {
     static SYMBOL: OnceLock<Option<GzTellFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gztell\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gztell".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1488,7 +1482,7 @@ fn resolve_gzrewind() -> Option<GzRewindFn>
     static SYMBOL: OnceLock<Option<GzRewindFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzrewind\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzrewind".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1501,7 +1495,7 @@ fn resolve_gzoffset() -> Option<GzOffsetFn>
     static SYMBOL: OnceLock<Option<GzOffsetFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzoffset\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzoffset".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1513,8 +1507,7 @@ fn resolve_gzdopen() -> Option<GzDopenFn>
 {
     static SYMBOL: OnceLock<Option<GzDopenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzdopen\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzdopen".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1527,7 +1520,7 @@ fn resolve_gzclose_r() -> Option<GzCloseFn>
     static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzclose_r\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzclose_r".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1540,7 +1533,7 @@ fn resolve_gzclose_w() -> Option<GzCloseFn>
     static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzclose_w\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzclose_w".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1552,8 +1545,7 @@ fn resolve_gzgets() -> Option<GzGetsFn>
 {
     static SYMBOL: OnceLock<Option<GzGetsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzgets\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzgets".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1565,8 +1557,7 @@ fn resolve_gzputc() -> Option<GzPutCFn>
 {
     static SYMBOL: OnceLock<Option<GzPutCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzputc\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzputc".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1578,8 +1569,7 @@ fn resolve_gzgetc() -> Option<GzGetCFn>
 {
     static SYMBOL: OnceLock<Option<GzGetCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzgetc\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzgetc".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1592,7 +1582,7 @@ fn resolve_gzungetc() -> Option<GzUngetCFn>
     static SYMBOL: OnceLock<Option<GzUngetCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzungetc\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzungetc".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1604,7 +1594,7 @@ fn resolve_gzeof() -> Option<GzEOF>
 {
     static SYMBOL: OnceLock<Option<GzEOF>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(libc::RTLD_NEXT, b"gzeof\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzeof".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1616,8 +1606,7 @@ fn resolve_gzputs() -> Option<GzPutsFn>
 {
     static SYMBOL: OnceLock<Option<GzPutsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzputs\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzputs".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1629,8 +1618,7 @@ fn resolve_gzerror() -> Option<GzErrorFn>
 {
     static SYMBOL: OnceLock<Option<GzErrorFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzerror\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"gzerror".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1643,7 +1631,7 @@ fn resolve_gzclearerr() -> Option<GzClearErrFn>
     static SYMBOL: OnceLock<Option<GzClearErrFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzclearerr\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzclearerr".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1656,7 +1644,7 @@ fn resolve_bgzf_dopen() -> Option<BgzfDopenFn>
     static SYMBOL: OnceLock<Option<BgzfDopenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_dopen\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_dopen".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1669,7 +1657,7 @@ fn resolve_bgzf_read() -> Option<BgzfReadFn>
     static SYMBOL: OnceLock<Option<BgzfReadFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_read\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_read".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1682,7 +1670,7 @@ fn resolve_bgzf_write() -> Option<BgzfWriteFn>
     static SYMBOL: OnceLock<Option<BgzfWriteFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_write\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_write".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1695,7 +1683,7 @@ fn resolve_bgzf_close() -> Option<BgzfCloseFn>
     static SYMBOL: OnceLock<Option<BgzfCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_close\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_close".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1708,7 +1696,7 @@ fn resolve_bgzf_seek() -> Option<BgzfSeekFn>
     static SYMBOL: OnceLock<Option<BgzfSeekFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_seek\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_seek".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1721,7 +1709,7 @@ fn resolve_bgzf_tell() -> Option<BgzfTellFn>
     static SYMBOL: OnceLock<Option<BgzfTellFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_tell\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_tell".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1734,7 +1722,7 @@ fn resolve_bgzf_flush() -> Option<BgzfFlushFn>
     static SYMBOL: OnceLock<Option<BgzfFlushFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"bgzf_flush\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"bgzf_flush".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1747,7 +1735,7 @@ fn resolve_gzbuffer() -> Option<GzBufferFn>
     static SYMBOL: OnceLock<Option<GzBufferFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzbuffer\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzbuffer".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1760,7 +1748,7 @@ fn resolve_gzsetparams() -> Option<GzSetParamsFn>
     static SYMBOL: OnceLock<Option<GzSetParamsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"gzsetparams\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"gzsetparams".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1772,7 +1760,7 @@ fn resolve_mmap() -> Option<MMapFn>
 {
     static SYMBOL: OnceLock<Option<MMapFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym = libc::dlsym(libc::RTLD_NEXT, b"mmap\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"mmap".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1784,8 +1772,7 @@ fn resolve_munmap() -> Option<MUnmapFn>
 {
     static SYMBOL: OnceLock<Option<MUnmapFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
-        let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"munmap\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_NEXT, c"munmap".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1864,7 +1851,7 @@ fn resolve_uncompress() -> Option<UncompressFn>
     static SYMBOL: OnceLock<Option<UncompressFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"uncompress\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"uncompress".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
@@ -1877,7 +1864,7 @@ fn resolve_zlib_version() -> Option<ZlibVersionFn>
     static SYMBOL: OnceLock<Option<ZlibVersionFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
-            libc::dlsym(libc::RTLD_NEXT, b"zlibVersion\0".as_ptr() as *const _);
+            libc::dlsym(libc::RTLD_NEXT, c"zlibVersion".as_ptr() as *const _);
         if sym.is_null() {
             return None;
         }
