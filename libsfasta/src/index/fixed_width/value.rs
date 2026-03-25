@@ -1,13 +1,13 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(packed)]
+#[repr(C, packed)]
 pub struct OffsetOnly([u8; 8]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(packed)]
+#[repr(C, packed)]
 pub struct OffsetLen12([u8; 8]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(packed)]
+#[repr(C, packed)]
 pub struct OffsetLen24([u8; 12]);
 
 /// Fixed-width values that can be serialized to a stable
@@ -180,7 +180,7 @@ impl FixedWidthValue for OffsetLen24
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(packed)]
+#[repr(C, packed)]
 pub struct BlockLocator([u8; 12]);
 
 impl BlockLocator
@@ -250,12 +250,12 @@ mod tests
     #[test]
     fn offset_len12_round_trip()
     {
-        let value = OffsetLen12::new(0x1234_56, 0xabc);
+        let value = OffsetLen12::new(0x0012_3456, 0xabc);
         let mut bytes = vec![0u8; OffsetLen12::BYTE_LEN];
         value.write_to_le(&mut bytes);
         let round_trip = OffsetLen12::read_from_le(&bytes);
         assert_eq!(value, round_trip);
-        assert_eq!(value.offset(), 0x1234_56);
+        assert_eq!(value.offset(), 0x0012_3456);
         assert_eq!(value.len(), 0xabc);
         assert_eq!(value.to_raw(), round_trip.to_raw());
     }

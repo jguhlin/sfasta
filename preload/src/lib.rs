@@ -408,7 +408,11 @@ impl GzFile
 
     fn fallback_passthrough(path: *const c_char, mode: *const c_char) -> Self
     {
-        let fallback = unsafe { real_gzopen()(path, mode) };
+        let fallback = unsafe {
+            real_gzopen()
+                .map(|gzopen| gzopen(path, mode))
+                .unwrap_or(core::ptr::null_mut())
+        };
         GzFile {
             mode: GzMode::Passthrough,
             passthrough_handle: Some(fallback),
@@ -420,20 +424,18 @@ impl GzFile
     fn read_impl_pass_through(&mut self, buf: &mut [u8]) -> io::Result<usize>
     {
         let handle = self.passthrough_handle.unwrap_or(core::ptr::null_mut());
+        let read_len = c_uint::try_from(buf.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "buffer too large")
+        })?;
         let n = if buf.is_empty() {
             0
         } else {
             unsafe {
-                real_gzread()(
-                    handle,
-                    buf.as_mut_ptr() as *mut _,
-                    c_uint::try_from(buf.len()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "buffer too large",
-                        )
-                    })?,
-                )
+                real_gzread()
+                    .map(|gzread| {
+                        gzread(handle, buf.as_mut_ptr() as *mut _, read_len)
+                    })
+                    .unwrap_or(-1)
             }
         };
 
@@ -479,11 +481,16 @@ impl GzFile
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
                 unsafe {
-                    real_gzwrite()(
-                        handle,
-                        buf.as_ptr() as *const c_void,
-                        c_uint::try_from(buf.len()).unwrap_or(c_uint::MAX),
-                    )
+                    real_gzwrite()
+                        .map(|gzwrite| {
+                            gzwrite(
+                                handle,
+                                buf.as_ptr() as *const c_void,
+                                c_uint::try_from(buf.len())
+                                    .unwrap_or(c_uint::MAX),
+                            )
+                        })
+                        .unwrap_or(-1)
                 }
             }
             GzMode::Virtual => {
@@ -503,7 +510,11 @@ impl GzFile
                 if handle.is_null() {
                     0
                 } else {
-                    unsafe { real_gzclose()(handle) }
+                    unsafe {
+                        real_gzclose()
+                            .map(|gzclose| gzclose(handle))
+                            .unwrap_or(-1)
+                    }
                 }
             }
             GzMode::Virtual => 0,
@@ -516,7 +527,11 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzseek()(handle, offset, whence) }
+                unsafe {
+                    real_gzseek()
+                        .map(|gzseek| gzseek(handle, offset, whence))
+                        .unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -528,7 +543,9 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gztell()(handle) }
+                unsafe {
+                    real_gztell().map(|gztell| gztell(handle)).unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -540,7 +557,11 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzrewind()(handle) }
+                unsafe {
+                    real_gzrewind()
+                        .map(|gzrewind| gzrewind(handle))
+                        .unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -561,7 +582,11 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzgets()(handle, buf, len) }
+                unsafe {
+                    real_gzgets()
+                        .map(|gzgets| gzgets(handle, buf, len))
+                        .unwrap_or(core::ptr::null_mut())
+                }
             }
             GzMode::Virtual => {
                 if max_len == 0 {
@@ -603,7 +628,9 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzputc()(handle, c) }
+                unsafe {
+                    real_gzputc().map(|gzputc| gzputc(handle, c)).unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -615,7 +642,9 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzputs()(handle, s) }
+                unsafe {
+                    real_gzputs().map(|gzputs| gzputs(handle, s)).unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -627,7 +656,9 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzgetc()(handle) }
+                unsafe {
+                    real_gzgetc().map(|gzgetc| gzgetc(handle)).unwrap_or(-1)
+                }
             }
             GzMode::Virtual => match self.read_one() {
                 Ok(Some(v)) => c_int::from(v),
@@ -643,7 +674,11 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzungetc()(c, handle) }
+                unsafe {
+                    real_gzungetc()
+                        .map(|gzungetc| gzungetc(c, handle))
+                        .unwrap_or(-1)
+                }
             }
             GzMode::Virtual => {
                 let byte = u8::try_from(c).unwrap_or_default();
@@ -658,7 +693,9 @@ impl GzFile
         match self.mode {
             GzMode::Passthrough => {
                 if let Some(handle) = self.passthrough_handle {
-                    unsafe { real_gzeof()(handle) }
+                    unsafe {
+                        real_gzeof().map(|gzeof| gzeof(handle)).unwrap_or(1)
+                    }
                 } else {
                     1
                 }
@@ -685,7 +722,16 @@ impl GzFile
         match self.mode {
             GzMode::Passthrough => {
                 if let Some(handle) = self.passthrough_handle {
-                    unsafe { real_gzerror()(handle, errnum) }
+                    unsafe {
+                        real_gzerror()
+                            .map(|gzerror| gzerror(handle, errnum))
+                            .unwrap_or_else(|| {
+                                if !errnum.is_null() {
+                                    *errnum = libc::EINVAL;
+                                }
+                                core::ptr::null()
+                            })
+                    }
                 } else {
                     core::ptr::null()
                 }
@@ -704,7 +750,11 @@ impl GzFile
     pub fn clear_err(&mut self)
     {
         if let Some(handle) = self.passthrough_handle {
-            unsafe { real_gzclearerr()(handle) };
+            unsafe {
+                if let Some(gzclearerr) = real_gzclearerr() {
+                    gzclearerr(handle);
+                }
+            };
         }
     }
 
@@ -714,7 +764,11 @@ impl GzFile
             GzMode::Passthrough => {
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzsetparams()(handle, level, strategy) }
+                unsafe {
+                    real_gzsetparams()
+                        .map(|gzsetparams| gzsetparams(handle, level, strategy))
+                        .unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -730,7 +784,11 @@ impl GzFile
                 };
                 let handle =
                     self.passthrough_handle.unwrap_or(core::ptr::null_mut());
-                unsafe { real_gzbuffer()(handle, size) }
+                unsafe {
+                    real_gzbuffer()
+                        .map(|gzbuffer| gzbuffer(handle, size))
+                        .unwrap_or(-1)
+                }
             }
             GzMode::Virtual => -1,
         }
@@ -741,7 +799,11 @@ impl GzFile
         match self.mode {
             GzMode::Passthrough => {
                 if let Some(handle) = self.passthrough_handle {
-                    unsafe { real_gzoffset()(handle) }
+                    unsafe {
+                        real_gzoffset()
+                            .map(|gzoffset| gzoffset(handle))
+                            .unwrap_or(-1)
+                    }
                 } else {
                     -1
                 }
@@ -1341,314 +1403,314 @@ fn split_ranges(total: usize, parts: usize) -> Vec<std::ops::Range<usize>>
     out
 }
 
-fn resolve_gzopen() -> GzOpenFn
+fn resolve_gzopen() -> Option<GzOpenFn>
 {
-    static SYMBOL: OnceLock<GzOpenFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzOpenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzopen\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzopen");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzOpenFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzOpenFn>(sym))
     })
 }
 
-fn resolve_gzread() -> GzReadFn
+fn resolve_gzread() -> Option<GzReadFn>
 {
-    static SYMBOL: OnceLock<GzReadFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzReadFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzread\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzread");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzReadFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzReadFn>(sym))
     })
 }
 
-fn resolve_gzwrite() -> GzWriteFn
+fn resolve_gzwrite() -> Option<GzWriteFn>
 {
-    static SYMBOL: OnceLock<GzWriteFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzWriteFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzwrite\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzwrite");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzWriteFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzWriteFn>(sym))
     })
 }
 
-fn resolve_gzclose() -> GzCloseFn
+fn resolve_gzclose() -> Option<GzCloseFn>
 {
-    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzclose\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzclose");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzCloseFn>(sym))
     })
 }
 
-fn resolve_gzseek() -> GzSeekFn
+fn resolve_gzseek() -> Option<GzSeekFn>
 {
-    static SYMBOL: OnceLock<GzSeekFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzSeekFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzseek\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzseek");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzSeekFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzSeekFn>(sym))
     })
 }
 
-fn resolve_gztell() -> GzTellFn
+fn resolve_gztell() -> Option<GzTellFn>
 {
-    static SYMBOL: OnceLock<GzTellFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzTellFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gztell\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gztell");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzTellFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzTellFn>(sym))
     })
 }
 
-fn resolve_gzrewind() -> GzRewindFn
+fn resolve_gzrewind() -> Option<GzRewindFn>
 {
-    static SYMBOL: OnceLock<GzRewindFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzRewindFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzrewind\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzrewind");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzRewindFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzRewindFn>(sym))
     })
 }
 
-fn resolve_gzoffset() -> GzOffsetFn
+fn resolve_gzoffset() -> Option<GzOffsetFn>
 {
-    static SYMBOL: OnceLock<GzOffsetFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzOffsetFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzoffset\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzoffset");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzOffsetFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzOffsetFn>(sym))
     })
 }
 
-fn resolve_gzdopen() -> GzDopenFn
+fn resolve_gzdopen() -> Option<GzDopenFn>
 {
-    static SYMBOL: OnceLock<GzDopenFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzDopenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzdopen\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzdopen");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzDopenFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzDopenFn>(sym))
     })
 }
 
-fn resolve_gzclose_r() -> GzCloseFn
+fn resolve_gzclose_r() -> Option<GzCloseFn>
 {
-    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzclose_r\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzclose_r");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzCloseFn>(sym))
     })
 }
 
-fn resolve_gzclose_w() -> GzCloseFn
+fn resolve_gzclose_w() -> Option<GzCloseFn>
 {
-    static SYMBOL: OnceLock<GzCloseFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzclose_w\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzclose_w");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzCloseFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzCloseFn>(sym))
     })
 }
 
-fn resolve_gzgets() -> GzGetsFn
+fn resolve_gzgets() -> Option<GzGetsFn>
 {
-    static SYMBOL: OnceLock<GzGetsFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzGetsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzgets\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzgets");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzGetsFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzGetsFn>(sym))
     })
 }
 
-fn resolve_gzputc() -> GzPutCFn
+fn resolve_gzputc() -> Option<GzPutCFn>
 {
-    static SYMBOL: OnceLock<GzPutCFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzPutCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzputc\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzputc");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzPutCFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzPutCFn>(sym))
     })
 }
 
-fn resolve_gzgetc() -> GzGetCFn
+fn resolve_gzgetc() -> Option<GzGetCFn>
 {
-    static SYMBOL: OnceLock<GzGetCFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzGetCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzgetc\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzgetc");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzGetCFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzGetCFn>(sym))
     })
 }
 
-fn resolve_gzungetc() -> GzUngetCFn
+fn resolve_gzungetc() -> Option<GzUngetCFn>
 {
-    static SYMBOL: OnceLock<GzUngetCFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzUngetCFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzungetc\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzungetc");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzUngetCFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzUngetCFn>(sym))
     })
 }
 
-fn resolve_gzeof() -> GzEOF
+fn resolve_gzeof() -> Option<GzEOF>
 {
-    static SYMBOL: OnceLock<GzEOF> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzEOF>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym = libc::dlsym(libc::RTLD_NEXT, b"gzeof\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzeof");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzEOF>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzEOF>(sym))
     })
 }
 
-fn resolve_gzputs() -> GzPutsFn
+fn resolve_gzputs() -> Option<GzPutsFn>
 {
-    static SYMBOL: OnceLock<GzPutsFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzPutsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzputs\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzputs");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzPutsFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzPutsFn>(sym))
     })
 }
 
-fn resolve_gzerror() -> GzErrorFn
+fn resolve_gzerror() -> Option<GzErrorFn>
 {
-    static SYMBOL: OnceLock<GzErrorFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzErrorFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzerror\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzerror");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzErrorFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzErrorFn>(sym))
     })
 }
 
-fn resolve_gzclearerr() -> GzClearErrFn
+fn resolve_gzclearerr() -> Option<GzClearErrFn>
 {
-    static SYMBOL: OnceLock<GzClearErrFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzClearErrFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzclearerr\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzclearerr");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzClearErrFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzClearErrFn>(sym))
     })
 }
 
-fn resolve_bgzf_dopen() -> BgzfDopenFn
+fn resolve_bgzf_dopen() -> Option<BgzfDopenFn>
 {
-    static SYMBOL: OnceLock<BgzfDopenFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfDopenFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_dopen\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_dopen");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfDopenFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfDopenFn>(sym))
     })
 }
 
-fn resolve_bgzf_read() -> BgzfReadFn
+fn resolve_bgzf_read() -> Option<BgzfReadFn>
 {
-    static SYMBOL: OnceLock<BgzfReadFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfReadFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_read\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_read");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfReadFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfReadFn>(sym))
     })
 }
 
-fn resolve_bgzf_write() -> BgzfWriteFn
+fn resolve_bgzf_write() -> Option<BgzfWriteFn>
 {
-    static SYMBOL: OnceLock<BgzfWriteFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfWriteFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_write\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_write");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfWriteFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfWriteFn>(sym))
     })
 }
 
-fn resolve_bgzf_close() -> BgzfCloseFn
+fn resolve_bgzf_close() -> Option<BgzfCloseFn>
 {
-    static SYMBOL: OnceLock<BgzfCloseFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfCloseFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_close\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_close");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfCloseFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfCloseFn>(sym))
     })
 }
 
-fn resolve_bgzf_seek() -> BgzfSeekFn
+fn resolve_bgzf_seek() -> Option<BgzfSeekFn>
 {
-    static SYMBOL: OnceLock<BgzfSeekFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfSeekFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_seek\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_seek");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfSeekFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfSeekFn>(sym))
     })
 }
 
@@ -1665,67 +1727,67 @@ fn resolve_bgzf_tell() -> Option<BgzfTellFn>
     })
 }
 
-fn resolve_bgzf_flush() -> BgzfFlushFn
+fn resolve_bgzf_flush() -> Option<BgzfFlushFn>
 {
-    static SYMBOL: OnceLock<BgzfFlushFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<BgzfFlushFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"bgzf_flush\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol bgzf_flush");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, BgzfFlushFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, BgzfFlushFn>(sym))
     })
 }
 
-fn resolve_gzbuffer() -> GzBufferFn
+fn resolve_gzbuffer() -> Option<GzBufferFn>
 {
-    static SYMBOL: OnceLock<GzBufferFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzBufferFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzbuffer\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzbuffer");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzBufferFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzBufferFn>(sym))
     })
 }
 
-fn resolve_gzsetparams() -> GzSetParamsFn
+fn resolve_gzsetparams() -> Option<GzSetParamsFn>
 {
-    static SYMBOL: OnceLock<GzSetParamsFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<GzSetParamsFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"gzsetparams\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol gzsetparams");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, GzSetParamsFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, GzSetParamsFn>(sym))
     })
 }
 
-fn resolve_mmap() -> MMapFn
+fn resolve_mmap() -> Option<MMapFn>
 {
-    static SYMBOL: OnceLock<MMapFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<MMapFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym = libc::dlsym(libc::RTLD_NEXT, b"mmap\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol mmap");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, MMapFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, MMapFn>(sym))
     })
 }
 
-fn resolve_munmap() -> MUnmapFn
+fn resolve_munmap() -> Option<MUnmapFn>
 {
-    static SYMBOL: OnceLock<MUnmapFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<MUnmapFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"munmap\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol munmap");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, MUnmapFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, MUnmapFn>(sym))
     })
 }
 
@@ -1793,33 +1855,33 @@ fn resolve_newfstatat() -> Option<NewFStatAtFn>
     }
 }
 
-fn resolve_uncompress() -> UncompressFn
+fn resolve_uncompress() -> Option<UncompressFn>
 {
-    static SYMBOL: OnceLock<UncompressFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<UncompressFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"uncompress\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol uncompress");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, UncompressFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, UncompressFn>(sym))
     })
 }
 
-fn resolve_zlib_version() -> ZlibVersionFn
+fn resolve_zlib_version() -> Option<ZlibVersionFn>
 {
-    static SYMBOL: OnceLock<ZlibVersionFn> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<ZlibVersionFn>> = OnceLock::new();
     *SYMBOL.get_or_init(|| unsafe {
         let sym =
             libc::dlsym(libc::RTLD_NEXT, b"zlibVersion\0".as_ptr() as *const _);
         if sym.is_null() {
-            panic!("preload: unable to resolve symbol zlibVersion");
+            return None;
         }
-        std::mem::transmute::<*mut c_void, ZlibVersionFn>(sym)
+        Some(std::mem::transmute::<*mut c_void, ZlibVersionFn>(sym))
     })
 }
 
-fn real_gzopen() -> GzOpenFn
+fn real_gzopen() -> Option<GzOpenFn>
 {
     resolve_gzopen()
 }
@@ -1849,117 +1911,117 @@ fn real_newfstatat() -> Option<NewFStatAtFn>
     resolve_newfstatat()
 }
 
-fn real_gzread() -> GzReadFn
+fn real_gzread() -> Option<GzReadFn>
 {
     resolve_gzread()
 }
 
-fn real_gzwrite() -> GzWriteFn
+fn real_gzwrite() -> Option<GzWriteFn>
 {
     resolve_gzwrite()
 }
 
-fn real_gzclose() -> GzCloseFn
+fn real_gzclose() -> Option<GzCloseFn>
 {
     resolve_gzclose()
 }
 
-fn real_gzseek() -> GzSeekFn
+fn real_gzseek() -> Option<GzSeekFn>
 {
     resolve_gzseek()
 }
 
-fn real_gztell() -> GzTellFn
+fn real_gztell() -> Option<GzTellFn>
 {
     resolve_gztell()
 }
 
-fn real_gzrewind() -> GzRewindFn
+fn real_gzrewind() -> Option<GzRewindFn>
 {
     resolve_gzrewind()
 }
 
-fn real_gzoffset() -> GzOffsetFn
+fn real_gzoffset() -> Option<GzOffsetFn>
 {
     resolve_gzoffset()
 }
 
-fn real_gzdopen() -> GzDopenFn
+fn real_gzdopen() -> Option<GzDopenFn>
 {
     resolve_gzdopen()
 }
 
-fn real_gzclose_r() -> GzCloseFn
+fn real_gzclose_r() -> Option<GzCloseFn>
 {
     resolve_gzclose_r()
 }
 
-fn real_gzclose_w() -> GzCloseFn
+fn real_gzclose_w() -> Option<GzCloseFn>
 {
     resolve_gzclose_w()
 }
 
-fn real_gzgets() -> GzGetsFn
+fn real_gzgets() -> Option<GzGetsFn>
 {
     resolve_gzgets()
 }
 
-fn real_gzputc() -> GzPutCFn
+fn real_gzputc() -> Option<GzPutCFn>
 {
     resolve_gzputc()
 }
 
-fn real_gzgetc() -> GzGetCFn
+fn real_gzgetc() -> Option<GzGetCFn>
 {
     resolve_gzgetc()
 }
 
-fn real_gzungetc() -> GzUngetCFn
+fn real_gzungetc() -> Option<GzUngetCFn>
 {
     resolve_gzungetc()
 }
 
-fn real_gzeof() -> GzEOF
+fn real_gzeof() -> Option<GzEOF>
 {
     resolve_gzeof()
 }
 
-fn real_gzputs() -> GzPutsFn
+fn real_gzputs() -> Option<GzPutsFn>
 {
     resolve_gzputs()
 }
 
-fn real_gzerror() -> GzErrorFn
+fn real_gzerror() -> Option<GzErrorFn>
 {
     resolve_gzerror()
 }
 
-fn real_gzclearerr() -> GzClearErrFn
+fn real_gzclearerr() -> Option<GzClearErrFn>
 {
     resolve_gzclearerr()
 }
 
-fn real_bgzf_dopen() -> BgzfDopenFn
+fn real_bgzf_dopen() -> Option<BgzfDopenFn>
 {
     resolve_bgzf_dopen()
 }
 
-fn real_bgzf_read() -> BgzfReadFn
+fn real_bgzf_read() -> Option<BgzfReadFn>
 {
     resolve_bgzf_read()
 }
 
-fn real_bgzf_write() -> BgzfWriteFn
+fn real_bgzf_write() -> Option<BgzfWriteFn>
 {
     resolve_bgzf_write()
 }
 
-fn real_bgzf_close() -> BgzfCloseFn
+fn real_bgzf_close() -> Option<BgzfCloseFn>
 {
     resolve_bgzf_close()
 }
 
-fn real_bgzf_seek() -> BgzfSeekFn
+fn real_bgzf_seek() -> Option<BgzfSeekFn>
 {
     resolve_bgzf_seek()
 }
@@ -1969,37 +2031,37 @@ fn real_bgzf_tell() -> Option<BgzfTellFn>
     resolve_bgzf_tell()
 }
 
-fn real_bgzf_flush() -> BgzfFlushFn
+fn real_bgzf_flush() -> Option<BgzfFlushFn>
 {
     resolve_bgzf_flush()
 }
 
-fn real_gzbuffer() -> GzBufferFn
+fn real_gzbuffer() -> Option<GzBufferFn>
 {
     resolve_gzbuffer()
 }
 
-fn real_gzsetparams() -> GzSetParamsFn
+fn real_gzsetparams() -> Option<GzSetParamsFn>
 {
     resolve_gzsetparams()
 }
 
-fn real_mmap() -> MMapFn
+fn real_mmap() -> Option<MMapFn>
 {
     resolve_mmap()
 }
 
-fn real_munmap() -> MUnmapFn
+fn real_munmap() -> Option<MUnmapFn>
 {
     resolve_munmap()
 }
 
-fn real_uncompress() -> UncompressFn
+fn real_uncompress() -> Option<UncompressFn>
 {
     resolve_uncompress()
 }
 
-fn real_zlib_version() -> ZlibVersionFn
+fn real_zlib_version() -> Option<ZlibVersionFn>
 {
     resolve_zlib_version()
 }
@@ -2016,7 +2078,11 @@ pub extern "C" fn bgzf_open(
 #[no_mangle]
 pub extern "C" fn bgzf_dopen(fd: c_int, mode: *const c_char) -> *mut GzFile
 {
-    let handle = unsafe { real_bgzf_dopen()(fd, mode) };
+    let handle = unsafe {
+        real_bgzf_dopen()
+            .map(|bgzf_dopen| bgzf_dopen(fd, mode))
+            .unwrap_or(core::ptr::null_mut())
+    };
     if handle.is_null() {
         return core::ptr::null_mut();
     }
@@ -2049,7 +2115,11 @@ pub extern "C" fn bgzf_read(
                 return -1;
             }
 
-            unsafe { real_bgzf_read()(handle, buf, len) }
+            unsafe {
+                real_bgzf_read()
+                    .map(|bgzf_read| bgzf_read(handle, buf, len))
+                    .unwrap_or(-1)
+            }
         }
         GzMode::Virtual => {
             let buffer =
@@ -2078,7 +2148,11 @@ pub extern "C" fn bgzf_write(
                 return -1;
             }
 
-            unsafe { real_bgzf_write()(handle, buf, len) }
+            unsafe {
+                real_bgzf_write()
+                    .map(|bgzf_write| bgzf_write(handle, buf, len))
+                    .unwrap_or(-1)
+            }
         }
         GzMode::Virtual => -1,
     }
@@ -2098,7 +2172,11 @@ pub extern "C" fn bgzf_close(file: *mut GzFile) -> c_int
             if handle.is_null() {
                 0
             } else {
-                unsafe { real_bgzf_close()(handle) }
+                unsafe {
+                    real_bgzf_close()
+                        .map(|bgzf_close| bgzf_close(handle))
+                        .unwrap_or(-1)
+                }
             }
         }
         GzMode::Virtual => 0,
@@ -2118,7 +2196,11 @@ pub extern "C" fn bgzf_seek(
     let gz_file = unsafe { &mut *file };
     if let GzMode::Passthrough = gz_file.mode {
         if let Some(handle) = gz_file.passthrough_handle {
-            return unsafe { real_bgzf_seek()(handle, offset, whence) };
+            return unsafe {
+                real_bgzf_seek()
+                    .map(|bgzf_seek| bgzf_seek(handle, offset, whence))
+                    .unwrap_or(-1)
+            };
         }
     }
     -1
@@ -2156,7 +2238,11 @@ pub extern "C" fn bgzf_flush(file: *mut GzFile) -> c_int
             if handle.is_null() {
                 -1
             } else {
-                unsafe { real_bgzf_flush()(handle) }
+                unsafe {
+                    real_bgzf_flush()
+                        .map(|bgzf_flush| bgzf_flush(handle))
+                        .unwrap_or(-1)
+                }
             }
         }
         GzMode::Virtual => 0,
@@ -2382,13 +2468,22 @@ pub extern "C" fn uncompress(
     source_len: c_ulong,
 ) -> c_int
 {
-    unsafe { real_uncompress()(dest, dest_len, source, source_len) }
+    unsafe {
+        real_uncompress()
+            .map(|uncompress| uncompress(dest, dest_len, source, source_len))
+            .unwrap_or(-1)
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn zlibVersion() -> *const c_char
 {
-    unsafe { real_zlib_version()() }
+    static UNKNOWN_ZLIB: &[u8] = b"unknown\0";
+    unsafe {
+        real_zlib_version()
+            .map(|zlib_version| zlib_version())
+            .unwrap_or(UNKNOWN_ZLIB.as_ptr().cast())
+    }
 }
 
 #[no_mangle]
@@ -2639,7 +2734,11 @@ pub extern "C" fn gzopen64(
 #[no_mangle]
 pub extern "C" fn gzdopen(fd: c_int, mode: *const c_char) -> *mut GzFile
 {
-    let handle = unsafe { real_gzdopen()(fd, mode) };
+    let handle = unsafe {
+        real_gzdopen()
+            .map(|gzdopen| gzdopen(fd, mode))
+            .unwrap_or(core::ptr::null_mut())
+    };
     if handle.is_null() {
         return core::ptr::null_mut();
     }
@@ -2663,7 +2762,11 @@ pub extern "C" fn gzclose_r(file: *mut GzFile) -> c_int
     match gz_file.mode {
         GzMode::Passthrough => {
             if let Some(handle) = gz_file.passthrough_handle {
-                unsafe { real_gzclose_r()(handle) }
+                unsafe {
+                    real_gzclose_r()
+                        .map(|gzclose_r| gzclose_r(handle))
+                        .unwrap_or(-1)
+                }
             } else {
                 0
             }
@@ -2682,7 +2785,11 @@ pub extern "C" fn gzclose_w(file: *mut GzFile) -> c_int
     match gz_file.mode {
         GzMode::Passthrough => {
             if let Some(handle) = gz_file.passthrough_handle {
-                unsafe { real_gzclose_w()(handle) }
+                unsafe {
+                    real_gzclose_w()
+                        .map(|gzclose_w| gzclose_w(handle))
+                        .unwrap_or(-1)
+                }
             } else {
                 0
             }
@@ -2701,13 +2808,21 @@ pub extern "C" fn mmap(
     offset: c_long,
 ) -> *mut c_void
 {
-    unsafe { real_mmap()(addr, length, prot, flags, fd, offset) }
+    unsafe {
+        real_mmap()
+            .map(|mmap| mmap(addr, length, prot, flags, fd, offset))
+            .unwrap_or(libc::MAP_FAILED)
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn munmap(addr: *mut c_void, length: libc::size_t) -> c_int
 {
-    unsafe { real_munmap()(addr, length) }
+    unsafe {
+        real_munmap()
+            .map(|munmap| munmap(addr, length))
+            .unwrap_or(-1)
+    }
 }
 
 #[cfg(test)]

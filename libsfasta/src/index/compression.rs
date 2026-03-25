@@ -2079,6 +2079,12 @@ impl CompressionWorker
     {
         self.queue.as_ref().unwrap().len()
     }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
+    }
 }
 
 fn compression_worker(

@@ -96,6 +96,11 @@ impl<W: Write + Seek + Send + Sync + Seek> Worker<W>
         self.receiver_queue.as_ref().unwrap().len()
     }
 
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
+    }
+
     pub fn get_queue(&self) -> Arc<Sender<OutputBlock>>
     {
         Arc::clone(self.queue.as_ref().unwrap())

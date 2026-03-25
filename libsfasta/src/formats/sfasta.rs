@@ -840,6 +840,11 @@ impl IdIndex
         }
     }
 
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
+    }
+
     fn find_bytes(&self, key: &[u8]) -> Option<u32>
     {
         match &self.storage {

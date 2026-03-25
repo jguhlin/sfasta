@@ -614,7 +614,6 @@ impl IndexCompressionProfile
 }
 
 #[cfg(test)]
-
 mod tests
 {
     use super::*;
