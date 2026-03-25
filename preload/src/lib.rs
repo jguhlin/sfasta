@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::FromRawFd,
     sync::{
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, OnceLock,
     },
@@ -74,6 +75,11 @@ type MMapFn = unsafe extern "C" fn(
 type MUnmapFn = unsafe extern "C" fn(*mut c_void, libc::size_t) -> c_int;
 type FOpenFn =
     unsafe extern "C" fn(*const c_char, *const c_char) -> *mut libc::FILE;
+type AccessFn = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+type FAccessAtFn =
+    unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
+type NewFStatAtFn =
+    unsafe extern "C" fn(c_int, *const c_char, *mut libc::stat, c_int) -> c_int;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GzMode
@@ -155,7 +161,10 @@ thread_local! {
     static INTERNAL_PLAIN_HOOK_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+static INTERNAL_PLAIN_HOOK_BYPASS: AtomicUsize = AtomicUsize::new(0);
+
 struct PlainHookGuard;
+struct PlainHookBypass;
 
 impl PlainHookGuard
 {
@@ -175,6 +184,14 @@ impl PlainHookGuard
 fn plain_hook_reentry_active() -> bool
 {
     INTERNAL_PLAIN_HOOK_GUARD.with(|guard| guard.get())
+        || INTERNAL_PLAIN_HOOK_BYPASS.load(Ordering::Relaxed) != 0
+}
+
+fn is_read_only_open_flags(flags: c_int) -> bool
+{
+    let accmode = flags & libc::O_ACCMODE;
+    accmode == libc::O_RDONLY
+        && (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) == 0
 }
 
 impl Drop for PlainHookGuard
@@ -182,6 +199,23 @@ impl Drop for PlainHookGuard
     fn drop(&mut self)
     {
         INTERNAL_PLAIN_HOOK_GUARD.with(|guard| guard.set(false));
+    }
+}
+
+impl PlainHookBypass
+{
+    fn enter() -> Self
+    {
+        INTERNAL_PLAIN_HOOK_BYPASS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PlainHookBypass
+{
+    fn drop(&mut self)
+    {
+        INTERNAL_PLAIN_HOOK_BYPASS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1020,6 +1054,11 @@ fn direct_plain_virtual_backend(path: &str) -> Option<(String, VirtualFormat)>
     detect_direct_virtual_format(path).map(|format| (path.to_string(), format))
 }
 
+fn direct_plain_virtual_path(path: &str) -> Option<String>
+{
+    direct_plain_virtual_backend(path).map(|(path, _)| path)
+}
+
 fn spawn_plain_virtual_fd(
     path: &str,
     format: VirtualFormat,
@@ -1041,6 +1080,7 @@ fn spawn_plain_virtual_fd(
             }
             return;
         };
+        let _bypass = PlainHookBypass::enter();
         let mut file = unsafe { std::fs::File::from_raw_fd(write_fd) };
         let mut reader = match VirtualReader::open(&path, format) {
             Ok(reader) => reader,
@@ -1071,17 +1111,43 @@ fn open_plain_virtual_fd(path: &str) -> io::Result<Option<c_int>>
     spawn_plain_virtual_fd(&resolved, format).map(Some)
 }
 
+fn plain_virtual_metadata_path(path: &str) -> Option<String>
+{
+    direct_plain_virtual_path(path)
+}
+
+fn open_real_readonly_file(path: &str) -> io::Result<std::fs::File>
+{
+    let c_path = CString::new(path).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid path")
+    })?;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        ) as c_int
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
 {
     let _guard = PlainHookGuard::enter();
-    let metadata = std::fs::metadata(path)?;
+    let file = open_real_readonly_file(path)?;
+    let metadata = file.metadata()?;
     if metadata.len() < 128 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file too small to be a valid SFASTA",
         ));
     }
-    let file = std::fs::File::open(path)?;
     let reader = std::io::BufReader::new(file);
     let mut sfasta = SfastaParser::open_from_buffer(reader)
         .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
@@ -1686,6 +1752,47 @@ fn resolve_fopen64() -> FOpenFn
     }
 }
 
+fn resolve_access() -> AccessFn
+{
+    unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"access\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol access");
+        }
+        std::mem::transmute(sym)
+    }
+}
+
+fn resolve_faccessat() -> FAccessAtFn
+{
+    unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"faccessat\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol faccessat");
+        }
+        std::mem::transmute(sym)
+    }
+}
+
+fn resolve_newfstatat() -> NewFStatAtFn
+{
+    unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"newfstatat\0".as_ptr() as *const _);
+        if !sym.is_null() {
+            return std::mem::transmute(sym);
+        }
+        let fallback =
+            libc::dlsym(libc::RTLD_NEXT, b"fstatat\0".as_ptr() as *const _);
+        if fallback.is_null() {
+            panic!("preload: unable to resolve symbol newfstatat/fstatat");
+        }
+        std::mem::transmute(fallback)
+    }
+}
+
 fn resolve_uncompress() -> UncompressFn
 {
     static SYMBOL: OnceLock<UncompressFn> = OnceLock::new();
@@ -1725,6 +1832,21 @@ fn real_fopen() -> FOpenFn
 fn real_fopen64() -> FOpenFn
 {
     resolve_fopen64()
+}
+
+fn real_access() -> AccessFn
+{
+    resolve_access()
+}
+
+fn real_faccessat() -> FAccessAtFn
+{
+    resolve_faccessat()
+}
+
+fn real_newfstatat() -> NewFStatAtFn
+{
+    resolve_newfstatat()
 }
 
 fn real_gzread() -> GzReadFn
@@ -2310,6 +2432,154 @@ pub unsafe extern "C" fn sfasta_fopen_impl(
         }
         Ok(None) | Err(_) => passthrough(),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open(
+    pathname: *const c_char,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> c_int
+{
+    openat(libc::AT_FDCWD, pathname, flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open64(
+    pathname: *const c_char,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> c_int
+{
+    openat(libc::AT_FDCWD, pathname, flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> c_int
+{
+    let passthrough = || {
+        libc::syscall(libc::SYS_openat, dirfd, pathname, flags, mode) as c_int
+    };
+
+    if pathname.is_null()
+        || plain_hook_reentry_active()
+        || !is_read_only_open_flags(flags)
+    {
+        return passthrough();
+    }
+
+    let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
+    else {
+        return passthrough();
+    };
+
+    match open_plain_virtual_fd(path_str) {
+        Ok(Some(fd)) => fd,
+        Ok(None) | Err(_) => passthrough(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openat64(
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> c_int
+{
+    openat(dirfd, pathname, flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn access(pathname: *const c_char, mode: c_int) -> c_int
+{
+    if pathname.is_null() || plain_hook_reentry_active() {
+        return real_access()(pathname, mode);
+    }
+    let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
+    else {
+        return real_access()(pathname, mode);
+    };
+    if let Some(redirected) = plain_virtual_metadata_path(path_str) {
+        if let Ok(c_redirected) = CString::new(redirected) {
+            return real_access()(c_redirected.as_ptr(), mode);
+        }
+    }
+    real_access()(pathname, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn faccessat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int
+{
+    if pathname.is_null() || plain_hook_reentry_active() {
+        return real_faccessat()(dirfd, pathname, mode, flags);
+    }
+    let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
+    else {
+        return real_faccessat()(dirfd, pathname, mode, flags);
+    };
+    if let Some(redirected) = plain_virtual_metadata_path(path_str) {
+        if let Ok(c_redirected) = CString::new(redirected) {
+            return real_faccessat()(dirfd, c_redirected.as_ptr(), mode, flags);
+        }
+    }
+    real_faccessat()(dirfd, pathname, mode, flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn newfstatat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    statbuf: *mut libc::stat,
+    flags: c_int,
+) -> c_int
+{
+    if pathname.is_null() || plain_hook_reentry_active() {
+        return real_newfstatat()(dirfd, pathname, statbuf, flags);
+    }
+    let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
+    else {
+        return real_newfstatat()(dirfd, pathname, statbuf, flags);
+    };
+    if let Some(redirected) = plain_virtual_metadata_path(path_str) {
+        if let Ok(c_redirected) = CString::new(redirected) {
+            return real_newfstatat()(
+                dirfd,
+                c_redirected.as_ptr(),
+                statbuf,
+                flags,
+            );
+        }
+    }
+    real_newfstatat()(dirfd, pathname, statbuf, flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stat(
+    pathname: *const c_char,
+    statbuf: *mut libc::stat,
+) -> c_int
+{
+    newfstatat(libc::AT_FDCWD, pathname, statbuf, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lstat(
+    pathname: *const c_char,
+    statbuf: *mut libc::stat,
+) -> c_int
+{
+    newfstatat(libc::AT_FDCWD, pathname, statbuf, libc::AT_SYMLINK_NOFOLLOW)
 }
 
 #[no_mangle]

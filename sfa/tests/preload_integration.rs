@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
         Some(exe)
     }
 
-    fn compile_plain_fopen_reader(dir: &Path) -> Option<PathBuf>
+    fn compile_plain_readers(dir: &Path) -> Option<(PathBuf, PathBuf)>
     {
         let gcc = match Command::new("gcc").arg("--version").output() {
             Ok(output) if output.status.success() => "gcc",
@@ -173,7 +173,47 @@ int main(int argc, char **argv) {
             .arg(fopen_exe.as_os_str())
             .status()
             .ok()?;
-        status.success().then_some(fopen_exe)
+        if !status.success() {
+            return None;
+        }
+
+        let open_src = dir.join("read_plain_open.c");
+        let open_exe = dir.join("read_plain_open");
+        fs::write(
+            &open_src,
+            br#"#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 64;
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) return 65;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n < 0) {
+        close(fd);
+        return 66;
+    }
+    buf[n] = '\0';
+    fwrite(buf, 1, (size_t)n, stdout);
+    close(fd);
+    return 0;
+}
+"#,
+        )
+        .ok()?;
+        let status = Command::new(gcc)
+            .arg(open_src.as_os_str())
+            .arg("-O2")
+            .arg("-o")
+            .arg(open_exe.as_os_str())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+
+        Some((fopen_exe, open_exe))
     }
 
     #[test]
@@ -259,7 +299,8 @@ int main(int argc, char **argv) {
             cmd
         });
 
-        let Some(fopen_helper) = compile_plain_fopen_reader(&dir) else {
+        let Some((fopen_helper, open_helper)) = compile_plain_readers(&dir)
+        else {
             eprintln!(
                 "skipping preload integration: gcc toolchain unavailable"
             );
@@ -278,6 +319,18 @@ int main(int argc, char **argv) {
             cmd
         });
         assert!(fopen_output.starts_with(">seq1 demo header\nACGTACGTACGT"));
+
+        let open_output = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("run")
+                .arg("--preload")
+                .arg(preload_lib.as_os_str())
+                .arg("--")
+                .arg(open_helper.as_os_str())
+                .arg(sfasta.as_os_str());
+            cmd
+        });
+        assert!(open_output.starts_with(">seq1 demo header\nACGTACGTACGT"));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -305,7 +358,8 @@ int main(int argc, char **argv) {
             return;
         }
 
-        let Some(fopen_helper) = compile_plain_fopen_reader(&dir) else {
+        let Some((fopen_helper, open_helper)) = compile_plain_readers(&dir)
+        else {
             eprintln!(
                 "skipping preload integration: gcc toolchain unavailable"
             );
@@ -324,6 +378,18 @@ int main(int argc, char **argv) {
             cmd
         });
         assert!(fopen_output.starts_with(">seq1 demo header\nACGTACGTACGT"));
+
+        let open_output = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("run")
+                .arg("--preload")
+                .arg(preload_lib.as_os_str())
+                .arg("--")
+                .arg(open_helper.as_os_str())
+                .arg(cbq.as_os_str());
+            cmd
+        });
+        assert!(open_output.starts_with(">seq1 demo header\nACGTACGTACGT"));
 
         let _ = fs::remove_dir_all(dir);
     }
