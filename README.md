@@ -238,6 +238,9 @@ available.
 provided, `sfa run` attempts to locate `libsfasta_translator.so` automatically (for example `./target/release/libsfasta_translator.so`).
 If your legacy tool opens files through `gzopen*`/`gzread*` family calls, this path substitution is applied;
 if a tool uses another decompression path (e.g. `bgzf_*`), behavior depends on that tool’s runtime stack.
+Direct `.sfasta` / `.cbq` paths now also work for many plain-file libc consumers via interposed
+`fopen*` / `open*` / `stat*` calls, but this is still not universal. Go/raw-syscall-heavy tools such as
+`seqkit` are outside the current compatibility boundary.
 
 Note: `cargo install sfasta` installs only the `sfa` binary. The preload library is a separate build artifact and
 must be built separately unless you build the workspace from source.

@@ -18,9 +18,17 @@ With the optional `binseq-backend` cargo feature enabled, the same shim can also
 serve `.cbq` / `.vbq` / `.bq` BINSEQ files through the same zlib-facing path.
 
 In addition to the gzip/BGZF path, the shim now exposes direct `.sfasta` / `.sfa`
-and `.cbq` / `.vbq` / `.bq` inputs to `fopen`/stdio-style consumers as a read-only
-FASTA stream. This path is intended for sequential libc readers; random seek and
-exact plain-file emulation are still out of scope.
+and `.cbq` / `.vbq` / `.bq` inputs to plain-file libc consumers as a read-only
+FASTA stream. The current plain-file hook surface covers `fopen*`, `open*`,
+`openat*`, `access*`, `stat`, `lstat`, and `newfstatat`.
+
+This path is intended for sequential libc readers. Random seek, mmap-compatible
+emulation, and exact plain-file emulation are still out of scope.
+
+Practical boundary:
+- Works for many C/C++ consumers that go through libc file APIs.
+- Does not cover Go/raw-syscall-heavy tools like `seqkit`, which still read the
+  underlying `.sfasta` bytes directly and reject them as non-FASTA.
 
 It also supports filename substitution for common compressed FASTA suffixes:
 `.fa.gz`, `.fna.gz`, `.fasta.gz`, `.bgz`, `.fgz`, etc.  
@@ -65,8 +73,8 @@ LD_PRELOAD=$PWD/target/release/libsfasta_translator.so \
 - mmap and munmap are passthrough to the system `libc`
 - read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
 - optional BINSEQ substitution to `.cbq` / `.vbq` / `.bq` when built with `binseq-backend`
-- direct `.sfasta` / `.sfa` and `.cbq` / `.vbq` / `.bq` support for `fopen`-style
-  plain-file consumers, emitted as FASTA text
+- direct `.sfasta` / `.sfa` and `.cbq` / `.vbq` / `.bq` support for many
+  plain-file libc consumers, emitted as FASTA text
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
 
 ## Runtime environment
