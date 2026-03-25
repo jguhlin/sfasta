@@ -1,0 +1,1 @@
+[31m[ERRO][0m fastx: invalid FASTA/Q format

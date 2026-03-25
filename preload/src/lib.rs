@@ -4,7 +4,6 @@ use std::{
     ffi::{CStr, CString},
     io::{self, Read},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, OnceLock,
     },
@@ -167,6 +166,32 @@ impl VirtualReader
     {
         if self.exhausted {
             return Ok(false);
+        }
+
+        if let ReaderBackend::DirectSfasta(sfasta) = &mut self.backend {
+            if self.next_index >= self.total {
+                self.exhausted = true;
+                return Ok(false);
+            }
+            let chunk_len = preload_config().prefetch_records.max(1);
+            let end = self.next_index.saturating_add(chunk_len).min(self.total);
+            self.buffer.clear();
+            sfasta
+                .write_fasta_range(
+                    &mut self.buffer,
+                    self.next_index,
+                    end,
+                    usize::MAX,
+                )
+                .map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, err)
+                })?;
+            self.next_index = end;
+            if self.buffer.is_empty() {
+                self.exhausted = true;
+                return Ok(false);
+            }
+            return Ok(true);
         }
 
         while self.next_index < self.total {
@@ -929,32 +954,7 @@ fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
     let mut sfasta = SfastaParser::open_from_buffer(reader)
         .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
     let total = sfasta.len();
-    let config = preload_config();
-    let backend = if config.decode_threads <= 1 || total <= 1 {
-        ReaderBackend::DirectSfasta(sfasta)
-    } else {
-        let (sender, receiver) =
-            mpsc::sync_channel(config.prefetch_records.max(1));
-        let next = Arc::new(AtomicUsize::new(0));
-        let path = Arc::new(path.to_string());
-        let mut handles = Vec::with_capacity(config.decode_threads);
-        for _ in 0..config.decode_threads {
-            let sender = sender.clone();
-            let next = Arc::clone(&next);
-            let path = Arc::clone(&path);
-            handles.push(thread::spawn(move || {
-                worker_decode_loop_sfasta(path, total, next, sender);
-            }));
-        }
-        drop(sender);
-        ReaderBackend::Parallel {
-            next_fetch_index: 0,
-            receiver,
-            pending: BTreeMap::new(),
-            handles,
-        }
-    };
-    Ok((backend, total))
+    Ok((ReaderBackend::DirectSfasta(sfasta), total))
 }
 
 #[cfg(feature = "binseq-backend")]
@@ -1052,50 +1052,6 @@ fn format_binseq_record<R: BinseqRecord>(record: &R) -> io::Result<Vec<u8>>
         out.push(b'\n');
     }
     Ok(out)
-}
-
-fn worker_decode_loop_sfasta(
-    path: Arc<String>,
-    total: usize,
-    next: Arc<AtomicUsize>,
-    sender: SyncSender<PrefetchedRecord>,
-)
-{
-    let mut sfasta = match SfastaParser::open(path.as_str()) {
-        Ok(sfasta) => sfasta,
-        Err(err) => {
-            let _ = sender.send(PrefetchedRecord {
-                index: usize::MAX,
-                payload: Err(io::Error::new(io::ErrorKind::InvalidData, err)),
-            });
-            return;
-        }
-    };
-
-    loop {
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= total {
-            break;
-        }
-        let payload =
-            format_sfasta_record(&mut sfasta, idx).and_then(|record| {
-                record.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "missing record",
-                    )
-                })
-            });
-        if sender
-            .send(PrefetchedRecord {
-                index: idx,
-                payload,
-            })
-            .is_err()
-        {
-            break;
-        }
-    }
 }
 
 #[cfg(feature = "binseq-backend")]

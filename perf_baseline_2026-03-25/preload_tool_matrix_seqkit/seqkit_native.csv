@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+pixi run seqkit seq 'perf_baseline_2026-03-25/preload_tool_matrix_seqkit/work/ref.fa' >/dev/null,0.4763047254800001,0.03379640124494209,0.4763047254800001,0.28298598,0.35079524,0.45240706098000005,0.5002023899800001
+pixi run seqkit seq 'perf_baseline_2026-03-25/preload_tool_matrix_seqkit/work/ref.fa.gz' >/dev/null,1.35082000248,0.014234504275450458,1.35082000248,1.41456498,0.33225574,1.34075468798,1.36088531698

@@ -2069,6 +2069,24 @@ impl<'sfa> Sfasta<'sfa>
             return Err("line length must be greater than 0");
         }
         let total = self.sequence_count();
+        self.write_fasta_range(writer, 0, total, line_length)
+    }
+
+    /// Stream a contiguous ordinal range as FASTA to the provided
+    /// writer.
+    pub fn write_fasta_range<W>(
+        &mut self,
+        writer: &mut W,
+        start: usize,
+        end: usize,
+        line_length: usize,
+    ) -> Result<(), &'static str>
+    where
+        W: Write,
+    {
+        if line_length == 0 {
+            return Err("line length must be greater than 0");
+        }
         let mut sequence_buf = Vec::new();
         let mut output_buf = Vec::with_capacity(1 << 20);
         let block_size = self.get_block_size();
@@ -2079,8 +2097,8 @@ impl<'sfa> Sfasta<'sfa>
             .sequenceblocks
             .as_mut()
             .ok_or("Missing sequence store")?;
-        let mut ordinal = 0u32;
-        let end = total as u32;
+        let mut ordinal = start as u32;
+        let end = end as u32;
 
         while ordinal < end {
             let Some((seqloc_page_start, seqloc_page)) =

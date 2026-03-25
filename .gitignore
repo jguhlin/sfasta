@@ -22,3 +22,6 @@ vendor/
 public/
 mutants.out
 mutants.out.old
+# pixi environments
+.pixi/*
+!.pixi/config.toml

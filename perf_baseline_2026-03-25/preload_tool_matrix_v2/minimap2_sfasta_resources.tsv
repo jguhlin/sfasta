@@ -1,0 +1,11 @@
+[M::mm_idx_gen::3.049*1.42] collected minimizers
+[M::mm_idx_gen::3.720*1.70] sorted minimizers
+[M::main::3.720*1.70] loaded/built the index for 138 target sequence(s)
+[M::mm_mapopt_update::3.720*1.70] mid_occ = 1000
+[M::mm_idx_stat] kmer size: 21; skip: 11; is_hpc: 0; #seq: 138
+[M::mm_idx_stat::4.047*1.65] distinct minimizers: 27210276 (98.24% are singletons); average occurrences: 1.100; average spacing: 5.957; total length: 178317658
+[M::worker_pipeline::4.486*1.74] mapped 100000 sequences
+[M::main] Version: 2.28-r1209
+[M::main] CMD: minimap2 -x sr perf_baseline_2026-03-25/preload_tool_matrix_v2/work/ref.fa.sfasta perf_baseline_2026-03-25/preload_tool_matrix_v2/work/reads_100k.fastq
+[M::main] Real time: 4.511 sec; CPU: 7.820 sec; Peak RSS: 1.468 GB
+sfasta	4.66	6.53	1.44	170%	1539196
