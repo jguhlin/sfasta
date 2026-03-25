@@ -1255,10 +1255,10 @@ impl IdIndex
         let mut prev: Option<Vec<u8>> = None;
 
         for (id, loc) in records {
-            if let Some(prev_key) = prev.as_deref() {
-                if prev_key > id.as_slice() {
-                    return Err("id index keys must be sorted");
-                }
+            if let Some(prev_key) = prev.as_deref()
+                && prev_key > id.as_slice()
+            {
+                return Err("id index keys must be sorted");
             }
 
             builder
@@ -3837,8 +3837,7 @@ fn sfasta_ordinal_slice_worker(
     .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
 
     let in_buf = std::io::BufReader::new(file);
-    let mut sfasta =
-        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
     requests.sort_by_key(|(idx, request)| {
         (request.ordinal, request.start, request.end, *idx)
     });
@@ -3961,8 +3960,7 @@ fn sfasta_id_slice_worker(
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
     })?);
-    let mut sfasta =
-        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
 
     let ids = requests
         .iter()
@@ -3997,12 +3995,9 @@ fn sfasta_id_slice_worker(
                         ));
                     };
 
-                    let mut file = file.lock().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            "file lock poisoned",
-                        )
-                    })?;
+                    let mut file = file
+                        .lock()
+                        .map_err(|_| io::Error::other("file lock poisoned"))?;
                     let mut buffer = vec![0u8; byte_len];
                     file.seek(SeekFrom::Start(byte_offset))?;
                     file.read_exact(&mut buffer)?;
@@ -4044,7 +4039,7 @@ fn sfasta_id_slice_worker(
 
     Ok(requests
         .into_iter()
-        .zip(sequences.into_iter())
+        .zip(sequences)
         .map(|((idx, _), sequence)| (idx, sequence))
         .collect())
 }
@@ -4071,8 +4066,7 @@ fn sfasta_ordinal_kmer_group_worker(
     .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
 
     let in_buf = std::io::BufReader::new(file);
-    let mut sfasta =
-        SfastaParser::open_from_buffer(in_buf).map_err(|why| why)?;
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
 
     let mut out = Vec::with_capacity(requests.len());
     for (idx, request) in requests {
@@ -4088,19 +4082,12 @@ fn sfasta_ordinal_kmer_group_worker(
 }
 
 /// Iteration mode for [`Sequences`].
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
 pub enum SeqMode
 {
+    #[default]
     Linear,
     Random,
-}
-
-impl Default for SeqMode
-{
-    fn default() -> Self
-    {
-        SeqMode::Linear
-    }
 }
 
 /// Iterator-style wrapper around an open [`Sfasta`] reader.
@@ -4239,10 +4226,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
                 self.remaining_index = Some(remaining_index);
             }
 
-            let idx = match self.remaining_index.as_mut().unwrap().pop() {
-                Some(idx) => idx,
-                None => return None,
-            };
+            let idx = self.remaining_index.as_mut().unwrap().pop()?;
 
             self.cur_idx = idx;
         }
@@ -4268,7 +4252,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
 
         let header = seqloc.get_headers();
 
-        let header = if header.len() > 0 {
+        let header = if !header.is_empty() {
             Some(
                 self.sfasta
                     .get_header(header)
@@ -4285,7 +4269,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
         let sequence = if !sequences.is_empty() {
             Some(
                 self.sfasta
-                    .get_sequence(&sequences, &maskingloc)
+                    .get_sequence(&sequences, maskingloc)
                     .expect("Unable to fetch sequence"),
             )
         } else {
@@ -4371,10 +4355,10 @@ where
         }
     }
 
-    if seqloc.has_masking() {
-        if let Some(masking) = masking {
-            masking.mask_sequence(input, seqloc.get_masking(), out);
-        }
+    if seqloc.has_masking()
+        && let Some(masking) = masking
+    {
+        masking.mask_sequence(input, seqloc.get_masking(), out);
     }
     Ok(())
 }

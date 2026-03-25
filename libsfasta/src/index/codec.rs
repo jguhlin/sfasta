@@ -564,9 +564,9 @@ where
 
     let interval = restart_interval.filter(|x| *x > 0);
     for (key_bytes, value) in pairs {
-        let force_full = interval
-            .as_ref()
-            .is_some_and(|interval| (entry_index as usize) % interval == 0);
+        let force_full = interval.as_ref().is_some_and(|interval| {
+            (entry_index as usize).is_multiple_of(*interval)
+        });
         let write_full = first || force_full;
 
         if write_full {
@@ -622,62 +622,62 @@ where
         first = false;
     }
 
-    if let Some(interval) = interval {
-        if !restart_points.is_empty() {
-            if interval <= 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded restart interval must be >= 2",
-                ));
-            }
+    if let Some(interval) = interval
+        && !restart_points.is_empty()
+    {
+        if interval <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "front-coded restart interval must be >= 2",
+            ));
+        }
 
-            let mut meta = Vec::new();
+        let mut meta = Vec::new();
+        write_u16(
+            &mut meta,
+            u16::try_from(interval).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "front-coded restart interval too large",
+                )
+            })?,
+        )?;
+        write_u32(
+            &mut meta,
+            u32::try_from(restart_points.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "front-coded restart count too large",
+                )
+            })?,
+        )?;
+        for point in &restart_points {
+            write_u32(&mut meta, point.entry_index)?;
+            write_u32(&mut meta, point.entry_offset)?;
             write_u16(
                 &mut meta,
-                u16::try_from(interval).map_err(|_| {
+                u16::try_from(point.key.len()).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "front-coded restart interval too large",
+                        "front-coded restart key too long",
                     )
                 })?,
             )?;
-            write_u32(
-                &mut meta,
-                u32::try_from(restart_points.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded restart count too large",
-                    )
-                })?,
-            )?;
-            for point in &restart_points {
-                write_u32(&mut meta, point.entry_index)?;
-                write_u32(&mut meta, point.entry_offset)?;
-                write_u16(
-                    &mut meta,
-                    u16::try_from(point.key.len()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "front-coded restart key too long",
-                        )
-                    })?,
-                )?;
-                meta.extend_from_slice(&point.key);
-            }
-
-            out.write_all(&meta)?;
-            out.write_all(FRONT_CODED_RESTART_MAGIC)?;
-            out.extend_from_slice(
-                &u32::try_from(meta.len())
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "front-coded restart metadata too large",
-                        )
-                    })?
-                    .to_le_bytes(),
-            );
+            meta.extend_from_slice(&point.key);
         }
+
+        out.write_all(&meta)?;
+        out.write_all(FRONT_CODED_RESTART_MAGIC)?;
+        out.extend_from_slice(
+            &u32::try_from(meta.len())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "front-coded restart metadata too large",
+                    )
+                })?
+                .to_le_bytes(),
+        );
     }
 
     Ok(out)

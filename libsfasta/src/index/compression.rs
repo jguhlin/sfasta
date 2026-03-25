@@ -1115,8 +1115,7 @@ fn compress_with_openzl_level(
 {
     let cctx = unsafe { openzl_sys::ZL_CCtx_create() };
     if cctx.is_null() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        return Err(std::io::Error::other(
             "OpenZL compression context allocation failed",
         ));
     }
@@ -1264,7 +1263,7 @@ fn decompress_rle(input: &[u8]) -> std::io::Result<Vec<u8>>
 
             let byte = input[pos];
             pos += 1;
-            output.extend(std::iter::repeat(byte).take(len));
+            output.extend(std::iter::repeat_n(byte, len));
         }
     }
 
@@ -1735,14 +1734,12 @@ where
 {
     let mut code = [0u8; 1];
     input.read_exact(&mut code)?;
-    let compression_type =
-        CompressionType::from_code(code[0]).map_err(|err| err)?;
+    let compression_type = CompressionType::from_code(code[0])?;
     let mut level = [0u8; 1];
     input.read_exact(&mut level)?;
     let compression_level = i8::from_le_bytes(level);
     input.read_exact(&mut code)?;
-    let pre_compression_transform =
-        CompressionTransform::from_code(code[0]).map_err(|err| err)?;
+    let pre_compression_transform = CompressionTransform::from_code(code[0])?;
     let compression_dict_len = {
         let mut len = [0u8; 4];
         input.read_exact(&mut len)?;

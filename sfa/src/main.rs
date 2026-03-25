@@ -1088,9 +1088,7 @@ fn faidx(
     strict: bool,
 ) -> CliResult
 {
-    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        return Err(reason);
-    }
+    inspect_incompatible_sfasta_profile(input, strict)?;
 
     let line_length = if no_wrap { usize::MAX } else { line_length };
     if line_length == 0 {
@@ -1112,8 +1110,7 @@ fn faidx(
             threads,
             async_mode,
             line_length,
-        )
-        .map_err(|reason| reason)?;
+        )?;
         total_missing = missing;
 
         if total_missing > 0 {
@@ -1243,9 +1240,7 @@ fn view(
     strict: bool,
 ) -> CliResult
 {
-    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        return Err(reason);
-    }
+    inspect_incompatible_sfasta_profile(input, strict)?;
 
     let sfasta_filename = input;
 
@@ -1359,9 +1354,7 @@ fn split_ranges(total: usize, parts: usize) -> Vec<(usize, usize)>
 
 fn list(input: &str, strict: bool) -> CliResult
 {
-    if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
-        return Err(reason);
-    }
+    inspect_incompatible_sfasta_profile(input, strict)?;
 
     let sfasta_filename = input;
 
