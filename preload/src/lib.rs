@@ -2,7 +2,8 @@ use mimalloc::MiMalloc;
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString},
-    io::{self, Read},
+    io::{self, Read, Write},
+    os::fd::FromRawFd,
     sync::{
         mpsc::{self, Receiver, SyncSender},
         Arc, OnceLock,
@@ -71,6 +72,8 @@ type MMapFn = unsafe extern "C" fn(
     c_long,
 ) -> *mut c_void;
 type MUnmapFn = unsafe extern "C" fn(*mut c_void, libc::size_t) -> c_int;
+type FOpenFn =
+    unsafe extern "C" fn(*const c_char, *const c_char) -> *mut libc::FILE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GzMode
@@ -101,6 +104,7 @@ struct PreloadConfig
     decode_threads: usize,
     prefetch_records: usize,
     path_fallback: bool,
+    plain_hooks: bool,
     fadvise: FadviseMode,
 }
 
@@ -112,6 +116,7 @@ impl Default for PreloadConfig
             decode_threads: 4,
             prefetch_records: 16,
             path_fallback: true,
+            plain_hooks: true,
             fadvise: FadviseMode::Random,
         }
     }
@@ -144,6 +149,40 @@ struct VirtualReader
     cursor: usize,
     buffer: Vec<u8>,
     exhausted: bool,
+}
+
+thread_local! {
+    static INTERNAL_PLAIN_HOOK_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PlainHookGuard;
+
+impl PlainHookGuard
+{
+    fn enter() -> Option<Self>
+    {
+        let mut acquired = false;
+        INTERNAL_PLAIN_HOOK_GUARD.with(|guard| {
+            if !guard.get() {
+                guard.set(true);
+                acquired = true;
+            }
+        });
+        acquired.then_some(Self)
+    }
+}
+
+fn plain_hook_reentry_active() -> bool
+{
+    INTERNAL_PLAIN_HOOK_GUARD.with(|guard| guard.get())
+}
+
+impl Drop for PlainHookGuard
+{
+    fn drop(&mut self)
+    {
+        INTERNAL_PLAIN_HOOK_GUARD.with(|guard| guard.set(false));
+    }
 }
 
 impl VirtualReader
@@ -310,6 +349,7 @@ impl GzFile
                 VirtualReader::open(&resolved_path, format).ok()
             }) {
                 Some(reader) => {
+                    let _guard = PlainHookGuard::enter();
                     if let Ok(file) = std::fs::File::open(&*resolved_path) {
                         let _ = apply_fadvise(&file);
                     }
@@ -757,6 +797,24 @@ fn detect_virtual_format(path: &str) -> Option<VirtualFormat>
     None
 }
 
+fn detect_direct_virtual_format(path: &str) -> Option<VirtualFormat>
+{
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".sfasta") || lower.ends_with(".sfa") {
+        return Some(VirtualFormat::Sfasta);
+    }
+    #[cfg(feature = "binseq-backend")]
+    {
+        if lower.ends_with(".cbq")
+            || lower.ends_with(".vbq")
+            || lower.ends_with(".bq")
+        {
+            return Some(VirtualFormat::Binseq);
+        }
+    }
+    None
+}
+
 fn is_read_mode(mode: &str) -> bool
 {
     mode.contains('r') && !mode.contains('w')
@@ -918,6 +976,10 @@ where
             get("SFASTA_PRELOAD_DISABLE_FALLBACK"),
             false,
         ),
+        plain_hooks: !parse_bool_value(
+            get("SFASTA_PRELOAD_DISABLE_PLAIN_HOOKS"),
+            false,
+        ),
         fadvise: parse_fadvise_value(get("SFASTA_PRELOAD_FADVISE")),
     }
 }
@@ -926,6 +988,15 @@ fn preload_config() -> &'static PreloadConfig
 {
     static CONFIG: OnceLock<PreloadConfig> = OnceLock::new();
     CONFIG.get_or_init(|| build_preload_config(|key| std::env::var(key).ok()))
+}
+
+fn plain_hooks_enabled() -> bool
+{
+    preload_config().plain_hooks
+        && std::env::var("LD_PRELOAD")
+            .ok()
+            .map(|value| value.contains("libsfasta_translator.so"))
+            .unwrap_or(false)
 }
 
 fn open_virtual_backend(
@@ -940,8 +1011,69 @@ fn open_virtual_backend(
     }
 }
 
+fn direct_plain_virtual_backend(path: &str) -> Option<(String, VirtualFormat)>
+{
+    if !plain_hooks_enabled() {
+        return None;
+    }
+    let _guard = PlainHookGuard::enter()?;
+    detect_direct_virtual_format(path).map(|format| (path.to_string(), format))
+}
+
+fn spawn_plain_virtual_fd(
+    path: &str,
+    format: VirtualFormat,
+) -> io::Result<c_int>
+{
+    let mut fds = [0; 2];
+    let pipe_result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if pipe_result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    let path = path.to_string();
+    thread::spawn(move || {
+        let Some(_guard) = PlainHookGuard::enter() else {
+            unsafe {
+                libc::close(write_fd);
+            }
+            return;
+        };
+        let mut file = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        let mut reader = match VirtualReader::open(&path, format) {
+            Ok(reader) => reader,
+            Err(_) => return,
+        };
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if file.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(read_fd)
+}
+
+fn open_plain_virtual_fd(path: &str) -> io::Result<Option<c_int>>
+{
+    let Some((resolved, format)) = direct_plain_virtual_backend(path) else {
+        return Ok(None);
+    };
+    spawn_plain_virtual_fd(&resolved, format).map(Some)
+}
+
 fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
 {
+    let _guard = PlainHookGuard::enter();
     let metadata = std::fs::metadata(path)?;
     if metadata.len() < 128 {
         return Err(io::Error::new(
@@ -960,6 +1092,7 @@ fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
 #[cfg(feature = "binseq-backend")]
 fn open_binseq_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
 {
+    let _guard = PlainHookGuard::enter();
     let reader = BinseqReader::new(path).map_err(|err| {
         io::Error::new(io::ErrorKind::InvalidData, err.to_string())
     })?;
@@ -1530,6 +1663,29 @@ fn resolve_munmap() -> MUnmapFn
     })
 }
 
+fn resolve_fopen() -> FOpenFn
+{
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"fopen\0".as_ptr() as *const _);
+        if sym.is_null() {
+            panic!("preload: unable to resolve symbol fopen");
+        }
+        std::mem::transmute(sym)
+    }
+}
+
+fn resolve_fopen64() -> FOpenFn
+{
+    unsafe {
+        let sym =
+            libc::dlsym(libc::RTLD_NEXT, b"fopen64\0".as_ptr() as *const _);
+        if sym.is_null() {
+            return resolve_fopen();
+        }
+        std::mem::transmute(sym)
+    }
+}
+
 fn resolve_uncompress() -> UncompressFn
 {
     static SYMBOL: OnceLock<UncompressFn> = OnceLock::new();
@@ -1559,6 +1715,16 @@ fn resolve_zlib_version() -> ZlibVersionFn
 fn real_gzopen() -> GzOpenFn
 {
     resolve_gzopen()
+}
+
+fn real_fopen() -> FOpenFn
+{
+    resolve_fopen()
+}
+
+fn real_fopen64() -> FOpenFn
+{
+    resolve_fopen64()
 }
 
 fn real_gzread() -> GzReadFn
@@ -2104,6 +2270,67 @@ pub extern "C" fn zlibVersion() -> *const c_char
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn sfasta_fopen_impl(
+    pathname: *const c_char,
+    mode: *const c_char,
+    use_fopen64: c_int,
+) -> *mut libc::FILE
+{
+    let passthrough = || {
+        if use_fopen64 != 0 {
+            real_fopen64()(pathname, mode)
+        } else {
+            real_fopen()(pathname, mode)
+        }
+    };
+
+    if pathname.is_null() || mode.is_null() || plain_hook_reentry_active() {
+        return passthrough();
+    }
+
+    let Some(mode_str) = unsafe { CStr::from_ptr(mode) }.to_str().ok() else {
+        return passthrough();
+    };
+    if !is_read_mode(mode_str) {
+        return passthrough();
+    }
+
+    let Some(path_str) = unsafe { CStr::from_ptr(pathname) }.to_str().ok()
+    else {
+        return passthrough();
+    };
+
+    match open_plain_virtual_fd(path_str) {
+        Ok(Some(fd)) => {
+            let file = libc::fdopen(fd, mode);
+            if file.is_null() {
+                let _ = libc::close(fd);
+            }
+            file
+        }
+        Ok(None) | Err(_) => passthrough(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fopen(
+    pathname: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE
+{
+    sfasta_fopen_impl(pathname, mode, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fopen64(
+    pathname: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE
+{
+    sfasta_fopen_impl(pathname, mode, 1)
+}
+
+#[no_mangle]
 pub extern "C" fn gzopen64(
     path: *const c_char,
     mode: *const c_char,
@@ -2210,6 +2437,19 @@ mod tests
         assert_eq!(
             detect_virtual_format("sample.vbq"),
             Some(VirtualFormat::Binseq)
+        );
+    }
+
+    #[test]
+    fn detect_direct_virtual_sfasta_extension()
+    {
+        assert_eq!(
+            detect_direct_virtual_format("sample.sfasta"),
+            Some(VirtualFormat::Sfasta)
+        );
+        assert_eq!(
+            detect_direct_virtual_format("sample.sfa"),
+            Some(VirtualFormat::Sfasta)
         );
     }
 
@@ -2346,6 +2586,7 @@ mod tests
             "SFASTA_PRELOAD_THREADS" => Some("999".to_string()),
             "SFASTA_PRELOAD_PREFETCH_RECORDS" => Some("0".to_string()),
             "SFASTA_PRELOAD_DISABLE_FALLBACK" => Some("true".to_string()),
+            "SFASTA_PRELOAD_DISABLE_PLAIN_HOOKS" => Some("true".to_string()),
             "SFASTA_PRELOAD_FADVISE" => Some("sequential".to_string()),
             _ => None,
         });
@@ -2353,6 +2594,7 @@ mod tests
         assert_eq!(config.decode_threads, 64);
         assert_eq!(config.prefetch_records, 1);
         assert!(!config.path_fallback);
+        assert!(!config.plain_hooks);
         assert_eq!(config.fadvise, FadviseMode::Sequential);
     }
 

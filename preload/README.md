@@ -17,6 +17,11 @@ changes.
 With the optional `binseq-backend` cargo feature enabled, the same shim can also
 serve `.cbq` / `.vbq` / `.bq` BINSEQ files through the same zlib-facing path.
 
+In addition to the gzip/BGZF path, the shim now exposes direct `.sfasta` / `.sfa`
+and `.cbq` / `.vbq` / `.bq` inputs to `fopen`/stdio-style consumers as a read-only
+FASTA stream. This path is intended for sequential libc readers; random seek and
+exact plain-file emulation are still out of scope.
+
 It also supports filename substitution for common compressed FASTA suffixes:
 `.fa.gz`, `.fna.gz`, `.fasta.gz`, `.bgz`, `.fgz`, etc.  
 If a file is opened read-only and the exact filename is missing, preload will try
@@ -60,6 +65,8 @@ LD_PRELOAD=$PWD/target/release/libsfasta_translator.so \
 - mmap and munmap are passthrough to the system `libc`
 - read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
 - optional BINSEQ substitution to `.cbq` / `.vbq` / `.bq` when built with `binseq-backend`
+- direct `.sfasta` / `.sfa` and `.cbq` / `.vbq` / `.bq` support for `fopen`-style
+  plain-file consumers, emitted as FASTA text
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
 
 ## Runtime environment
@@ -85,3 +92,8 @@ re-read environment variables on hot paths.
 - `SFASTA_PRELOAD_FADVISE`
   - `random` (default), `sequential`, or `off`
   - Controls the advisory access pattern applied when the shim opens `.sfasta` files directly
+
+- `SFASTA_PRELOAD_DISABLE_PLAIN_HOOKS`
+  - Disable direct plain-file interception for `.sfasta` / `.cbq`-style paths
+  - Default: unset / plain-file hooks enabled
+  - Set to `1`, `true`, `yes`, or `on` to disable
