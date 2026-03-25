@@ -574,8 +574,8 @@ fn decode_page(
         if cursor + suffix_len > raw.len() {
             return Err("ordinal id record truncated");
         }
-        let decoded_start =
-            u32::try_from(decoded.len()).map_err(|_| "ordinal id page too large")?;
+        let decoded_start = u32::try_from(decoded.len())
+            .map_err(|_| "ordinal id page too large")?;
         decoded.extend_from_slice(&last[..prefix]);
         decoded.extend_from_slice(&raw[cursor..cursor + suffix_len]);
         let decoded_len = u32::try_from(decoded.len())
@@ -584,7 +584,8 @@ fn decode_page(
         cursor += suffix_len;
         last.clear();
         last.extend_from_slice(
-            &decoded[decoded_start as usize..(decoded_start + decoded_len) as usize],
+            &decoded[decoded_start as usize
+                ..(decoded_start + decoded_len) as usize],
         );
         ranges.push((decoded_start, decoded_len));
     }

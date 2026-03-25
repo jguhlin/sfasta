@@ -210,10 +210,7 @@ fn choose_auto_sequence_transform(
         return CompressionTransform::None;
     }
 
-    if ambiguous_ratio > 0.0
-        && ambiguous_ratio <= 0.05
-        && other_ratio == 0.0
-    {
+    if ambiguous_ratio > 0.0 && ambiguous_ratio <= 0.05 && other_ratio == 0.0 {
         CompressionTransform::Pack2BitNpos
     } else if canonical_ratio >= 0.85 && ambiguous_ratio <= 0.15 {
         CompressionTransform::Pack2BitMasked

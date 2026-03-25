@@ -441,7 +441,7 @@ impl SeqLoc
                 let end = range.end.saturating_sub(split.start);
                 new_locs.push(locs[i].slice(start..end));
                 break; // We are done if it contains the entire
-                       // range...
+            // range...
             } else if split.contains(&range.start) {
                 // Loc contains the start of the range...
                 // For example, Loc is 1500..2000 (length 500 in this Loc) and
@@ -459,7 +459,7 @@ impl SeqLoc
                 let end = range.end.saturating_sub(split.start);
                 new_locs.push(locs[i].slice(start..end));
                 break; // We are done if it contains the end of the
-                       // range...
+            // range...
             } else if split.start > range.start && split.end < range.end {
                 // Loc contains the entire range...
                 // For example, Loc is 1500..2000 (length 500 in the Loc) and
@@ -528,7 +528,7 @@ fn decode_u32_le(bytes: &[u8], offset: usize) -> u32
 
 #[inline]
 fn decode_u16_prefix(bytes: &[u8], offset: usize)
-    -> Result<usize, &'static str>
+-> Result<usize, &'static str>
 {
     let end = offset
         .checked_add(SEQLOC_PAGE_RECORD_LEN_BYTES)

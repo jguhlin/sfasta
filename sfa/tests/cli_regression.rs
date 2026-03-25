@@ -76,9 +76,7 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     assert!(viewed.contains("ACTGNNATCGNANANAN"));
     let viewed_no_wrap = run_ok({
         let mut cmd = Command::new(sfa_bin());
-        cmd.arg("view")
-            .arg("--no-wrap")
-            .arg(output.as_os_str());
+        cmd.arg("view").arg("--no-wrap").arg(output.as_os_str());
         cmd
     });
     assert!(viewed_no_wrap.starts_with(">test1 Extra data for the header!"));
@@ -142,9 +140,7 @@ fn cli_fastq_view_roundtrip()
 
     let fastq = run_ok({
         let mut cmd = Command::new(sfa_bin());
-        cmd.arg("view")
-            .arg("--fastq")
-            .arg(output.as_os_str());
+        cmd.arg("view").arg("--fastq").arg(output.as_os_str());
         cmd
     });
     assert!(fastq.starts_with("@synthetic_read_1"));

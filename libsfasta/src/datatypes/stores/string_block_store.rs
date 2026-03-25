@@ -411,12 +411,8 @@ impl StringBlockStore
         from_utf8(&string_as_bytes).unwrap().to_string()
     }
 
-    pub fn append<R>(
-        &mut self,
-        in_buf: &mut R,
-        loc: &[Loc],
-        out: &mut Vec<u8>,
-    ) where
+    pub fn append<R>(&mut self, in_buf: &mut R, loc: &[Loc], out: &mut Vec<u8>)
+    where
         R: Read + Seek + Send + Sync,
     {
         for locator in loc {

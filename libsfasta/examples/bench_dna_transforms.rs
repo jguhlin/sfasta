@@ -1,8 +1,15 @@
-use std::{env, fs::File, io::{BufRead, BufReader}};
+use std::{
+    env,
+    fs::File,
+    io::{BufRead, BufReader},
+};
 
-use libsfasta::index::compression::{CompressionConfig, CompressionTransform, CompressionType};
+use libsfasta::index::compression::{
+    CompressionConfig, CompressionTransform, CompressionType,
+};
 
-fn load_fasta_sequence_bytes(path: &str) -> Vec<u8> {
+fn load_fasta_sequence_bytes(path: &str) -> Vec<u8>
+{
     let file = File::open(path).expect("open fasta");
     let reader = BufReader::new(file);
     let mut seq = Vec::new();
@@ -16,8 +23,11 @@ fn load_fasta_sequence_bytes(path: &str) -> Vec<u8> {
     seq
 }
 
-fn main() {
-    let path = env::args().nth(1).expect("usage: bench_dna_transforms <fasta>");
+fn main()
+{
+    let path = env::args()
+        .nth(1)
+        .expect("usage: bench_dna_transforms <fasta>");
     let seq = load_fasta_sequence_bytes(&path);
     let configs = [
         ("none", CompressionTransform::None),

@@ -628,11 +628,10 @@ mod tests
             CompressionProfile::profile_yaml("default"),
         )
         .unwrap();
-        let _default_dna_profile =
-            serde_yml::from_str::<CompressionProfile>(
-                CompressionProfile::profile_yaml("default_dna"),
-            )
-            .unwrap();
+        let _default_dna_profile = serde_yml::from_str::<CompressionProfile>(
+            CompressionProfile::profile_yaml("default_dna"),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -752,9 +752,7 @@ fn unpack_nucleotides_2bit_masked_fast(
     Ok(output)
 }
 
-fn pack_nucleotides_2bit_npos(
-    input: &[u8],
-) -> Result<Vec<u8>, std::io::Error>
+fn pack_nucleotides_2bit_npos(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
 {
     let mut output =
         Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
@@ -829,16 +827,18 @@ fn pack_nucleotides_2bit_npos(
 
     let mut prev_index = 0u32;
     for idx in n_positions {
-        encode_varint_u64(u64::from(idx.saturating_sub(prev_index)), &mut output);
+        encode_varint_u64(
+            u64::from(idx.saturating_sub(prev_index)),
+            &mut output,
+        );
         prev_index = idx;
     }
 
     Ok(output)
 }
 
-fn unpack_nucleotides_2bit_npos(
-    input: &[u8],
-) -> Result<Vec<u8>, std::io::Error>
+fn unpack_nucleotides_2bit_npos(input: &[u8])
+-> Result<Vec<u8>, std::io::Error>
 {
     if input.len() < (std::mem::size_of::<u32>() * 2) {
         return Err(std::io::Error::new(
@@ -1478,20 +1478,18 @@ impl CompressionConfig
         let transformed = self.pre_compression_transform.apply(bytes)?;
 
         match self.compression_type {
-            CompressionType::ZSTD => {
-                ZSTD_COMPRESSOR.with_borrow_mut(|state| {
-                    let level = self.compression_level as i32;
-                    if state.level != level
-                        || state.dict.as_ref() != self.compression_dict.as_ref()
-                    {
-                        state.level = level;
-                        state.dict = self.compression_dict.clone();
-                        state.compressor =
-                            zstd_encoder(level, &self.compression_dict);
-                    }
-                    state.compressor.compress(&transformed)
-                })
-            }
+            CompressionType::ZSTD => ZSTD_COMPRESSOR.with_borrow_mut(|state| {
+                let level = self.compression_level as i32;
+                if state.level != level
+                    || state.dict.as_ref() != self.compression_dict.as_ref()
+                {
+                    state.level = level;
+                    state.dict = self.compression_dict.clone();
+                    state.compressor =
+                        zstd_encoder(level, &self.compression_dict);
+                }
+                state.compressor.compress(&transformed)
+            }),
             CompressionType::LZ4 => Ok(compress_prepend_size(&transformed)),
             CompressionType::NONE => {
                 log::debug!(
