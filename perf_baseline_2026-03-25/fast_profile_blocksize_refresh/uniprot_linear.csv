@@ -1,0 +1,4 @@
+command,mean,stddev,median,user,system,min,max
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/uniprot/default.sfasta >/dev/null,0.4677548923485714,0.022070136410102113,0.45989053492000004,0.3438621971428572,0.12271899428571428,0.44844119992000003,0.51601713392
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/uniprot/fast.sfasta >/dev/null,0.5930116252057144,0.040902749872138655,0.57682341792,0.3613026257142857,0.22856585142857147,0.5564699159200001,0.66030117192
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/uniprot/fastest.sfasta >/dev/null,0.5724716820628573,0.027322722003513635,0.5577935269200001,0.34647548285714286,0.22285328,0.5566895529200001,0.6304021959200001

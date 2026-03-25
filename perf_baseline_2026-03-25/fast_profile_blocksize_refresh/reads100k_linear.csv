@@ -1,0 +1,4 @@
+command,mean,stddev,median,user,system,min,max
+/mnt/data/development/sfasta/target/release/sfa view --fastq /tmp/fast_profile_blocksize_refresh/reads100k/default.sfasta >/dev/null,0.05965275927428572,0.0007141977242203796,0.05948071156,0.03602204,0.02334868857142857,0.059110731560000004,0.06113473556
+/mnt/data/development/sfasta/target/release/sfa view --fastq /tmp/fast_profile_blocksize_refresh/reads100k/fast.sfasta >/dev/null,0.09630482927428571,0.003901982262003365,0.09442850556,0.05726575428571429,0.03846554571428571,0.09296374056000001,0.10201015056
+/mnt/data/development/sfasta/target/release/sfa view --fastq /tmp/fast_profile_blocksize_refresh/reads100k/fastest.sfasta >/dev/null,0.09547333670285717,0.0006953369563625075,0.09541315156,0.05424932571428571,0.04068454571428571,0.09463388556,0.09667479156

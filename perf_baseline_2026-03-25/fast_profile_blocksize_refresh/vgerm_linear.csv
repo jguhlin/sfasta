@@ -1,0 +1,4 @@
+command,mean,stddev,median,user,system,min,max
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/vgerm/default.sfasta >/dev/null,0.22070253334285714,0.00977719082218438,0.2158500032,0.19088986,0.029779311428571428,0.21557856020000002,0.2417665672
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/vgerm/fast.sfasta >/dev/null,0.3439398237714286,0.002795000219304755,0.34336318920000003,0.30908900285714286,0.034776025714285716,0.34141691220000003,0.34987650020000005
+/mnt/data/development/sfasta/target/release/sfa view /tmp/fast_profile_blocksize_refresh/vgerm/fastest.sfasta >/dev/null,0.3610553934857143,0.0008236970625670433,0.36117802420000006,0.3175714314285714,0.04339588285714286,0.35976513720000003,0.36216514520000004
