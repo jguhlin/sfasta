@@ -119,3 +119,36 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn cli_fastq_view_roundtrip()
+{
+    let dir = temp_dir("sfasta-cli-fastq");
+    let fixture = workspace_root().join("libsfasta/test_data/test.fastq");
+    let input = dir.join("test.fastq");
+    let output = dir.join("test.sfasta");
+    fs::copy(&fixture, &input).expect("copy fixture");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg(input.as_os_str());
+        cmd
+    });
+
+    assert!(output.exists(), "converted sfasta missing");
+
+    let fastq = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg(output.as_os_str());
+        cmd
+    });
+    assert!(fastq.starts_with("@synthetic_read_1"));
+    assert!(fastq.contains("\n+\n"));
+
+    let _ = fs::remove_dir_all(dir);
+}

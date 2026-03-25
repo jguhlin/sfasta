@@ -106,6 +106,7 @@ View a file:
 
 `sfa view MyFile.sfasta`
 `sfa view --no-wrap MyFile.sfasta`
+`sfa view --fastq reads.sfasta`
 
 Archive presets use larger blocks and a wider on-disk ID index to reduce
 metadata footprint on large FASTA-heavy corpora.

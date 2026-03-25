@@ -148,6 +148,9 @@ enum Commands
         /// Emit sequence on a single line without wrapping.
         #[clap(long)]
         no_wrap: bool,
+        /// Emit FASTQ instead of FASTA. Requires quality scores.
+        #[clap(long)]
+        fastq: bool,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -388,8 +391,9 @@ fn main()
             input,
             line_length,
             no_wrap,
+            fastq,
             strict,
-        } => view(&input, line_length, no_wrap, strict),
+        } => view(&input, line_length, no_wrap, fastq, strict),
         Commands::List { input, strict } => list(&input, strict),
         Commands::Faidx {
             input,
@@ -1211,7 +1215,13 @@ fn format_faidx_record(
 }
 
 // NOTE: Line length is currently fixed in this path.
-fn view(input: &str, line_length: usize, no_wrap: bool, strict: bool)
+fn view(
+    input: &str,
+    line_length: usize,
+    no_wrap: bool,
+    fastq: bool,
+    strict: bool,
+)
 {
     if let Err(reason) = inspect_incompatible_sfasta_profile(input, strict) {
         panic!("{reason}");
@@ -1242,9 +1252,15 @@ fn view(input: &str, line_length: usize, no_wrap: bool, strict: bool)
 
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
-    sfasta
-        .write_fasta(&mut stdout, line_length)
-        .expect("Unable to stream FASTA output");
+    if fastq {
+        sfasta
+            .write_fastq(&mut stdout)
+            .expect("Unable to stream FASTQ output");
+    } else {
+        sfasta
+            .write_fasta(&mut stdout, line_length)
+            .expect("Unable to stream FASTA output");
+    }
 
     stdout.flush().expect("Unable to flush stdout buffer");
 }

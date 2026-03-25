@@ -168,6 +168,7 @@ View a file:
 ```bash
 sfa view MyFile.sfasta
 sfa view --no-wrap MyFile.sfasta
+sfa view --fastq reads.sfasta
 ```
 
 Query a file by sequence ID:

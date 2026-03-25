@@ -1380,6 +1380,7 @@ pub struct Sfasta<'sfa>
     pub index: Option<IdIndex>,
     buf: Option<RwLock<Box<dyn ReadAndSeek + Send + Sync + 'sfa>>>,
     pub sequenceblocks: Option<BytesBlockStore>,
+    pub scoresblocks: Option<BytesBlockStore>,
     pub seqlocs: Option<SeqLocsStore>,
     pub headers: Option<StringBlockStore>,
     pub ids: Option<OrdinalIdStore>,
@@ -1399,6 +1400,7 @@ impl<'sfa> Default for Sfasta<'sfa>
             index: None,
             buf: None,
             sequenceblocks: None,
+            scoresblocks: None,
             seqlocs: None,
             headers: None,
             ids: None,
@@ -2136,6 +2138,81 @@ impl<'sfa> Sfasta<'sfa>
         Ok(())
     }
 
+    /// Stream the file as FASTQ to the provided writer.
+    ///
+    /// This requires the file to carry quality scores and writes one
+    /// sequence and one quality line per record.
+    pub fn write_fastq<W>(&mut self, writer: &mut W) -> Result<(), &'static str>
+    where
+        W: Write,
+    {
+        if self.scoresblocks.is_none() {
+            return Err("FASTQ output requires quality scores");
+        }
+        let total = self.sequence_count();
+        let mut sequence_buf = Vec::new();
+        let mut scores_buf = Vec::new();
+        let mut output_buf = Vec::with_capacity(1 << 20);
+
+        for ordinal in 0..total {
+            let Some(seqloc) = self.get_seqloc(ordinal)? else {
+                continue;
+            };
+            output_buf.push(b'@');
+            {
+                let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+                self.ids
+                    .as_mut()
+                    .ok_or("Missing id store")?
+                    .append_by_ordinal(
+                        &mut *buf,
+                        ordinal as u32,
+                        &mut output_buf,
+                    )?;
+
+                if seqloc.has_headers() {
+                    output_buf.push(b' ');
+                    self.headers
+                        .as_mut()
+                        .ok_or("Missing header store")?
+                        .append(
+                            &mut *buf,
+                            seqloc.get_headers(),
+                            &mut output_buf,
+                        );
+                }
+            }
+            output_buf.push(b'\n');
+
+            self.get_sequence_from_seqloc_into(&seqloc, &mut sequence_buf)?;
+            if !seqloc.has_scores() {
+                return Err("FASTQ output requires quality scores");
+            }
+            output_buf.extend_from_slice(&sequence_buf);
+            output_buf.push(b'\n');
+            output_buf.push(b'+');
+            output_buf.push(b'\n');
+            self.get_scores_from_seqloc_into(&seqloc, &mut scores_buf)?;
+            output_buf.extend_from_slice(&scores_buf);
+            output_buf.push(b'\n');
+
+            if output_buf.len() >= 1 << 20 {
+                writer
+                    .write_all(&output_buf)
+                    .map_err(|_| "Unable to write FASTQ output")?;
+                output_buf.clear();
+            }
+        }
+
+        if !output_buf.is_empty() {
+            writer
+                .write_all(&output_buf)
+                .map_err(|_| "Unable to write FASTQ output")?;
+        }
+
+        Ok(())
+    }
+
     /// Retrieve sequence bytes only from a set of `Loc` ranges.
     pub fn get_sequence_only_by_locs(
         &mut self,
@@ -2303,6 +2380,67 @@ impl<'sfa> Sfasta<'sfa>
                 .as_mut()
                 .unwrap()
                 .mask_sequence(&mut *buf, seqloc.get_masking(), out);
+        }
+
+        Ok(())
+    }
+
+    /// Retrieve quality-score bytes for a `SeqLoc` into a
+    /// caller-provided buffer.
+    pub fn get_scores_from_seqloc_into(
+        &mut self,
+        seqloc: &SeqLoc,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str>
+    {
+        if !seqloc.has_scores() {
+            out.clear();
+            return Ok(());
+        }
+
+        let total_len = if seqloc.has_fixed_scores() {
+            seqloc.fixed_scores_len as usize
+        } else {
+            seqloc
+                .get_scores()
+                .iter()
+                .fold(0usize, |acc, loc| acc + loc.len as usize)
+        };
+        out.clear();
+        if out.capacity() < total_len {
+            out.reserve(total_len - out.capacity());
+        }
+
+        let block_size = self.get_block_size();
+        let buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+        let store = self.scoresblocks.as_mut().ok_or("Missing score store")?;
+
+        if seqloc.has_fixed_scores() {
+            let mut logical_offset = seqloc.fixed_scores_base_offset
+                + (u64::from(seqloc.fixed_record_index)
+                    * u64::from(seqloc.fixed_scores_len));
+            let block_size_u64 = u64::from(block_size);
+            let mut remaining = seqloc.fixed_scores_len;
+            while remaining > 0 {
+                let block = u32::try_from(logical_offset / block_size_u64)
+                    .map_err(|_| "fixed score block overflow")?;
+                let block_start =
+                    u32::try_from(logical_offset % block_size_u64)
+                        .map_err(|_| "fixed score start overflow")?;
+                let available = block_size.saturating_sub(block_start);
+                let take = remaining.min(available);
+                store.append_loc(
+                    &mut *buf,
+                    &Loc::new(block, block_start, take),
+                    out,
+                );
+                logical_offset = logical_offset.saturating_add(u64::from(take));
+                remaining = remaining.saturating_sub(take);
+            }
+        } else {
+            for loc in seqloc.get_scores() {
+                store.append_loc(&mut *buf, loc, out);
+            }
         }
 
         Ok(())
@@ -2973,6 +3111,24 @@ impl<'sfa> SfastaParser<'sfa>
         }
 
         sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
+
+        if let Some(scores_loc) = sfasta.directory.scores_loc {
+            let scoresblocks =
+                BytesBlockStore::from_buffer_with_compression_config(
+                    &mut in_buf,
+                    scores_loc.get(),
+                    Some(&active_profile.data.quality),
+                );
+
+            if scoresblocks.is_err() {
+                return Result::Err(format!(
+                    "Error reading SFASTA score blocks: {:?}",
+                    scoresblocks.err()
+                ));
+            }
+
+            sfasta.scoresblocks = Some(scoresblocks.unwrap());
+        }
 
         log::info!("Opening Headers");
         if sfasta.directory.headers_loc.is_some() {
