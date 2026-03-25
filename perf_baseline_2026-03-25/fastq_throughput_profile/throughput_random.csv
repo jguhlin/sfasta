@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+/mnt/data/development/sfasta/bench_helpers/sfasta_random_fetch/target/release/sfasta_random_fetch default.sfasta /mnt/data/development/sfasta/perf_baseline_2026-03-25/compare_reads100k/work/reads100k_ordinals_200.txt 8,0.01615543550857143,0.0008335285935195142,0.016328900080000004,0.021627637142857144,0.035708551428571426,0.014761121080000002,0.017000532080000002
+/mnt/data/development/sfasta/bench_helpers/sfasta_random_fetch/target/release/sfasta_random_fetch throughput.sfasta /mnt/data/development/sfasta/perf_baseline_2026-03-25/compare_reads100k/work/reads100k_ordinals_200.txt 8,0.020805541651428578,0.0013785562436666435,0.021309288080000002,0.05424906571428571,0.03700840857142857,0.01877732508,0.02298808608
