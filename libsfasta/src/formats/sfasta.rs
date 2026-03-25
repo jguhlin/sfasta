@@ -2987,7 +2987,7 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Option<SeqLoc>, &'static str>
     {
         // assert!(i < self.len(), "Index out of bounds");
-        assert!(i < std::u32::MAX as usize, "Index out of bounds");
+        assert!(i < u32::MAX as usize, "Index out of bounds");
 
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs

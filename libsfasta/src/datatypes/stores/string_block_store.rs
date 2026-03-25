@@ -272,10 +272,8 @@ impl StringBlockStoreBuilder
             .add(input)
             .expect("Failed to add string to block store");
         if self.build_record_index {
-            let (offset, len) = logical_offset_len_from_locs(
-                &locs,
-                self.inner.block_size as u32,
-            );
+            let (offset, len) =
+                logical_offset_len_from_locs(&locs, self.inner.block_size);
             self.record_index.push(offset);
             self.logical_end_offset = offset.saturating_add(u64::from(len));
         }
@@ -289,10 +287,8 @@ impl StringBlockStoreBuilder
             .add_bytes(input)
             .expect("Failed to add string to block store");
         if self.build_record_index {
-            let (offset, len) = logical_offset_len_from_locs(
-                &locs,
-                self.inner.block_size as u32,
-            );
+            let (offset, len) =
+                logical_offset_len_from_locs(&locs, self.inner.block_size);
             self.record_index.push(offset);
             self.logical_end_offset = offset.saturating_add(u64::from(len));
         }
@@ -335,14 +331,11 @@ impl StringBlockStore
     where
         R: Read + Seek + Send + Sync + BufRead,
     {
-        let inner = match BytesBlockStore::from_buffer_with_compression_config(
+        let inner = BytesBlockStore::from_buffer_with_compression_config(
             &mut in_buf,
             starting_pos,
             stream_compression,
-        ) {
-            Ok(inner) => inner,
-            Err(e) => return Err(e),
-        };
+        )?;
 
         in_buf.seek(std::io::SeekFrom::Start(starting_pos)).unwrap();
         let profile_id = read_u8_le(&mut in_buf).map_err(|e| {
@@ -359,10 +352,7 @@ impl StringBlockStore
         read_u32_le(&mut in_buf)
             .map_err(|e| format!("Error decoding string block size: {e}"))?;
 
-        let record_index_pos = match read_u64_le(&mut in_buf) {
-            Ok(pos) => pos,
-            Err(_) => 0,
-        };
+        let record_index_pos = read_u64_le(&mut in_buf).unwrap_or_default();
         let record_index = if record_index_pos > 0 {
             Some(
                 PagedArray::from_buffer(&mut in_buf, record_index_pos)
