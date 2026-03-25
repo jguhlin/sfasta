@@ -1,0 +1,3 @@
+command,mean,stddev,median,user,system,min,max
+./target/release/sfa view --fastq perf_baseline_2026-03-25/compare_reads100k/work/reads100k.sfasta >/dev/null,0.08323935082,0.006349964097163674,0.08426861062,0.05828854,0.02451176,0.07596280062,0.09160354962
+./target/release/sfa view --fastq --threads 8 perf_baseline_2026-03-25/compare_reads100k/work/reads100k.sfasta >/dev/null,0.07285345022,0.00304506244965219,0.07353841262000001,0.11192914000000001,0.15504775999999998,0.06838085362,0.07594051762

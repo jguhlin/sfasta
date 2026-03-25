@@ -169,6 +169,7 @@ View a file:
 sfa view MyFile.sfasta
 sfa view --no-wrap MyFile.sfasta
 sfa view --fastq reads.sfasta
+sfa view --fastq --threads 8 reads.sfasta
 ```
 
 Query a file by sequence ID:

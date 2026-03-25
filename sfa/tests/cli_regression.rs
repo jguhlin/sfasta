@@ -150,5 +150,16 @@ fn cli_fastq_view_roundtrip()
     assert!(fastq.starts_with("@synthetic_read_1"));
     assert!(fastq.contains("\n+\n"));
 
+    let fastq_parallel = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--threads")
+            .arg("2")
+            .arg(output.as_os_str());
+        cmd
+    });
+    assert_eq!(fastq, fastq_parallel);
+
     let _ = fs::remove_dir_all(dir);
 }

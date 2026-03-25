@@ -2146,15 +2146,29 @@ impl<'sfa> Sfasta<'sfa>
     where
         W: Write,
     {
+        let total = self.sequence_count();
+        self.write_fastq_range(writer, 0, total)
+    }
+
+    /// Stream a contiguous ordinal range as FASTQ to the provided
+    /// writer.
+    pub fn write_fastq_range<W>(
+        &mut self,
+        writer: &mut W,
+        start: usize,
+        end: usize,
+    ) -> Result<(), &'static str>
+    where
+        W: Write,
+    {
         if self.scoresblocks.is_none() {
             return Err("FASTQ output requires quality scores");
         }
-        let total = self.sequence_count();
         let mut sequence_buf = Vec::new();
         let mut scores_buf = Vec::new();
         let mut output_buf = Vec::with_capacity(1 << 20);
 
-        for ordinal in 0..total {
+        for ordinal in start..end {
             let Some(seqloc) = self.get_seqloc(ordinal)? else {
                 continue;
             };

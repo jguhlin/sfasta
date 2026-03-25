@@ -151,6 +151,10 @@ enum Commands
         /// Emit FASTQ instead of FASTA. Requires quality scores.
         #[clap(long)]
         fastq: bool,
+        /// Worker threads for linear export. Values >1 are currently
+        /// used only for FASTQ export.
+        #[clap(short, long, default_value_t = 1)]
+        threads: usize,
         /// Reject files using unknown compression profiles
         #[clap(long)]
         strict: bool,
@@ -392,8 +396,9 @@ fn main()
             line_length,
             no_wrap,
             fastq,
+            threads,
             strict,
-        } => view(&input, line_length, no_wrap, fastq, strict),
+        } => view(&input, line_length, no_wrap, fastq, threads, strict),
         Commands::List { input, strict } => list(&input, strict),
         Commands::Faidx {
             input,
@@ -1220,6 +1225,7 @@ fn view(
     line_length: usize,
     no_wrap: bool,
     fastq: bool,
+    threads: usize,
     strict: bool,
 )
 {
@@ -1253,9 +1259,54 @@ fn view(
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
     if fastq {
-        sfasta
-            .write_fastq(&mut stdout)
-            .expect("Unable to stream FASTQ output");
+        if threads > 1 {
+            let total = sfasta.sequence_count();
+            let threads = threads.max(1).min(total.max(1));
+            let ranges = split_ranges(total, threads);
+            let mut handles = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let input = input.to_string();
+                handles.push(std::thread::spawn(
+                    move || -> Result<Vec<u8>, String> {
+                        let file = File::open(&input)
+                            .map_err(|e| format!("Unable to open file: {e}"))?;
+                        #[cfg(unix)]
+                        nix::fcntl::posix_fadvise(
+                            &file,
+                            0,
+                            0,
+                            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
+                        )
+                        .map_err(|e| format!("Fadvise Failed: {e}"))?;
+
+                        let mut local = SfastaParser::open_from_buffer(
+                            BufReader::new(file),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut buf = Vec::new();
+                        local
+                            .write_fastq_range(&mut buf, start, end)
+                            .map_err(|e| e.to_string())?;
+                        Ok(buf)
+                    },
+                ));
+            }
+
+            for handle in handles {
+                let chunk = handle
+                    .join()
+                    .map_err(|_| "FASTQ export worker panicked")
+                    .expect("FASTQ export worker failed")
+                    .expect("FASTQ export worker failed");
+                stdout
+                    .write_all(&chunk)
+                    .expect("Unable to stream FASTQ output");
+            }
+        } else {
+            sfasta
+                .write_fastq(&mut stdout)
+                .expect("Unable to stream FASTQ output");
+        }
     } else {
         sfasta
             .write_fasta(&mut stdout, line_length)
@@ -1263,6 +1314,24 @@ fn view(
     }
 
     stdout.flush().expect("Unable to flush stdout buffer");
+}
+
+fn split_ranges(total: usize, parts: usize) -> Vec<(usize, usize)>
+{
+    let parts = parts.max(1);
+    let base = total / parts;
+    let extra = total % parts;
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(parts);
+    for i in 0..parts {
+        let len = base + usize::from(i < extra);
+        let end = start + len;
+        if start != end {
+            out.push((start, end));
+        }
+        start = end;
+    }
+    out
 }
 
 fn list(input: &str, strict: bool)
