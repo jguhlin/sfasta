@@ -19,6 +19,7 @@ const HASH_MAGIC: &[u8; 4] = b"SFHI";
 const VERSION: u32 = 1;
 const GROUP_TARGET_BYTES: usize = 512 * 1024;
 const LANE_CHUNK_TARGET_BYTES: usize = 128 * 1024;
+const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
 const MAX_RECORDS_PER_GROUP: usize = 4096;
 const HASH_BUCKET_TARGET: u64 = 128;
 
@@ -847,6 +848,10 @@ impl RecordGroupWriter
             });
         }
 
+        let sequence_chunk_target =
+            choose_lane_chunk_target(&metas, LaneKind::Sequence);
+        let quality_chunk_target =
+            choose_lane_chunk_target(&metas, LaneKind::Quality);
         let metadata = encode_record_metadata(&metas);
         output.write_all(GROUP_MAGIC)?;
         write_u32(output, metas.len() as u32)?;
@@ -856,9 +861,17 @@ impl RecordGroupWriter
         write_u64(output, qualities.len() as u64)?;
         write_u64(output, metadata.len() as u64)?;
         let sequence_chunks =
-            compress_lane_chunks(&self.codecs.sequences, &sequences)?;
+            compress_lane_chunks(
+                &self.codecs.sequences,
+                &sequences,
+                sequence_chunk_target,
+            )?;
         let quality_chunks =
-            compress_lane_chunks(&self.codecs.qualities, &qualities)?;
+            compress_lane_chunks(
+                &self.codecs.qualities,
+                &qualities,
+                quality_chunk_target,
+            )?;
         write_u32(output, sequence_chunks.len() as u32)?;
         write_u32(output, quality_chunks.len() as u32)?;
         write_compressed_lane(output, &self.codecs.ids, &ids)?;
@@ -935,15 +948,17 @@ struct EncodedChunk
 fn compress_lane_chunks(
     codec: &CompressionConfig,
     bytes: &[u8],
+    chunk_target: usize,
 ) -> io::Result<Vec<EncodedChunk>>
 {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
+    let chunk_target = chunk_target.max(1);
     let mut chunks = Vec::new();
     let mut start = 0usize;
     while start < bytes.len() {
-        let end = (start + LANE_CHUNK_TARGET_BYTES).min(bytes.len());
+        let end = (start + chunk_target).min(bytes.len());
         chunks.push(EncodedChunk {
             uncompressed_start: start as u32,
             uncompressed_len: (end - start) as u32,
@@ -952,6 +967,33 @@ fn compress_lane_chunks(
         start = end;
     }
     Ok(chunks)
+}
+
+fn choose_lane_chunk_target(records: &[RecordMeta], lane: LaneKind) -> usize
+{
+    if records.is_empty() {
+        return LANE_CHUNK_TARGET_BYTES;
+    }
+
+    let has_qualities = records.iter().any(|record| record.quality_len > 0);
+    let max_record_len = records
+        .iter()
+        .map(|record| match lane {
+            LaneKind::Sequence => record.sequence_len,
+            LaneKind::Quality => record.quality_len,
+        })
+        .max()
+        .unwrap_or(0);
+
+    match lane {
+        LaneKind::Sequence
+            if !has_qualities && max_record_len <= PROTEIN_LIKE_MAX_RECORD_LEN =>
+        {
+            usize::MAX
+        }
+        LaneKind::Quality => usize::MAX,
+        _ => LANE_CHUNK_TARGET_BYTES,
+    }
 }
 
 fn write_chunked_lane<W>(

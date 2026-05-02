@@ -85,3 +85,48 @@ Subchunking helps `faidx`, especially reads100k, but does not yet solve Uniprot
 random access and harms FASTA linear output and protein size. The next likely
 direction is adaptive chunking: keep whole-group sequence lanes for small protein
 records and use subchunks only for large records or FASTQ quality-heavy data.
+
+## Adaptive-Lane Checkpoint
+
+The next follow-up makes chunking lane-aware:
+
+- Protein-like FASTA groups keep whole-group sequence compression when the group
+  has no qualities and record lengths are small.
+- Sequence lanes still use 128 KiB subchunks for FASTQ and long-record groups.
+- Quality lanes use whole-group compression to recover FASTQ size and streaming
+  speed; `faidx` does not emit qualities.
+
+### Sizes
+
+| Corpus | Old sfasta | Adaptive record groups | Delta |
+| --- | ---: | ---: | ---: |
+| Uniprot | `81,303,460` | `82,663,729` | `+1.67%` |
+| Vgerm | `42,590,973` | `41,626,976` | `-2.26%` |
+| reads100k | `5,876,597` | `6,377,682` | `+8.53%` |
+
+### Linear Output
+
+| Corpus | Command | Old mean | Adaptive mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfa view` | `485.6 ms` | `552.2 ms` |
+| Uniprot | `sfa view --no-wrap` | `486.7 ms` | `522.0 ms` |
+| Vgerm | `sfa view` | `233.8 ms` | `297.8 ms` |
+| Vgerm | `sfa view --no-wrap` | `229.5 ms` | `299.6 ms` |
+| reads100k | `sfa view --fastq --threads 4` | `58.3 ms` | `45.0 ms` |
+
+### Random Access
+
+| Corpus | Command | Old mean | Adaptive mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfasta_random_fetch ... 8` | `24.8 ms` | `84.4 ms` |
+| Uniprot | `sfa faidx ... --threads 8 --no-wrap` | `58.6 ms` | `99.7 ms` |
+| reads100k | `sfasta_random_fetch ... 8` | `16.1 ms` | `55.7 ms` |
+| reads100k | `sfa faidx ... --threads 8 --no-wrap` | `49.2 ms` | `32.1 ms` |
+
+### Interpretation
+
+Adaptive chunking recovers protein size while preserving the reads100k `faidx`
+win and improving FASTQ streaming. It still misses the original FASTA linear and
+Uniprot random-access targets, which suggests the next experiment should focus
+on reducing per-record and per-group decode overhead rather than only changing
+chunk size.
