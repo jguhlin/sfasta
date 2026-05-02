@@ -1727,21 +1727,13 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<Option<Sequence>>, &'static str>
     {
         if self.record_groups.is_some() {
-            let ordinals = self.lookup_ordinals(ids)?;
-            let mut out = Vec::with_capacity(ids.len());
-            for (query_idx, ordinal) in ordinals.into_iter().enumerate() {
-                match ordinal {
-                    Some(ordinal) => {
-                        let record = self.get_sequence_by_index(ordinal as usize)?;
-                        out.push(record.filter(|record| {
-                            record.id.as_deref()
-                                == Some(ids[query_idx].as_bytes())
-                        }));
-                    }
-                    None => out.push(None),
-                }
-            }
-            return Ok(out);
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequences_by_ids(&mut buf, ids)
+                .map_err(|_| "Unable to decode record-group sequences");
         }
         assert!(self.index.is_some(), "Sfasta index not present");
 

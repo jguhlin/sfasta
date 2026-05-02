@@ -46,3 +46,42 @@ are FASTQ linear output and Vgerm size. The next architecture step should avoid
 inflating whole 512 KiB sequence lanes for sparse random access, likely by adding
 independently compressed sequence subchunks inside each group while retaining
 group-level ID/header metadata.
+
+## Chunked-Lane Checkpoint
+
+Follow-up changes split sequence and quality lanes into independently compressed
+128 KiB subchunks inside each record group. ID, header, and record metadata lanes
+remain group-wide. Batch `faidx` now groups hits by record group and reuses
+decoded sequence chunks within the batch.
+
+### Sizes
+
+| Corpus | Old sfasta | Chunked record groups | Delta |
+| --- | ---: | ---: | ---: |
+| Uniprot | `81,303,460` | `86,520,771` | `+6.42%` |
+| Vgerm | `42,590,973` | `41,626,976` | `-2.26%` |
+| reads100k | `5,876,597` | `6,380,676` | `+8.58%` |
+
+### Linear Output
+
+| Corpus | Command | Old mean | Chunked mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfa view` | `485.6 ms` | `605.2 ms` |
+| Vgerm | `sfa view` | `233.8 ms` | `286.7 ms` |
+| reads100k | `sfa view --fastq --threads 4` | `58.3 ms` | `49.8 ms` |
+
+### Random Access
+
+| Corpus | Command | Old mean | Chunked mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfasta_random_fetch ... 8` | `24.8 ms` | `76.2 ms` |
+| Uniprot | `sfa faidx ... --threads 8 --no-wrap` | `58.6 ms` | `92.6 ms` |
+| reads100k | `sfasta_random_fetch ... 8` | `16.1 ms` | `55.1 ms` |
+| reads100k | `sfa faidx ... --threads 8 --no-wrap` | `49.2 ms` | `36.5 ms` |
+
+### Interpretation
+
+Subchunking helps `faidx`, especially reads100k, but does not yet solve Uniprot
+random access and harms FASTA linear output and protein size. The next likely
+direction is adaptive chunking: keep whole-group sequence lanes for small protein
+records and use subchunks only for large records or FASTQ quality-heavy data.
