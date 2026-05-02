@@ -244,3 +244,36 @@ compact checkpoint (`82.6 ms` -> `77.8 ms`) without changing file size. The
 dictionary/chunked protein lane remains opt-in: it reads correctly now, but it
 adds about `6.6%` over compact record groups for essentially the same random
 access time in this smoke run.
+
+## Sequence-Only Group-Core Checkpoint
+
+This follow-up adds a metadata-only record-group loader for ordinal sequence
+reads. Sequence-byte, sequence-window, sequence-length, and batched ordinal
+fetches now skip ID/header lane decompression and load only record metadata plus
+the sequence chunk table.
+
+### Uniprot Smoke Numbers
+
+| Command / artifact | Mean / size |
+| --- | ---: |
+| default record-group size | `78,244,814` bytes |
+| `sfa view --threads 4` | `308.2 ms` |
+| `sfasta_random_fetch ... 8` | `50.9 ms` |
+| `sfa faidx --threads 8 --no-wrap` | `169.8 ms` |
+
+### Broader Checks
+
+| Corpus | Command | Mean |
+| --- | --- | ---: |
+| Vgerm | `sfa view --threads 4` | `460.1 ms` |
+| Vgerm | `sfasta_random_fetch ... 8` | `326.8 ms` |
+| reads100k | `sfa view --fastq --threads 4` | `48.6 ms` |
+| reads100k | `sfasta_random_fetch ... 8` | `17.7 ms` |
+
+### Interpretation
+
+This is a clear keep: Uniprot ordinal random access improves from the previous
+batch checkpoint (`77.8 ms` -> `50.9 ms`) with no file-size change, and the
+FASTQ linear checkpoint stays within the `5%` acceptance threshold. `faidx`
+still needs a separate fix because exact ID verification and FASTA output need
+ID/header data.

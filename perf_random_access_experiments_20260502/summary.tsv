@@ -1,0 +1,12 @@
+experiment	corpus	artifact_bytes	command	mean_ms	stddev_ms	notes
+checkpoint	uniprot	78244814	sfa view --threads 4	323.3		previous README smoke number
+checkpoint	uniprot	78244814	sfasta_random_fetch ... 8	77.8		previous README smoke number
+checkpoint	reads100k	5759579	sfa view --fastq --threads 4	46.8		compact checkpoint
+checkpoint	reads100k	5759579	sfasta_random_fetch ... 8	62.2		compact checkpoint
+experiment_a	uniprot	78244814	sfa view --threads 4	308.2	7.4	7 runs
+experiment_a	uniprot	78244814	sfasta_random_fetch ... 8	50.9	1.2	200 ordinals, seed 7, 8 threads
+experiment_a	uniprot	78244814	sfa faidx --threads 8 --no-wrap	169.8	3.7	200 IDs, seed 7
+experiment_a	vgerm	41626057	sfa view --threads 4	460.1	13.4	7 runs
+experiment_a	vgerm	41626057	sfasta_random_fetch ... 8	326.8	6.3	138 ordinals, seed 7, 8 threads
+experiment_a	reads100k	5759579	sfa view --fastq --threads 4	48.6	1.4	7 runs
+experiment_a	reads100k	5759579	sfasta_random_fetch ... 8	17.7	0.6	200 ordinals, seed 7, 8 threads
