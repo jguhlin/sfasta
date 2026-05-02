@@ -55,3 +55,18 @@ The `faidx` path remains a separate problem because exact ID verification and
 FASTA output still require ID/header data. The next useful experiment is a
 record-group ID/header checkpoint or a grouped `faidx` path that loads ID/header
 metadata once while sharing the sequence-only core for payload reads.
+
+## Experiment B: Record Metadata Checkpoints
+
+Change tested: a v2 record-group payload with compressed metadata checkpoints
+every `64` records, allowing sparse ordinal reads to decode only from the
+nearest checkpoint instead of reconstructing all record starts in the group.
+
+| Corpus | Size | Linear command | Linear mean | Random command | Random mean |
+| --- | ---: | --- | ---: | --- | ---: |
+| Uniprot | `78,383,360` | `sfa view --threads 4` | `318.9 ms` | `sfasta_random_fetch ... 8` | `62.5 ms` |
+
+Decision: reject. Size growth was acceptable at `+0.18%`, but random ordinal
+fetch regressed from Experiment A (`50.9 ms` -> `62.5 ms`). The extra checkpoint
+lane and per-query checkpoint decode did not beat decoding the compact metadata
+once per visited group.
