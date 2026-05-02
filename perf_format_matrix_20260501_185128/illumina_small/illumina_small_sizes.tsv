@@ -1,0 +1,8 @@
+label	bytes
+input	542997
+sfasta	119497
+bgzip_fastq	130818
+ubam	121037
+ucram	86950
+naf	101750
+binseq_cbq	104573

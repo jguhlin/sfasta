@@ -11,16 +11,20 @@ and common htslib BGZF entrypoints (`bgzf_open`, `bgzf_dopen`, `bgzf_read`,
 `uncompress`, `zlibVersion`, `mmap`, `munmap`).
 
 For `.sfasta` / `.sfa` paths opened through `gzopen*`, it converts stream output
-on the fly into FASTA text so legacy consumers can process SFASTA files without code
-changes.
+on the fly so legacy consumers can process SFASTA files without code changes.
+FASTA-like requested names emit FASTA text. FASTQ-like requested names
+(`.fastq`, `.fq`, and compressed forms such as `.fastq.gz`) emit FASTQ text
+only when the SFASTA file contains quality scores; scoreless FASTQ requests
+fail rather than silently emitting FASTA.
 
 With the optional `binseq-backend` cargo feature enabled, the same shim can also
 serve `.cbq` / `.vbq` / `.bq` BINSEQ files through the same zlib-facing path.
 
 In addition to the gzip/BGZF path, the shim now exposes direct `.sfasta` / `.sfa`
 and `.cbq` / `.vbq` / `.bq` inputs to plain-file libc consumers as a read-only
-FASTA stream. The current plain-file hook surface covers `fopen*`, `open*`,
-`openat*`, `access*`, `stat`, `lstat`, and `newfstatat`.
+FASTA or FASTQ stream. Direct names such as `reads.fastq.sfasta` request FASTQ
+output when scores are present. The current plain-file hook surface covers
+`fopen*`, `open*`, `openat*`, `access*`, `stat`, `lstat`, and `newfstatat`.
 
 This path is intended for sequential libc readers. Random seek, mmap-compatible
 emulation, and exact plain-file emulation are still out of scope.
@@ -30,8 +34,8 @@ Practical boundary:
 - Does not cover Go/raw-syscall-heavy tools like `seqkit`, which still read the
   underlying `.sfasta` bytes directly and reject them as non-FASTA.
 
-It also supports filename substitution for common compressed FASTA suffixes:
-`.fa.gz`, `.fna.gz`, `.fasta.gz`, `.bgz`, `.fgz`, etc.  
+It also supports filename substitution for common compressed FASTA/FASTQ suffixes:
+`.fa.gz`, `.fna.gz`, `.fasta.gz`, `.fastq.gz`, `.fq.gz`, `.bgz`, `.fgz`, etc.  
 If a file is opened read-only and the exact filename is missing, preload will try
 `<base>.sfasta` first, then `<base>.cbq` / `<base>.vbq` / `<base>.bq` when the
 `binseq-backend` feature is enabled. `<base>` is the requested filename with only
@@ -70,11 +74,12 @@ LD_PRELOAD=$PWD/target/release/libsfasta_translator.so \
 
 - read-path passthrough for all non-SFASTA inputs
 - read of `.sfasta`/`.sfa` (and magic `sfasta` header) inputs through `libsfasta`
+- FASTQ virtual output for FASTQ-like requested names when the SFASTA file has quality scores
 - mmap and munmap are passthrough to the system `libc`
-- read-path substitution from compressed FASTA-like filenames into pre-generated `.sfasta` files
+- read-path substitution from compressed FASTA/FASTQ-like filenames into pre-generated `.sfasta` files
 - optional BINSEQ substitution to `.cbq` / `.vbq` / `.bq` when built with `binseq-backend`
 - direct `.sfasta` / `.sfa` and `.cbq` / `.vbq` / `.bq` support for many
-  plain-file libc consumers, emitted as FASTA text
+  plain-file libc consumers, emitted as FASTA or FASTQ text
 - write and random-seek behavior on SFASTA inputs is intentionally not supported
 
 ## Runtime environment
@@ -83,7 +88,7 @@ The preload shim reads its runtime configuration once, at first use. It does not
 re-read environment variables on hot paths.
 
 - `SFASTA_PRELOAD_THREADS`
-  - Number of decode worker threads used for linear FASTA emission from `.sfasta`
+  - Number of decode worker threads used for linear FASTA/FASTQ emission from `.sfasta`
   - Default: `4`
   - Range: `1..64`
 

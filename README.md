@@ -202,6 +202,9 @@ sfa --help
 
 This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that use `zlib`/HTSlib APIs can read
 `*.sfasta` files via legacy compressed FASTA/FASTQ names (for example `*.fasta.gz`, `*.fa.gz`, `*.fna.gz`, `*.bgz`, `*.fgz`).
+FASTQ-like requested names such as `reads.fastq.gz` emit FASTQ when the backing
+SFASTA file contains quality scores; scoreless files fail FASTQ requests rather
+than being silently exposed as FASTA.
 
 Build the shim:
 ```bash
@@ -226,6 +229,10 @@ int main(int argc, char **argv) {
   cc -O2 -o /tmp/read_sfasta /tmp/read_sfasta.c -lz
   LD_PRELOAD=target/release/libsfasta_translator.so /tmp/read_sfasta genome.fasta.gz
 ```
+
+For FASTQ, pre-generate `reads.fastq.sfasta` from `reads.fastq`; then tools that
+open missing `reads.fastq.gz` through zlib can receive virtual FASTQ output from
+the SFASTA file.
 
 Or use the new `sfa run` entrypoint to avoid exporting `LD_PRELOAD` yourself:
 ```bash

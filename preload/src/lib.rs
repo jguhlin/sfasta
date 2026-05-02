@@ -99,6 +99,13 @@ enum VirtualFormat
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualOutputMode
+{
+    Fasta,
+    Fastq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FadviseMode
 {
     Random,
@@ -152,6 +159,7 @@ enum ReaderBackend
 struct VirtualReader
 {
     backend: ReaderBackend,
+    output_mode: VirtualOutputMode,
     next_index: usize,
     total: usize,
     cursor: usize,
@@ -223,12 +231,18 @@ impl Drop for PlainHookBypass
 
 impl VirtualReader
 {
-    fn open(path: &str, format: VirtualFormat) -> io::Result<Self>
+    fn open(
+        path: &str,
+        format: VirtualFormat,
+        output_mode: VirtualOutputMode,
+    ) -> io::Result<Self>
     {
-        let (backend, total) = open_virtual_backend(path, format)?;
+        let (backend, total) =
+            open_virtual_backend(path, format, output_mode)?;
 
         Ok(Self {
             backend,
+            output_mode,
             next_index: 0,
             total,
             cursor: 0,
@@ -251,16 +265,23 @@ impl VirtualReader
             let chunk_len = preload_config().prefetch_records.max(1);
             let end = self.next_index.saturating_add(chunk_len).min(self.total);
             self.buffer.clear();
-            sfasta
-                .write_fasta_range(
-                    &mut self.buffer,
-                    self.next_index,
-                    end,
-                    usize::MAX,
-                )
-                .map_err(|err| {
-                    io::Error::new(io::ErrorKind::InvalidData, err)
-                })?;
+            match self.output_mode {
+                VirtualOutputMode::Fasta => sfasta
+                    .write_fasta_range(
+                        &mut self.buffer,
+                        self.next_index,
+                        end,
+                        usize::MAX,
+                    )
+                    .map_err(|err| {
+                        io::Error::new(io::ErrorKind::InvalidData, err)
+                    })?,
+                VirtualOutputMode::Fastq => sfasta
+                    .write_fastq_range(&mut self.buffer, self.next_index, end)
+                    .map_err(|err| {
+                        io::Error::new(io::ErrorKind::InvalidData, err)
+                    })?,
+            }
             self.next_index = end;
             if self.buffer.is_empty() {
                 self.exhausted = true;
@@ -313,7 +334,7 @@ impl VirtualReader
     {
         match &mut self.backend {
             ReaderBackend::DirectSfasta(sfasta) => {
-                format_sfasta_record(sfasta, idx)
+                format_sfasta_record(sfasta, idx, self.output_mode)
             }
             ReaderBackend::Parallel {
                 next_fetch_index,
@@ -373,6 +394,7 @@ impl GzFile
         let path_str = unsafe { CStr::from_ptr(path).to_string_lossy() };
         let mode_str = unsafe { CStr::from_ptr(mode).to_string_lossy() };
         let resolved_path = resolve_virtual_path(&path_str, &mode_str);
+        let output_mode = output_mode_for_path(&path_str);
         let Ok(fallback_path) = CString::new(resolved_path.clone()) else {
             return core::ptr::null_mut();
         };
@@ -381,25 +403,27 @@ impl GzFile
         let format = detect_virtual_format(&resolved_path);
 
         let file = if is_read {
-            match format.and_then(|format| {
-                VirtualReader::open(&resolved_path, format).ok()
-            }) {
-                Some(reader) => {
-                    let _guard = PlainHookGuard::enter();
-                    if let Ok(file) = std::fs::File::open(&*resolved_path) {
-                        let _ = apply_fadvise(&file);
-                    }
+            if let Some(format) = format {
+                match VirtualReader::open(&resolved_path, format, output_mode) {
+                    Ok(reader) => {
+                        let _guard = PlainHookGuard::enter();
+                        if let Ok(file) = std::fs::File::open(&*resolved_path) {
+                            let _ = apply_fadvise(&file);
+                        }
 
-                    GzFile {
-                        mode: GzMode::Virtual,
-                        passthrough_handle: None,
-                        virtual_reader: Some(reader),
-                        pushback: None,
+                        GzFile {
+                            mode: GzMode::Virtual,
+                            passthrough_handle: None,
+                            virtual_reader: Some(reader),
+                            pushback: None,
+                        }
+                    }
+                    Err(_) => {
+                        return core::ptr::null_mut();
                     }
                 }
-                None => {
-                    GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
-                }
+            } else {
+                GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
             }
         } else {
             GzFile::fallback_passthrough(fallback_path.as_ptr(), mode)
@@ -913,6 +937,33 @@ fn detect_direct_virtual_format(path: &str) -> Option<VirtualFormat>
     None
 }
 
+fn output_mode_for_path(path: &str) -> VirtualOutputMode
+{
+    if is_fastq_like_path(path) {
+        VirtualOutputMode::Fastq
+    } else {
+        VirtualOutputMode::Fasta
+    }
+}
+
+fn is_fastq_like_path(path: &str) -> bool
+{
+    let mut lower = path.to_ascii_lowercase();
+    for suffix in [".sfasta", ".sfa"] {
+        if lower.ends_with(suffix) {
+            lower.truncate(lower.len() - suffix.len());
+            break;
+        }
+    }
+    for suffix in [".bgz", ".fgz", ".gz"] {
+        if lower.ends_with(suffix) {
+            lower.truncate(lower.len() - suffix.len());
+            break;
+        }
+    }
+    lower.ends_with(".fastq") || lower.ends_with(".fq")
+}
+
 fn is_read_mode(mode: &str) -> bool
 {
     mode.contains('r') && !mode.contains('w')
@@ -1100,32 +1151,37 @@ fn plain_hooks_enabled() -> bool
 fn open_virtual_backend(
     path: &str,
     format: VirtualFormat,
+    output_mode: VirtualOutputMode,
 ) -> io::Result<(ReaderBackend, usize)>
 {
     match format {
-        VirtualFormat::Sfasta => open_sfasta_backend(path),
+        VirtualFormat::Sfasta => open_sfasta_backend(path, output_mode),
         #[cfg(feature = "binseq-backend")]
         VirtualFormat::Binseq => open_binseq_backend(path),
     }
 }
 
-fn direct_plain_virtual_backend(path: &str) -> Option<(String, VirtualFormat)>
+fn direct_plain_virtual_backend(
+    path: &str,
+) -> Option<(String, VirtualFormat, VirtualOutputMode)>
 {
     if !plain_hooks_enabled() {
         return None;
     }
     let _guard = PlainHookGuard::enter()?;
-    detect_direct_virtual_format(path).map(|format| (path.to_string(), format))
+    detect_direct_virtual_format(path)
+        .map(|format| (path.to_string(), format, output_mode_for_path(path)))
 }
 
 fn direct_plain_virtual_path(path: &str) -> Option<String>
 {
-    direct_plain_virtual_backend(path).map(|(path, _)| path)
+    direct_plain_virtual_backend(path).map(|(path, _, _)| path)
 }
 
 fn spawn_plain_virtual_fd(
     path: &str,
     format: VirtualFormat,
+    output_mode: VirtualOutputMode,
 ) -> io::Result<c_int>
 {
     let mut fds = [0; 2];
@@ -1146,7 +1202,7 @@ fn spawn_plain_virtual_fd(
         };
         let _bypass = PlainHookBypass::enter();
         let mut file = unsafe { std::fs::File::from_raw_fd(write_fd) };
-        let mut reader = match VirtualReader::open(&path, format) {
+        let mut reader = match VirtualReader::open(&path, format, output_mode) {
             Ok(reader) => reader,
             Err(_) => return,
         };
@@ -1169,10 +1225,11 @@ fn spawn_plain_virtual_fd(
 
 fn open_plain_virtual_fd(path: &str) -> io::Result<Option<c_int>>
 {
-    let Some((resolved, format)) = direct_plain_virtual_backend(path) else {
+    let Some((resolved, format, output_mode)) = direct_plain_virtual_backend(path)
+    else {
         return Ok(None);
     };
-    spawn_plain_virtual_fd(&resolved, format).map(Some)
+    spawn_plain_virtual_fd(&resolved, format, output_mode).map(Some)
 }
 
 fn plain_virtual_metadata_path(path: &str) -> Option<String>
@@ -1201,7 +1258,10 @@ fn open_real_readonly_file(path: &str) -> io::Result<std::fs::File>
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
+fn open_sfasta_backend(
+    path: &str,
+    output_mode: VirtualOutputMode,
+) -> io::Result<(ReaderBackend, usize)>
 {
     let _guard = PlainHookGuard::enter();
     let file = open_real_readonly_file(path)?;
@@ -1215,6 +1275,12 @@ fn open_sfasta_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
     let reader = std::io::BufReader::new(file);
     let mut sfasta = SfastaParser::open_from_buffer(reader)
         .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
+    if output_mode == VirtualOutputMode::Fastq && !sfasta.has_quality_scores() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "FASTQ virtual output requires quality scores",
+        ));
+    }
     let total = sfasta.len();
     Ok((ReaderBackend::DirectSfasta(Box::new(sfasta)), total))
 }
@@ -1256,8 +1322,17 @@ fn open_binseq_backend(path: &str) -> io::Result<(ReaderBackend, usize)>
 fn format_sfasta_record(
     sfasta: &mut Sfasta<'static>,
     idx: usize,
+    output_mode: VirtualOutputMode,
 ) -> io::Result<Option<Vec<u8>>>
 {
+    if output_mode == VirtualOutputMode::Fastq {
+        let mut out = Vec::new();
+        sfasta
+            .write_fastq_range(&mut out, idx, idx.saturating_add(1))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        return Ok(Some(out));
+    }
+
     let sequence = match sfasta.get_sequence_by_index(idx) {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(None),
@@ -2854,6 +2929,31 @@ mod tests
             detect_direct_virtual_format("sample.sfa"),
             Some(VirtualFormat::Sfasta)
         );
+    }
+
+    #[test]
+    fn classifies_fastq_requested_names()
+    {
+        for path in [
+            "reads.fastq",
+            "reads.fq",
+            "reads.fastq.gz",
+            "reads.fq.bgz",
+            "reads.fastq.sfasta",
+            "reads.fq.sfa",
+            "READS.FASTQ.GZ",
+        ] {
+            assert_eq!(output_mode_for_path(path), VirtualOutputMode::Fastq);
+        }
+        for path in [
+            "ref.fa",
+            "ref.fasta.gz",
+            "ref.fna.bgz",
+            "ref.sfasta",
+            "reads.fastq.txt",
+        ] {
+            assert_eq!(output_mode_for_path(path), VirtualOutputMode::Fasta);
+        }
     }
 
     fn mk_temp_dir() -> PathBuf

@@ -1454,6 +1454,12 @@ impl<'sfa> Sfasta<'sfa>
         self.parameters.as_ref().unwrap().block_size * 1024
     }
 
+    /// Return whether this file carries FASTQ quality scores.
+    pub fn has_quality_scores(&self) -> bool
+    {
+        self.scoresblocks.is_some()
+    }
+
     /// Compute the sequence `Loc` slices for a subsequence range.
     pub fn seq_slice(
         &mut self,

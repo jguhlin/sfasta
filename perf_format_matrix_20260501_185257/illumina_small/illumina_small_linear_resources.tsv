@@ -1,0 +1,11 @@
+sfasta_fastq	0.00	0.00	0.00	100%	6656
+bgzip_fastq	0.00	0.00	0.00	100%	2048
+[M::bam2fq_mainloop] discarded 0 singletons
+[M::bam2fq_mainloop] processed 2000 reads
+ubam_fastq	0.00	0.00	0.00	128%	3072
+[M::bam2fq_mainloop] discarded 0 singletons
+[M::bam2fq_mainloop] processed 2000 reads
+ucram_fastq	0.01	0.00	0.00	110%	5632
+naf_fastq	0.00	0.00	0.00	50%	2560
+Read 2000 records
+binseq_cbq	0.00	0.00	0.00	125%	3584
