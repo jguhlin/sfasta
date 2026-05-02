@@ -243,6 +243,25 @@ enum Commands
         #[clap(short, long)]
         profile: Option<String>,
 
+        /// Use compact record-group layout for best size and linear
+        /// output
+        #[clap(long)]
+        rg_compact: bool,
+
+        /// Use balanced record-group layout for default random/linear
+        /// tradeoff
+        #[clap(long)]
+        rg_balanced: bool,
+
+        /// Use random-access record-group layout
+        #[clap(long)]
+        rg_random: bool,
+
+        /// Use fast random-access record-group layout with larger
+        /// files
+        #[clap(long)]
+        rg_fast_random: bool,
+
         /// Block size for sequence blocks in kb
         /// 512 (512kbp) is the default
         #[clap(short, long)]
@@ -435,6 +454,10 @@ fn main()
             archive_xz,
             archive_dna,
             profile,
+            rg_compact,
+            rg_balanced,
+            rg_random,
+            rg_fast_random,
             blocksize,
             zstd,
             xz,
@@ -473,6 +496,10 @@ fn main()
             archive_xz,
             archive_dna,
             profile,
+            rg_compact,
+            rg_balanced,
+            rg_random,
+            rg_fast_random,
             blocksize,
             zstd,
             lz4,
@@ -1479,6 +1506,10 @@ fn convert(
     archive_xz: bool,
     archive_dna: bool,
     profile: Option<String>,
+    rg_compact: bool,
+    rg_balanced: bool,
+    rg_random: bool,
+    rg_fast_random: bool,
     blocksize: Option<u32>,
     zstd: bool,
     lz4: bool,
@@ -1528,6 +1559,18 @@ fn convert(
         fixed_layout_min_run
     );
 
+    let record_group_preset_count =
+        [rg_compact, rg_balanced, rg_random, rg_fast_random]
+            .into_iter()
+            .filter(|selected| *selected)
+            .count();
+    if record_group_preset_count > 1 {
+        return Err(
+            "Choose at most one of --rg-compact, --rg-balanced, --rg-random, or --rg-fast-random"
+                .to_string(),
+        );
+    }
+
     if fast {
         log::info!("Using fast compression profile");
         let profile = CompressionProfile::fast();
@@ -1567,6 +1610,23 @@ fn convert(
         log::info!("Using archive compression profile");
         let profile = CompressionProfile::archive();
         converter.with_compression_profile(profile);
+    }
+
+    if rg_compact {
+        log::info!("Using compact record-group layout preset");
+        converter.with_record_group_preset(RecordGroupPreset::Compact);
+    }
+    if rg_balanced {
+        log::info!("Using balanced record-group layout preset");
+        converter.with_record_group_preset(RecordGroupPreset::Balanced);
+    }
+    if rg_random {
+        log::info!("Using random-access record-group layout preset");
+        converter.with_record_group_preset(RecordGroupPreset::Random);
+    }
+    if rg_fast_random {
+        log::info!("Using fast random-access record-group layout preset");
+        converter.with_record_group_preset(RecordGroupPreset::FastRandom);
     }
 
     if let Some(profile) = profile.as_ref() {
@@ -1748,6 +1808,10 @@ fn convert(
             || archive
             || archive_xz
             || archive_dna
+            || rg_compact
+            || rg_balanced
+            || rg_random
+            || rg_fast_random
             || profile.is_some()
         {
             log::warn!(

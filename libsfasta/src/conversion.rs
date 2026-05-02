@@ -873,7 +873,13 @@ impl Converter
     {
         log::info!("Setting compression to {:?} at level {}", ct, level);
         log::info!("Custom compression profiles often perform better...");
+        let record_groups = self.compression_profile.record_groups.clone();
         self.compression_profile = CompressionProfile::set_global(ct, level);
+        self.compression_profile.record_groups = record_groups.with_all_codecs(
+            CompressionConfig::new()
+                .with_compression_type(ct)
+                .with_compression_level(level),
+        );
         self.compression_profile_kind = CompressionProfileKind::Custom;
         self
     }
@@ -886,6 +892,16 @@ impl Converter
     {
         self.compression_profile = profile;
         self.compression_profile_kind = self.compression_profile.kind();
+        self
+    }
+
+    pub fn with_record_group_preset(
+        &mut self,
+        preset: RecordGroupPreset,
+    ) -> &mut Self
+    {
+        self.compression_profile.record_groups =
+            RecordGroupCompressionProfile::from_preset(preset);
         self
     }
 

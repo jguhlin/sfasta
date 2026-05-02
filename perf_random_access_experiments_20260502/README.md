@@ -102,3 +102,18 @@ zstd random profile improves ordinal random fetch (`50.9 ms` -> `37.0 ms`) but
 regresses `view --threads 4` too much (`308.2 ms` -> `524.3 ms`). LZ4 proves the
 old random-access target is reachable on decompression speed alone, but not
 within the size budget.
+
+## Preset Decision
+
+Record-group layout is now exposed as explicit conversion presets:
+
+| Preset | Intended use | Representative Uniprot result |
+| --- | --- | --- |
+| `--rg-compact` | smallest practical files / old compact behavior | `78,244,814` bytes, random `50.9 ms`, view `308.2 ms` |
+| default / `--rg-balanced` | normal use, better random without extreme chunking | `80,385,263` bytes, random `39.0 ms`, view `396 ms` |
+| `--rg-random` | faster random access inside normal size budget | `82,891,919` bytes, random `37.0 ms`, view `524.3 ms` |
+| `--rg-fast-random` | decompression-speed bound, large files | `133,883,708` bytes, random `28.5 ms`, view `233.3 ms` |
+
+`--rg-balanced` is the new default. `--profile <yaml>` remains the exact
+override for record-group layout, and global codec flags still override codecs
+while preserving the selected record-group layout.

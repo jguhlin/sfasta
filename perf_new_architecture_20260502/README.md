@@ -303,3 +303,20 @@ much. LZ4 gets close to the old random-access target (`24.8 ms`) but is a size
 non-starter. The useful outcome is configurability plus a clear next direction:
 keep default compact lanes for streaming, and add a separate random-access
 accelerator rather than making the primary sequence lane small for everyone.
+
+## Record-Group Preset Checkpoint
+
+This follow-up promotes record-group layout into explicit `sfa convert` presets:
+`--rg-compact`, `--rg-balanced`, `--rg-random`, and `--rg-fast-random`.
+`--rg-balanced` is the new default; `--profile <yaml>` still provides exact
+layout control.
+
+| Preset | Uniprot size | `sfasta_random_fetch ... 8` | `sfa view --threads 4` |
+| --- | ---: | ---: | ---: |
+| `--rg-compact` | `78,244,814` | `50.9 ms` | `308.2 ms` |
+| default / `--rg-balanced` | `80,385,263` | `39.0 ms` | `396 ms` |
+| `--rg-random` | `82,891,919` | `37.0 ms` | `524.3 ms` |
+| `--rg-fast-random` | `133,883,708` | `28.5 ms` | `233.3 ms` |
+
+The default now favors a more useful random-access baseline while keeping
+compact and random-access extremes available as explicit choices.

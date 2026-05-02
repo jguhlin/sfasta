@@ -322,7 +322,8 @@ impl CompressionProfile
             id_index: IdIndexCompressionProfile::from_compression(
                 config.clone(),
             ),
-            record_groups: RecordGroupCompressionProfile::splat(config),
+            record_groups: RecordGroupCompressionProfile::default()
+                .with_all_codecs(config),
         }
     }
 
@@ -380,6 +381,16 @@ pub enum RecordGroupRandomAccessLayout
     ByteChunks,
     /// Split sequence payloads on record boundaries.
     RecordSlabs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Built-in record-group layout presets.
+pub enum RecordGroupPreset
+{
+    Compact,
+    Balanced,
+    Random,
+    FastRandom,
 }
 
 fn default_record_group_group_target_bytes() -> usize
@@ -448,6 +459,14 @@ impl Default for RecordGroupCompressionProfile
 {
     fn default() -> Self
     {
+        Self::balanced()
+    }
+}
+
+impl RecordGroupCompressionProfile
+{
+    pub fn compact() -> Self
+    {
         Self {
             ids: CompressionConfig::new().with_compression_level(6),
             headers: CompressionConfig::new().with_compression_level(6),
@@ -465,20 +484,86 @@ impl Default for RecordGroupCompressionProfile
             random_access_layout: default_record_group_random_access_layout(),
         }
     }
-}
 
-impl RecordGroupCompressionProfile
-{
-    fn splat(config: CompressionConfig) -> Self
+    pub fn balanced() -> Self
     {
+        let zstd3 = CompressionConfig::new().with_compression_level(3);
         Self {
-            ids: config.clone(),
-            headers: config.clone(),
-            sequences: config.clone(),
-            qualities: config.clone(),
-            metadata: config,
-            ..Default::default()
+            ids: zstd3.clone(),
+            headers: zstd3.clone(),
+            sequences: zstd3.clone(),
+            qualities: zstd3,
+            metadata: CompressionConfig::new().with_compression_level(1),
+            group_target_bytes: default_record_group_group_target_bytes(),
+            sequence_chunk_bytes: 64 * 1024,
+            quality_chunk_bytes: 0,
+            protein_sequence_chunk_bytes: 64 * 1024,
+            protein_dict_sequence_chunk_bytes: 64 * 1024,
+            record_slab_records: default_record_group_record_slab_records(),
+            random_access_layout: RecordGroupRandomAccessLayout::ByteChunks,
         }
+    }
+
+    pub fn random() -> Self
+    {
+        let zstd6 = CompressionConfig::new().with_compression_level(6);
+        Self {
+            ids: zstd6.clone(),
+            headers: zstd6.clone(),
+            sequences: zstd6.clone(),
+            qualities: zstd6,
+            metadata: CompressionConfig::new().with_compression_level(1),
+            group_target_bytes: default_record_group_group_target_bytes(),
+            sequence_chunk_bytes: 32 * 1024,
+            quality_chunk_bytes: 0,
+            protein_sequence_chunk_bytes: 32 * 1024,
+            protein_dict_sequence_chunk_bytes: 32 * 1024,
+            record_slab_records: default_record_group_record_slab_records(),
+            random_access_layout: RecordGroupRandomAccessLayout::ByteChunks,
+        }
+    }
+
+    pub fn fast_random() -> Self
+    {
+        let zstd6 = CompressionConfig::new().with_compression_level(6);
+        let lz4 = CompressionConfig::new()
+            .with_compression_type(CompressionType::LZ4)
+            .with_compression_level(0);
+        Self {
+            ids: zstd6.clone(),
+            headers: zstd6.clone(),
+            sequences: lz4,
+            qualities: zstd6,
+            metadata: CompressionConfig::new().with_compression_level(1),
+            group_target_bytes: default_record_group_group_target_bytes(),
+            sequence_chunk_bytes: default_record_group_sequence_chunk_bytes(),
+            quality_chunk_bytes: 0,
+            protein_sequence_chunk_bytes: 0,
+            protein_dict_sequence_chunk_bytes:
+                default_record_group_protein_dict_sequence_chunk_bytes(),
+            record_slab_records: 64,
+            random_access_layout: RecordGroupRandomAccessLayout::RecordSlabs,
+        }
+    }
+
+    pub fn from_preset(preset: RecordGroupPreset) -> Self
+    {
+        match preset {
+            RecordGroupPreset::Compact => Self::compact(),
+            RecordGroupPreset::Balanced => Self::balanced(),
+            RecordGroupPreset::Random => Self::random(),
+            RecordGroupPreset::FastRandom => Self::fast_random(),
+        }
+    }
+
+    pub fn with_all_codecs(mut self, config: CompressionConfig) -> Self
+    {
+        self.ids = config.clone();
+        self.headers = config.clone();
+        self.sequences = config.clone();
+        self.qualities = config.clone();
+        self.metadata = config;
+        self
     }
 }
 
@@ -879,6 +964,34 @@ mod tests
                 .compatibility_matrix()
                 .description,
             "Custom/unknown profile"
+        );
+    }
+
+    #[test]
+    fn record_group_presets_are_distinct()
+    {
+        let compact = RecordGroupCompressionProfile::compact();
+        let balanced = RecordGroupCompressionProfile::balanced();
+        let random = RecordGroupCompressionProfile::random();
+        let fast_random = RecordGroupCompressionProfile::fast_random();
+
+        assert_eq!(
+            CompressionProfile::preset_default().record_groups,
+            balanced
+        );
+        assert_eq!(RecordGroupCompressionProfile::default(), balanced);
+        assert_ne!(compact, balanced);
+        assert_ne!(balanced, random);
+        assert_eq!(balanced.sequence_chunk_bytes, 64 * 1024);
+        assert_eq!(balanced.protein_sequence_chunk_bytes, 64 * 1024);
+        assert_eq!(random.sequence_chunk_bytes, 32 * 1024);
+        assert_eq!(
+            fast_random.random_access_layout,
+            RecordGroupRandomAccessLayout::RecordSlabs
+        );
+        assert_eq!(
+            fast_random.sequences.compression_type,
+            CompressionType::LZ4
         );
     }
 }

@@ -43,6 +43,18 @@ fn run_ok(mut cmd: Command) -> String
     String::from_utf8(output.stdout).expect("utf8 stdout")
 }
 
+fn run_err(mut cmd: Command) -> String
+{
+    let output = cmd.output().expect("spawn command");
+    assert!(
+        !output.status.success(),
+        "command unexpectedly succeeded: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stderr).expect("utf8 stderr")
+}
+
 #[test]
 fn cli_convert_view_faidx_and_stats_roundtrip()
 {
@@ -124,6 +136,76 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     assert!(stats.contains("version: 1"));
     assert!(stats.contains("compression profile:"));
     assert!(stats.contains("Accounted bytes"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_record_group_preset_flags_convert()
+{
+    let dir = temp_dir("sfasta-cli-rg-presets");
+    let fixture =
+        workspace_root().join("libsfasta/test_data/test_convert.fasta");
+
+    for preset in [
+        "--rg-compact",
+        "--rg-balanced",
+        "--rg-random",
+        "--rg-fast-random",
+    ] {
+        let stem = preset.trim_start_matches("--").replace('-', "_");
+        let input = dir.join(format!("{stem}.fasta"));
+        let output = dir.join(format!("{stem}.sfasta"));
+        fs::copy(&fixture, &input).expect("copy fixture");
+
+        run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("convert")
+                .arg("--threads")
+                .arg("1")
+                .arg(preset)
+                .arg(input.as_os_str());
+            cmd
+        });
+
+        assert!(output.exists(), "converted sfasta missing for {preset}");
+        let viewed = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("view").arg(output.as_os_str());
+            cmd
+        });
+        assert!(viewed.starts_with(">test1 Extra data for the header!"));
+        let stats = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("stats").arg(output.as_os_str());
+            cmd
+        });
+        assert!(stats.contains("record_groups"));
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_record_group_preset_flags_are_mutually_exclusive()
+{
+    let dir = temp_dir("sfasta-cli-rg-conflict");
+    let fixture =
+        workspace_root().join("libsfasta/test_data/test_convert.fasta");
+    let input = dir.join("conflict.fasta");
+    fs::copy(&fixture, &input).expect("copy fixture");
+
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--rg-compact")
+            .arg("--rg-random")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Choose at most one"));
 
     let _ = fs::remove_dir_all(dir);
 }
