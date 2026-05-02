@@ -13,6 +13,7 @@ use std::{
 use crate::{
     datatypes::CompressionProfile, index::paged_array::PagedArray,
     libcompression::CompressionConfig,
+    record_group::RecordGroupStore,
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
@@ -571,7 +572,10 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         .or_else(|| compression_profiles.first())
         .unwrap_or(&default_profile);
 
-    let sequences = if directory.sequences_loc > 0 {
+    let is_record_group_file =
+        directory.seqlocs_loc == 0 && directory.sequences_loc > 0;
+
+    let sequences = if directory.sequences_loc > 0 && !is_record_group_file {
         let offset = directory.sequences_loc;
         Some(inspect_block_store(
             &mut input,
@@ -1397,6 +1401,7 @@ pub struct Sfasta<'sfa>
     pub headers: Option<StringBlockStore>,
     pub ids: Option<OrdinalIdStore>,
     pub masking: Option<Masking>,
+    pub record_groups: Option<RecordGroupStore>,
 }
 
 impl<'sfa> Default for Sfasta<'sfa>
@@ -1417,6 +1422,7 @@ impl<'sfa> Default for Sfasta<'sfa>
             headers: None,
             ids: None,
             masking: None,
+            record_groups: None,
         }
     }
 }
@@ -1457,6 +1463,9 @@ impl<'sfa> Sfasta<'sfa>
     /// Return whether this file carries FASTQ quality scores.
     pub fn has_quality_scores(&self) -> bool
     {
+        if let Some(record_groups) = &self.record_groups {
+            return record_groups.has_qualities();
+        }
         self.scoresblocks.is_some()
     }
 
@@ -1663,6 +1672,12 @@ impl<'sfa> Sfasta<'sfa>
         id: &str,
     ) -> Result<Option<Sequence>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let Some(ordinal) = self.lookup_ordinal(id)? else {
+                return Ok(None);
+            };
+            return self.get_sequence_by_index(ordinal as usize);
+        }
         let Some(ordinal) = self.lookup_ordinal(id)? else {
             return Ok(None);
         };
@@ -1711,6 +1726,23 @@ impl<'sfa> Sfasta<'sfa>
         ids: &[&str],
     ) -> Result<Vec<Option<Sequence>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let ordinals = self.lookup_ordinals(ids)?;
+            let mut out = Vec::with_capacity(ids.len());
+            for (query_idx, ordinal) in ordinals.into_iter().enumerate() {
+                match ordinal {
+                    Some(ordinal) => {
+                        let record = self.get_sequence_by_index(ordinal as usize)?;
+                        out.push(record.filter(|record| {
+                            record.id.as_deref()
+                                == Some(ids[query_idx].as_bytes())
+                        }));
+                    }
+                    None => out.push(None),
+                }
+            }
+            return Ok(out);
+        }
         assert!(self.index.is_some(), "Sfasta index not present");
 
         let idx = self.index.as_ref().unwrap();
@@ -1887,6 +1919,15 @@ impl<'sfa> Sfasta<'sfa>
         end: u32,
     ) -> Result<Option<Vec<u8>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_window_by_ordinal(&mut buf, ordinal, start, end)
+                .map_err(|_| "Unable to decode record-group window");
+        }
         let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
             return Ok(None);
         };
@@ -1959,6 +2000,15 @@ impl<'sfa> Sfasta<'sfa>
         idx: usize,
     ) -> Result<Option<Sequence>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_by_ordinal(&mut buf, idx as u32)
+                .map_err(|_| "Unable to decode record-group sequence");
+        }
         let seqloc = match self.get_seqloc(idx) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(None),
@@ -2106,6 +2156,15 @@ impl<'sfa> Sfasta<'sfa>
         if line_length == 0 {
             return Err("line length must be greater than 0");
         }
+        if self.record_groups.is_some() {
+            let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .write_fasta_range(&mut *buf, writer, start, end, line_length)
+                .map_err(|_| "Unable to write FASTA output");
+        }
         let mut sequence_buf = Vec::new();
         let mut output_buf = Vec::with_capacity(1 << 20);
         let block_size = self.get_block_size();
@@ -2225,6 +2284,15 @@ impl<'sfa> Sfasta<'sfa>
     where
         W: Write,
     {
+        if self.record_groups.is_some() {
+            let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .write_fastq_range(&mut *buf, writer, start, end)
+                .map_err(|_| "Unable to write FASTQ output");
+        }
         if self.scoresblocks.is_none() {
             return Err("FASTQ output requires quality scores");
         }
@@ -2653,6 +2721,15 @@ impl<'sfa> Sfasta<'sfa>
         x: &str,
     ) -> Result<Option<u32>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .lookup_ordinal(&mut buf, x)
+                .map_err(|_| "Unable to lookup record-group ordinal");
+        }
         assert!(self.index.is_some(), "Sfasta index not present");
 
         let idx = self.index.as_ref().unwrap();
@@ -2721,6 +2798,15 @@ impl<'sfa> Sfasta<'sfa>
         ids: &[&str],
     ) -> Result<Vec<Option<u32>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .lookup_ordinals(&mut buf, ids)
+                .map_err(|_| "Unable to lookup record-group ordinals");
+        }
         assert!(self.index.is_some(), "Sfasta index not present");
 
         let idx = self.index.as_ref().unwrap();
@@ -2892,6 +2978,15 @@ impl<'sfa> Sfasta<'sfa>
         ordinal: u32,
     ) -> Result<String, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .id_by_ordinal(&mut buf, ordinal)
+                .map_err(|_| "Unable to decode record-group id");
+        }
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         let ids = self.ids.as_mut().unwrap();
         ids.get_by_ordinal(&mut buf, ordinal)
@@ -2903,6 +2998,18 @@ impl<'sfa> Sfasta<'sfa>
         ordinals: &[u32],
     ) -> Result<Vec<Option<String>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let total = self.len() as u32;
+            let mut out = Vec::with_capacity(ordinals.len());
+            for &ordinal in ordinals {
+                if ordinal >= total {
+                    out.push(None);
+                } else {
+                    out.push(Some(self.get_id_by_ordinal(ordinal)?));
+                }
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(ordinals.len());
         for &ordinal in ordinals {
             let exists = self.get_seqloc(ordinal as usize)?.is_some();
@@ -2931,6 +3038,9 @@ impl<'sfa> Sfasta<'sfa>
     /// Alias for [`Sfasta::sequence_count`].
     pub fn len(&mut self) -> usize
     {
+        if let Some(record_groups) = &self.record_groups {
+            return record_groups.len();
+        }
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs.as_mut().unwrap().len(&mut buf)
     }
@@ -2961,6 +3071,11 @@ impl<'sfa> Sfasta<'sfa>
         ordinal: u32,
     ) -> Result<Option<usize>, &'static str>
     {
+        if self.record_groups.is_some() {
+            return Ok(self
+                .get_sequence_by_index(ordinal as usize)?
+                .and_then(|record| record.sequence.map(|seq| seq.len())));
+        }
         let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
             return Ok(None);
         };
@@ -2999,6 +3114,10 @@ impl<'sfa> Sfasta<'sfa>
         i: usize,
     ) -> Result<Option<SeqLoc>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let _ = i;
+            return Err("SeqLoc access is not available for record-group files");
+        }
         // assert!(i < self.len(), "Index out of bounds");
         assert!(i < u32::MAX as usize, "Index out of bounds");
 
@@ -3174,6 +3293,20 @@ impl<'sfa> SfastaParser<'sfa>
         }
 
         sfasta.directory = directory.into();
+
+        if sfasta.directory.seqlocs_loc.is_none()
+            && let Some(record_groups_loc) = sfasta.directory.sequences_loc
+        {
+            let record_groups =
+                RecordGroupStore::from_reader(&mut in_buf, record_groups_loc.get())
+                    .map_err(|x| {
+                        format!("Error reading SFASTA record groups: {x}")
+                    })?;
+            sfasta.record_groups = Some(record_groups);
+            sfasta.buf = Some(RwLock::new(Box::new(in_buf)));
+            log::info!("Record-group file open complete");
+            return Ok(sfasta);
+        }
 
         log::info!("Loading Index");
         if let Some(index_loc) = sfasta.directory.index_loc {
@@ -3623,10 +3756,10 @@ impl<'sfa> SfastaParser<'sfa>
         let all_results = if requested_threads == 1 {
             sfasta_id_worker_lookup(filename, queries, async_mode)?
         } else {
-            let mut chunks = vec![Vec::new(); requested_threads];
-            for (chunk_idx, item) in queries.into_iter().enumerate() {
-                let target = chunk_idx % requested_threads;
-                chunks[target].push(item);
+            let mut chunks = Vec::new();
+            let chunk_len = queries.len().div_ceil(requested_threads);
+            for chunk in queries.chunks(chunk_len.max(1)) {
+                chunks.push(chunk.to_vec());
             }
 
             let mut handles = Vec::with_capacity(chunks.len());

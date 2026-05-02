@@ -1260,7 +1260,7 @@ fn view(
     let mut sfasta = SfastaParser::open_from_buffer(BufReader::new(in_buf))
         .map_err(|reason| format!("Unable to open sfasta: {reason}"))?;
 
-    if sfasta.seqlocs.is_none() {
+    if sfasta.seqlocs.is_none() && sfasta.record_groups.is_none() {
         return Err("File is empty or corrupt".to_string());
     }
 
@@ -1375,19 +1375,11 @@ fn list(input: &str, strict: bool) -> CliResult
     let mut sfasta = SfastaParser::open_from_buffer(in_buf)
         .map_err(|reason| format!("Unable to open sfasta: {reason}"))?;
 
-    if sfasta.seqlocs.is_none() {
+    if sfasta.seqlocs.is_none() && sfasta.record_groups.is_none() {
         return Err("File is empty or corrupt".to_string());
     }
 
     for i in 0..sfasta.len() {
-        let _seqloc = match sfasta.get_seqloc(i) {
-            Ok(Some(x)) => x,
-            Ok(None) => return Err("No SeqLoc found".to_string()),
-            Err(reason) => {
-                return Err(format!("Unable to fetch seqloc: {reason}"))
-            }
-        }
-        .clone();
         let id = sfasta
             .get_id_by_ordinal(i as u32)
             .map_err(|reason| format!("Unable to fetch ID: {reason}"))?;

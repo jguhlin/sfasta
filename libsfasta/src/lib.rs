@@ -6,6 +6,7 @@
 pub mod conversion;
 pub mod datastructures;
 pub mod datatypes;
+pub mod record_group;
 mod formats;
 pub mod index;
 pub mod io;

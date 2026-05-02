@@ -32,12 +32,19 @@ fn real_main() -> Result<(), String> {
             let mut reader = SfastaParser::open(path.as_path())?;
             let mut total = 0usize;
             for ordinal in chunk {
-                let len = reader
-                    .sequence_len_by_ordinal(ordinal as u32)?
-                    .ok_or_else(|| format!("missing ordinal {ordinal}"))?;
-                let seq = reader
-                    .get_sequence_window_by_ordinal(ordinal as u32, 0, len as u32)?
-                    .ok_or_else(|| format!("missing window for ordinal {ordinal}"))?;
+                let seq = if reader.record_groups.is_some() {
+                    reader
+                        .get_sequence_by_index(ordinal)?
+                        .and_then(|record| record.sequence)
+                        .ok_or_else(|| format!("missing ordinal {ordinal}"))?
+                } else {
+                    let len = reader
+                        .sequence_len_by_ordinal(ordinal as u32)?
+                        .ok_or_else(|| format!("missing ordinal {ordinal}"))?;
+                    reader
+                        .get_sequence_window_by_ordinal(ordinal as u32, 0, len as u32)?
+                        .ok_or_else(|| format!("missing window for ordinal {ordinal}"))?
+                };
                 total = total.wrapping_add(seq.len());
                 black_box(&seq);
             }

@@ -2,6 +2,7 @@
 //!
 //! Conversion functions for FASTA and FASTQ files. Multithreaded by
 //! default.
+#![allow(dead_code)]
 
 // Easy, high-performance conversion functions
 use crossbeam::utils::Backoff;
@@ -19,6 +20,7 @@ use std::{
 };
 
 use crate::{datatypes::*, formats::*, libcompression::*};
+use crate::record_group::{RecordGroupRecord, RecordGroupWriter};
 use std::cmp::Reverse;
 
 type ProcessOutput = (
@@ -1039,7 +1041,7 @@ impl Converter
 
     /// Main conversion function for FASTA/Q files
     pub fn convert<'convert, W, R>(
-        mut self,
+        self,
         in_buf: &mut R,
         mut out_fh: Box<W>,
     ) -> Box<W>
@@ -1047,9 +1049,6 @@ impl Converter
         W: WriteAndSeek + 'static + Send + Sync,
         R: Read + Send + 'convert,
     {
-        // Track how much space each individual element takes up
-        let mut debug_size: Vec<(String, usize)> = Vec::new();
-
         let mut sfasta = Sfasta::default()
             .conversion()
             .block_size(self.compression_profile.block_size);
@@ -1083,101 +1082,85 @@ impl Converter
         // It's right after the SFASTA and version identifier...
         let directory_location = self.write_headers(&mut out_fh, &sfasta);
 
-        // Put everything in Arcs and Mutexes to allow for multithreading
-        // let in_buf = Arc::new(Mutex::new(in_buf));
-        // let out_buf = Arc::new(Mutex::new(out_buf));
-
         log::info!(
-            "Writing sequences start... {}",
+            "Writing record groups start... {}",
             out_fh.stream_position().unwrap()
         );
 
-        // Calls the big function write_fasta_sequence to process both
-        // sequences and masking, and write them into a
-        // file.... Function returns:
-        // Vec<(String, Location)>
-        // block_index_pos
+        let mut reader =
+            parse_fastx_reader(in_buf).expect("Error parsing FASTA/Q");
+        let mut buffered_records = Vec::new();
+        let mut sequence_sample = SequenceTransformSample::default();
 
-        let out_buffer = Arc::new(Mutex::new(out_fh));
-
-        let (
-            seqlocs,
-            headers_location,
-            ids_location,
-            masking_location,
-            sequences_location,
-            scores_location,
-            ids_to_locs,
-        ) = self.process(
-            in_buf,
-            Arc::clone(&out_buffer),
-            self.compression_profile.block_size * 1024,
-        );
-
-        // NOTE: Seqinfo stream write path is disabled in this build.
-
-        // The index points to the location of the Location structs.
-        // Location blocks are chunked into SEQLOCS_CHUNK_SIZE
-        // So index.get(id) --> integer position of the location struct
-        // Which will be in integer position / SEQLOCS_CHUNK_SIZE chunk offset
-        // This will then point to the different location blocks where the
-        // sequence is...
-        //
-        // NOTE: Optional index handling can probably be handled better.
-        let seqlocs_location: u64;
-
-        let mut out_buffer_thread = out_buffer.lock().unwrap();
-
-        let mut index_loc = None;
-
-        {
-            let formatter = make_format(DECIMAL);
-
-            let start = out_buffer_thread.stream_position().unwrap();
-
-            seqlocs_location =
-                seqlocs.write_to_buffer(&mut *out_buffer_thread).unwrap();
-
-            log::info!(
-                "SeqLocs Size: {} {} {}",
-                formatter(out_buffer_thread.stream_position().unwrap() - start),
-                out_buffer_thread.stream_position().unwrap(),
-                start
-            );
-
-            if self.index {
-                let start = out_buffer_thread.stream_position().unwrap();
-
-                // Persist a sorted id->ordinal table as an on-disk B+ tree.
-                let location = ids_to_locs
-                    .write_to_buffer(
-                        &mut *out_buffer_thread,
-                        &self.compression_profile.id_index,
-                    )
-                    .expect("Unable to write id index to file");
-
-                index_loc = Some(location);
-                let end = out_buffer_thread.stream_position().unwrap();
-
-                log::info!("Index Size: {}", formatter(end - start));
-                debug_size.push(("index".to_string(), (end - start) as usize));
+        while !sequence_sample.should_stop() {
+            let Some(next) = reader.next() else {
+                break;
+            };
+            match next {
+                Ok(record) => {
+                    let seq = record.seq();
+                    let mut id = record.id().splitn(2, |x| *x == b' ');
+                    let seqid = id.next().unwrap().to_vec();
+                    let header = id.next().map(|x| x.to_vec());
+                    let qualities = record.qual().map(|x| x.to_vec());
+                    sequence_sample.observe(&seq);
+                    buffered_records.push(RecordGroupRecord {
+                        id: seqid,
+                        header,
+                        sequence: seq.to_vec(),
+                        qualities,
+                    });
+                }
+                Err(x) => log::error!("Error parsing sequence: {:?}", x),
             }
         }
 
-        drop(out_buffer_thread);
+        let transform = choose_auto_sequence_transform(sequence_sample);
+        log::info!(
+            "Record-group sequence transform {:?} after sampling {} records / {} bases",
+            transform,
+            sequence_sample.records,
+            sequence_sample.total_bases,
+        );
+        let mut record_groups = RecordGroupWriter::new(transform);
+        for record in buffered_records {
+            record_groups
+                .push(&mut out_fh, record)
+                .expect("Unable to write record group");
+        }
+        while let Some(next) = reader.next() {
+            match next {
+                Ok(record) => {
+                    let seq = record.seq();
+                    let mut id = record.id().splitn(2, |x| *x == b' ');
+                    let seqid = id.next().unwrap().to_vec();
+                    let header = id.next().map(|x| x.to_vec());
+                    let qualities = record.qual().map(|x| x.to_vec());
+                    record_groups
+                        .push(
+                            &mut out_fh,
+                            RecordGroupRecord {
+                                id: seqid,
+                                header,
+                                sequence: seq.to_vec(),
+                                qualities,
+                            },
+                        )
+                        .expect("Unable to write record group");
+                }
+                Err(x) => log::error!("Error parsing sequence: {:?}", x),
+            }
+        }
+        let record_groups_location = record_groups
+            .finish(&mut out_fh)
+            .expect("Unable to finalize record-group section");
 
-        sfasta.directory.seqlocs_loc = NonZeroU64::new(seqlocs_location);
-        sfasta.directory.index_loc = index_loc.and_then(NonZeroU64::new);
-        sfasta.directory.headers_loc = headers_location;
-        sfasta.directory.ids_loc = ids_location;
-        sfasta.directory.masking_loc = masking_location;
-        sfasta.directory.sequences_loc = sequences_location;
-        sfasta.directory.scores_loc = scores_location;
+        sfasta.directory.sequences_loc =
+            NonZeroU64::new(record_groups_location);
 
         // Go to the beginning, and write the location of the index
 
-        let mut out_buffer_lock = out_buffer.lock().unwrap();
-        out_buffer_lock
+        out_fh
             .seek(SeekFrom::Start(directory_location))
             .expect("Unable to rewind to start of the file");
 
@@ -1185,26 +1168,12 @@ impl Converter
         // file, allowing for easy jumps to important areas while
         // keeping everything in a single file
 
-        let start = out_buffer_lock.stream_position().unwrap();
+        self.write_headers(&mut out_fh, &sfasta);
 
-        self.write_headers(&mut *out_buffer_lock, &sfasta);
-
-        let end = out_buffer_lock.stream_position().unwrap();
-        debug_size.push(("sfasta headers".to_string(), (end - start) as usize));
-
-        log::info!("DEBUG: {:?}", debug_size);
-
-        out_buffer_lock
+        out_fh
             .flush()
             .expect("Unable to flush output file");
-
-        drop(out_buffer_lock);
-
-        // Pull out of Arc and Mutex
-        match Arc::try_unwrap(out_buffer) {
-            Ok(x) => x.into_inner().unwrap(),
-            Err(_) => panic!("Unable to unwrap out_buffer"),
-        }
+        out_fh
     }
 
     /// Process buffer that outputs Seq objects

@@ -1,0 +1,902 @@
+use std::{
+    collections::HashSet,
+    io::{self, Read, Seek, SeekFrom, Write},
+};
+
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::{
+    datatypes::Sequence,
+    libcompression::{
+        CompressionConfig, CompressionTransform, read_compression_config,
+        write_compression_config,
+    },
+};
+
+const MAGIC: &[u8; 4] = b"SFRG";
+const GROUP_MAGIC: &[u8; 4] = b"SFGP";
+const HASH_MAGIC: &[u8; 4] = b"SFHI";
+const VERSION: u32 = 1;
+const GROUP_TARGET_BYTES: usize = 512 * 1024;
+const MAX_RECORDS_PER_GROUP: usize = 4096;
+const HASH_BUCKET_TARGET: u64 = 128;
+
+#[derive(Debug, Clone)]
+pub struct RecordGroupCodecs
+{
+    ids: CompressionConfig,
+    headers: CompressionConfig,
+    sequences: CompressionConfig,
+    qualities: CompressionConfig,
+    metadata: CompressionConfig,
+}
+
+impl Default for RecordGroupCodecs
+{
+    fn default() -> Self
+    {
+        Self {
+            ids: CompressionConfig::new().with_compression_level(6),
+            headers: CompressionConfig::new().with_compression_level(6),
+            sequences: CompressionConfig::new().with_compression_level(9),
+            qualities: CompressionConfig::new().with_compression_level(9),
+            metadata: CompressionConfig::new().with_compression_level(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecordGroupRecord
+{
+    pub id: Vec<u8>,
+    pub header: Option<Vec<u8>>,
+    pub sequence: Vec<u8>,
+    pub qualities: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct GroupMeta
+{
+    first_ordinal: u32,
+    record_count: u32,
+    payload_offset: u64,
+    payload_len: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecordMeta
+{
+    id_start: u32,
+    id_len: u32,
+    header_start: u32,
+    header_len: u32,
+    sequence_start: u32,
+    sequence_len: u32,
+    quality_start: u32,
+    quality_len: u32,
+}
+
+#[derive(Debug, Clone)]
+struct HashBucket
+{
+    start: u32,
+    count: u32,
+}
+
+#[derive(Debug, Clone)]
+struct HashEntry
+{
+    fp32: u32,
+    ordinal: u32,
+}
+
+#[derive(Debug, Clone)]
+struct DecodedGroup
+{
+    group_index: usize,
+    ids: Vec<u8>,
+    headers: Vec<u8>,
+    sequences: Vec<u8>,
+    qualities: Vec<u8>,
+    records: Vec<RecordMeta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordGroupStore
+{
+    offset: u64,
+    record_count: u64,
+    has_qualities: bool,
+    codecs: RecordGroupCodecs,
+    groups: Vec<GroupMeta>,
+    buckets: Vec<HashBucket>,
+    entries: Vec<HashEntry>,
+    cache: Option<DecodedGroup>,
+}
+
+impl RecordGroupStore
+{
+    pub fn from_reader<R>(input: &mut R, offset: u64) -> io::Result<Self>
+    where
+        R: Read + Seek,
+    {
+        input.seek(SeekFrom::Start(offset))?;
+        expect_magic(input, MAGIC)?;
+        let version = read_u32(input)?;
+        if version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported record-group version",
+            ));
+        }
+        let record_count = read_u64(input)?;
+        let group_count = read_u32(input)? as usize;
+        let has_qualities = read_u8(input)? != 0;
+        let codecs = RecordGroupCodecs {
+            ids: read_compression_config(input)?,
+            headers: read_compression_config(input)?,
+            sequences: read_compression_config(input)?,
+            qualities: read_compression_config(input)?,
+            metadata: read_compression_config(input)?,
+        };
+        let group_table_offset = read_u64(input)?;
+        let hash_index_offset = read_u64(input)?;
+
+        input.seek(SeekFrom::Start(group_table_offset))?;
+        let mut groups = Vec::with_capacity(group_count);
+        for _ in 0..group_count {
+            groups.push(GroupMeta {
+                first_ordinal: read_u32(input)?,
+                record_count: read_u32(input)?,
+                payload_offset: read_u64(input)?,
+                payload_len: read_u64(input)?,
+            });
+        }
+
+        input.seek(SeekFrom::Start(hash_index_offset))?;
+        expect_magic(input, HASH_MAGIC)?;
+        let bucket_count = read_u32(input)? as usize;
+        let entry_count = read_u64(input)? as usize;
+        let mut buckets = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            buckets.push(HashBucket {
+                start: read_u32(input)?,
+                count: read_u32(input)?,
+            });
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            entries.push(HashEntry {
+                fp32: read_u32(input)?,
+                ordinal: read_u32(input)?,
+            });
+        }
+
+        Ok(Self {
+            offset,
+            record_count,
+            has_qualities,
+            codecs,
+            groups,
+            buckets,
+            entries,
+            cache: None,
+        })
+    }
+
+    pub fn len(&self) -> usize
+    {
+        usize::try_from(self.record_count).unwrap_or(usize::MAX)
+    }
+
+    pub fn has_qualities(&self) -> bool
+    {
+        self.has_qualities
+    }
+
+    pub fn section_offset(&self) -> u64
+    {
+        self.offset
+    }
+
+    pub fn lookup_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        id: &str,
+    ) -> io::Result<Option<u32>>
+    where
+        R: Read + Seek,
+    {
+        if self.buckets.is_empty() {
+            return Ok(None);
+        }
+        let hash = xxh3_64(id.as_bytes());
+        let bucket_idx = (hash % self.buckets.len() as u64) as usize;
+        let bucket = &self.buckets[bucket_idx];
+        let fp32 = (hash >> 32) as u32;
+        let start = bucket.start as usize;
+        let end = start.saturating_add(bucket.count as usize);
+        let candidates = self.entries[start..end]
+            .iter()
+            .filter(|entry| entry.fp32 == fp32)
+            .map(|entry| entry.ordinal)
+            .collect::<Vec<_>>();
+        for ordinal in candidates {
+            let candidate_id = self.id_by_ordinal(input, ordinal)?;
+            if candidate_id.as_bytes() == id.as_bytes() {
+                return Ok(Some(ordinal));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn lookup_ordinals<R>(
+        &mut self,
+        _input: &mut R,
+        ids: &[&str],
+    ) -> io::Result<Vec<Option<u32>>>
+    where
+        R: Read + Seek,
+    {
+        if ids.is_empty() || self.buckets.is_empty() {
+            return Ok(vec![None; ids.len()]);
+        }
+
+        let mut out = vec![None; ids.len()];
+        for (query_idx, id) in ids.iter().enumerate() {
+            let hash = xxh3_64(id.as_bytes());
+            let bucket_idx = (hash % self.buckets.len() as u64) as usize;
+            let bucket = &self.buckets[bucket_idx];
+            let fp32 = (hash >> 32) as u32;
+            let start = bucket.start as usize;
+            let end = start.saturating_add(bucket.count as usize);
+            for entry in &self.entries[start..end] {
+                if entry.fp32 != fp32 {
+                    continue;
+                }
+                out[query_idx] = Some(entry.ordinal);
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn id_by_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+    ) -> io::Result<String>
+    where
+        R: Read + Seek,
+    {
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let first_ordinal = self.groups[group_idx].first_ordinal;
+        let group = self.load_group(input, group_idx)?;
+        let local = (ordinal - first_ordinal) as usize;
+        let meta = group.records[local];
+        let bytes = &group.ids
+            [meta.id_start as usize..(meta.id_start + meta.id_len) as usize];
+        String::from_utf8(bytes.to_vec()).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+        })
+    }
+
+    pub fn sequence_by_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+    ) -> io::Result<Option<Sequence>>
+    where
+        R: Read + Seek,
+    {
+        if ordinal as u64 >= self.record_count {
+            return Ok(None);
+        }
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let first_ordinal = self.groups[group_idx].first_ordinal;
+        let group = self.load_group(input, group_idx)?;
+        let local = (ordinal - first_ordinal) as usize;
+        Ok(Some(sequence_from_group(group, local)))
+    }
+
+    pub fn sequence_window_by_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+        start: u32,
+        end: u32,
+    ) -> io::Result<Option<Vec<u8>>>
+    where
+        R: Read + Seek,
+    {
+        let Some(record) = self.sequence_by_ordinal(input, ordinal)? else {
+            return Ok(None);
+        };
+        let sequence = record.sequence.unwrap_or_default();
+        let start = start.min(sequence.len() as u32) as usize;
+        let end = end.min(sequence.len() as u32).max(start as u32) as usize;
+        Ok(Some(sequence[start..end].to_vec()))
+    }
+
+    pub fn write_fasta_range<R, W>(
+        &mut self,
+        input: &mut R,
+        writer: &mut W,
+        start: usize,
+        end: usize,
+        line_length: usize,
+    ) -> io::Result<()>
+    where
+        R: Read + Seek,
+        W: Write,
+    {
+        let mut out = Vec::with_capacity(1 << 20);
+        let end = end.min(self.len());
+        for group_idx in 0..self.groups.len() {
+            let first = self.groups[group_idx].first_ordinal as usize;
+            let group_end = first + self.groups[group_idx].record_count as usize;
+            if group_end <= start || first >= end {
+                continue;
+            }
+            let local_start = start.saturating_sub(first);
+            let local_end = (end.min(group_end)).saturating_sub(first);
+            let group = self.load_group(input, group_idx)?;
+            for local in local_start..local_end {
+                let record = group.records[local];
+                out.push(b'>');
+                out.extend_from_slice(slice(
+                    &group.ids,
+                    record.id_start,
+                    record.id_len,
+                ));
+                if record.header_len > 0 {
+                    out.push(b' ');
+                    out.extend_from_slice(slice(
+                        &group.headers,
+                        record.header_start,
+                        record.header_len,
+                    ));
+                }
+                out.push(b'\n');
+                let seq = slice(
+                    &group.sequences,
+                    record.sequence_start,
+                    record.sequence_len,
+                );
+                if line_length == usize::MAX {
+                    out.extend_from_slice(seq);
+                    out.push(b'\n');
+                } else {
+                    for chunk in seq.chunks(line_length) {
+                        out.extend_from_slice(chunk);
+                        out.push(b'\n');
+                    }
+                    if seq.is_empty() {
+                        out.push(b'\n');
+                    }
+                }
+
+                if out.len() >= 1 << 20 {
+                    writer.write_all(&out)?;
+                    out.clear();
+                }
+            }
+        }
+        if !out.is_empty() {
+            writer.write_all(&out)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_fastq_range<R, W>(
+        &mut self,
+        input: &mut R,
+        writer: &mut W,
+        start: usize,
+        end: usize,
+    ) -> io::Result<()>
+    where
+        R: Read + Seek,
+        W: Write,
+    {
+        if !self.has_qualities {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FASTQ output requires quality scores",
+            ));
+        }
+        let mut out = Vec::with_capacity(1 << 20);
+        let end = end.min(self.len());
+        for group_idx in 0..self.groups.len() {
+            let first = self.groups[group_idx].first_ordinal as usize;
+            let group_end = first + self.groups[group_idx].record_count as usize;
+            if group_end <= start || first >= end {
+                continue;
+            }
+            let local_start = start.saturating_sub(first);
+            let local_end = (end.min(group_end)).saturating_sub(first);
+            let group = self.load_group(input, group_idx)?;
+            for local in local_start..local_end {
+                let record = group.records[local];
+                out.push(b'@');
+                out.extend_from_slice(slice(
+                    &group.ids,
+                    record.id_start,
+                    record.id_len,
+                ));
+                if record.header_len > 0 {
+                    out.push(b' ');
+                    out.extend_from_slice(slice(
+                        &group.headers,
+                        record.header_start,
+                        record.header_len,
+                    ));
+                }
+                out.push(b'\n');
+                out.extend_from_slice(slice(
+                    &group.sequences,
+                    record.sequence_start,
+                    record.sequence_len,
+                ));
+                out.extend_from_slice(b"\n+\n");
+                out.extend_from_slice(slice(
+                    &group.qualities,
+                    record.quality_start,
+                    record.quality_len,
+                ));
+                out.push(b'\n');
+                if out.len() >= 1 << 20 {
+                    writer.write_all(&out)?;
+                    out.clear();
+                }
+            }
+        }
+        if !out.is_empty() {
+            writer.write_all(&out)?;
+        }
+        Ok(())
+    }
+
+    fn group_index_for_ordinal(&self, ordinal: u32) -> io::Result<usize>
+    {
+        if ordinal as u64 >= self.record_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ordinal out of range",
+            ));
+        }
+        self.groups
+            .binary_search_by(|group| {
+                let start = group.first_ordinal;
+                let end = start.saturating_add(group.record_count);
+                if ordinal < start {
+                    std::cmp::Ordering::Greater
+                } else if ordinal >= end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing group")
+            })
+    }
+
+    fn load_group<R>(
+        &mut self,
+        input: &mut R,
+        group_index: usize,
+    ) -> io::Result<&DecodedGroup>
+    where
+        R: Read + Seek,
+    {
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|cached| cached.group_index == group_index)
+        {
+            return Ok(self.cache.as_ref().unwrap());
+        }
+
+        let meta = &self.groups[group_index];
+        input.seek(SeekFrom::Start(meta.payload_offset))?;
+        expect_magic(input, GROUP_MAGIC)?;
+        let record_count = read_u32(input)? as usize;
+        let ids_len = read_u64(input)? as usize;
+        let headers_len = read_u64(input)? as usize;
+        let sequences_len = read_u64(input)? as usize;
+        let qualities_len = read_u64(input)? as usize;
+        let metadata_len = read_u64(input)? as usize;
+        let ids = read_compressed_lane(input, &self.codecs.ids)?;
+        let headers = read_compressed_lane(input, &self.codecs.headers)?;
+        let sequences = read_compressed_lane(input, &self.codecs.sequences)?;
+        let qualities = read_compressed_lane(input, &self.codecs.qualities)?;
+        let metadata = read_compressed_lane(input, &self.codecs.metadata)?;
+        validate_len(ids.len(), ids_len)?;
+        validate_len(headers.len(), headers_len)?;
+        validate_len(sequences.len(), sequences_len)?;
+        validate_len(qualities.len(), qualities_len)?;
+        validate_len(metadata.len(), metadata_len)?;
+        let records = decode_record_metadata(&metadata, record_count)?;
+
+        self.cache = Some(DecodedGroup {
+            group_index,
+            ids,
+            headers,
+            sequences,
+            qualities,
+            records,
+        });
+        Ok(self.cache.as_ref().unwrap())
+    }
+}
+
+pub struct RecordGroupWriter
+{
+    codecs: RecordGroupCodecs,
+    groups: Vec<GroupMeta>,
+    hash_records: Vec<(Vec<u8>, u32)>,
+    pending: Vec<RecordGroupRecord>,
+    pending_bytes: usize,
+    next_ordinal: u32,
+    has_qualities: bool,
+}
+
+impl RecordGroupWriter
+{
+    pub fn new(sequence_transform: CompressionTransform) -> Self
+    {
+        let mut codecs = RecordGroupCodecs::default();
+        codecs.sequences.pre_compression_transform = sequence_transform;
+        Self {
+            codecs,
+            groups: Vec::new(),
+            hash_records: Vec::new(),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            next_ordinal: 0,
+            has_qualities: false,
+        }
+    }
+
+    pub fn push<W>(
+        &mut self,
+        output: &mut W,
+        record: RecordGroupRecord,
+    ) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        self.pending_bytes = self.pending_bytes.saturating_add(
+            record.id.len()
+                + record.header.as_ref().map_or(0, Vec::len)
+                + record.sequence.len()
+                + record.qualities.as_ref().map_or(0, Vec::len),
+        );
+        if record.qualities.is_some() {
+            self.has_qualities = true;
+        }
+        self.pending.push(record);
+        if self.pending_bytes >= GROUP_TARGET_BYTES
+            || self.pending.len() >= MAX_RECORDS_PER_GROUP
+        {
+            self.flush_group(output)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish<W>(mut self, output: &mut W) -> io::Result<u64>
+    where
+        W: Write + Seek,
+    {
+        self.flush_group(output)?;
+        let group_table_offset = output.stream_position()?;
+        for group in &self.groups {
+            write_u32(output, group.first_ordinal)?;
+            write_u32(output, group.record_count)?;
+            write_u64(output, group.payload_offset)?;
+            write_u64(output, group.payload_len)?;
+        }
+        let hash_index_offset = output.stream_position()?;
+        self.write_hash_index(output)?;
+
+        let section_offset = output.stream_position()?;
+        output.write_all(MAGIC)?;
+        write_u32(output, VERSION)?;
+        write_u64(output, u64::from(self.next_ordinal))?;
+        write_u32(output, self.groups.len() as u32)?;
+        write_u8(output, u8::from(self.has_qualities))?;
+        write_compression_config(output, &self.codecs.ids)?;
+        write_compression_config(output, &self.codecs.headers)?;
+        write_compression_config(output, &self.codecs.sequences)?;
+        write_compression_config(output, &self.codecs.qualities)?;
+        write_compression_config(output, &self.codecs.metadata)?;
+        write_u64(output, group_table_offset)?;
+        write_u64(output, hash_index_offset)?;
+        Ok(section_offset)
+    }
+
+    fn flush_group<W>(&mut self, output: &mut W) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let first_ordinal = self.next_ordinal;
+        let payload_offset = output.stream_position()?;
+        let mut ids = Vec::new();
+        let mut headers = Vec::new();
+        let mut sequences = Vec::new();
+        let mut qualities = Vec::new();
+        let mut metas = Vec::with_capacity(self.pending.len());
+
+        for record in self.pending.drain(..) {
+            let ordinal = self.next_ordinal;
+            self.next_ordinal = self.next_ordinal.saturating_add(1);
+            self.hash_records.push((record.id.clone(), ordinal));
+            let id_start = ids.len() as u32;
+            ids.extend_from_slice(&record.id);
+            let header_start = headers.len() as u32;
+            if let Some(header) = &record.header {
+                headers.extend_from_slice(header);
+            }
+            let sequence_start = sequences.len() as u32;
+            sequences.extend_from_slice(&record.sequence);
+            let quality_start = qualities.len() as u32;
+            if let Some(quality) = &record.qualities {
+                qualities.extend_from_slice(quality);
+            }
+            metas.push(RecordMeta {
+                id_start,
+                id_len: record.id.len() as u32,
+                header_start,
+                header_len: record.header.as_ref().map_or(0, |h| h.len() as u32),
+                sequence_start,
+                sequence_len: record.sequence.len() as u32,
+                quality_start,
+                quality_len: record.qualities.as_ref().map_or(0, |q| q.len() as u32),
+            });
+        }
+
+        let metadata = encode_record_metadata(&metas);
+        output.write_all(GROUP_MAGIC)?;
+        write_u32(output, metas.len() as u32)?;
+        write_u64(output, ids.len() as u64)?;
+        write_u64(output, headers.len() as u64)?;
+        write_u64(output, sequences.len() as u64)?;
+        write_u64(output, qualities.len() as u64)?;
+        write_u64(output, metadata.len() as u64)?;
+        write_compressed_lane(output, &self.codecs.ids, &ids)?;
+        write_compressed_lane(output, &self.codecs.headers, &headers)?;
+        write_compressed_lane(output, &self.codecs.sequences, &sequences)?;
+        write_compressed_lane(output, &self.codecs.qualities, &qualities)?;
+        write_compressed_lane(output, &self.codecs.metadata, &metadata)?;
+        let payload_len = output.stream_position()?.saturating_sub(payload_offset);
+        self.groups.push(GroupMeta {
+            first_ordinal,
+            record_count: metas.len() as u32,
+            payload_offset,
+            payload_len,
+        });
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    fn write_hash_index<W>(&mut self, output: &mut W) -> io::Result<()>
+    where
+        W: Write,
+    {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for (id, ordinal) in &self.hash_records {
+            if seen.insert(id.clone()) {
+                unique.push((id.as_slice(), *ordinal));
+            }
+        }
+        let bucket_count = (unique.len() as u64)
+            .div_ceil(HASH_BUCKET_TARGET)
+            .next_power_of_two()
+            .max(1) as usize;
+        let mut by_bucket: Vec<Vec<HashEntry>> = vec![Vec::new(); bucket_count];
+        for (id, ordinal) in unique {
+            let hash = xxh3_64(id);
+            let bucket = (hash % bucket_count as u64) as usize;
+            by_bucket[bucket].push(HashEntry {
+                fp32: (hash >> 32) as u32,
+                ordinal,
+            });
+        }
+        let mut buckets = Vec::with_capacity(bucket_count);
+        let mut entries = Vec::new();
+        for bucket_entries in by_bucket {
+            let start = entries.len() as u32;
+            let count = bucket_entries.len() as u32;
+            entries.extend(bucket_entries);
+            buckets.push(HashBucket { start, count });
+        }
+
+        output.write_all(HASH_MAGIC)?;
+        write_u32(output, buckets.len() as u32)?;
+        write_u64(output, entries.len() as u64)?;
+        for bucket in buckets {
+            write_u32(output, bucket.start)?;
+            write_u32(output, bucket.count)?;
+        }
+        for entry in entries {
+            write_u32(output, entry.fp32)?;
+            write_u32(output, entry.ordinal)?;
+        }
+        Ok(())
+    }
+}
+
+fn sequence_from_group(group: &DecodedGroup, local: usize) -> Sequence
+{
+    let meta = group.records[local];
+    Sequence {
+        id: Some(
+            group.ids
+                [meta.id_start as usize..(meta.id_start + meta.id_len) as usize]
+                .to_vec(),
+        ),
+        header: if meta.header_len == 0 {
+            None
+        } else {
+            Some(
+                group.headers[meta.header_start as usize
+                    ..(meta.header_start + meta.header_len) as usize]
+                    .to_vec(),
+            )
+        },
+        sequence: Some(
+            group.sequences[meta.sequence_start as usize
+                ..(meta.sequence_start + meta.sequence_len) as usize]
+                .to_vec(),
+        ),
+        scores: if meta.quality_len == 0 {
+            None
+        } else {
+            Some(
+                group.qualities[meta.quality_start as usize
+                    ..(meta.quality_start + meta.quality_len) as usize]
+                    .to_vec(),
+            )
+        },
+        offset: 0,
+    }
+}
+
+fn slice(bytes: &[u8], start: u32, len: u32) -> &[u8]
+{
+    &bytes[start as usize..(start + len) as usize]
+}
+
+fn write_compressed_lane<W>(
+    output: &mut W,
+    codec: &CompressionConfig,
+    bytes: &[u8],
+) -> io::Result<()>
+where
+    W: Write,
+{
+    let compressed = codec.compress(bytes)?;
+    write_u64(output, compressed.len() as u64)?;
+    output.write_all(&compressed)
+}
+
+fn read_compressed_lane<R>(
+    input: &mut R,
+    codec: &CompressionConfig,
+) -> io::Result<Vec<u8>>
+where
+    R: Read,
+{
+    let len = read_u64(input)? as usize;
+    let mut compressed = vec![0; len];
+    input.read_exact(&mut compressed)?;
+    codec.decompress(&compressed)
+}
+
+fn encode_record_metadata(records: &[RecordMeta]) -> Vec<u8>
+{
+    let mut out = Vec::with_capacity(records.len() * 32);
+    for record in records {
+        out.extend_from_slice(&record.id_start.to_le_bytes());
+        out.extend_from_slice(&record.id_len.to_le_bytes());
+        out.extend_from_slice(&record.header_start.to_le_bytes());
+        out.extend_from_slice(&record.header_len.to_le_bytes());
+        out.extend_from_slice(&record.sequence_start.to_le_bytes());
+        out.extend_from_slice(&record.sequence_len.to_le_bytes());
+        out.extend_from_slice(&record.quality_start.to_le_bytes());
+        out.extend_from_slice(&record.quality_len.to_le_bytes());
+    }
+    out
+}
+
+fn decode_record_metadata(bytes: &[u8], count: usize) -> io::Result<Vec<RecordMeta>>
+{
+    let expected = count.saturating_mul(32);
+    if bytes.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record metadata length mismatch",
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(32) {
+        out.push(RecordMeta {
+            id_start: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+            id_len: u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            header_start: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            header_len: u32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+            sequence_start: u32::from_le_bytes(chunk[16..20].try_into().unwrap()),
+            sequence_len: u32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+            quality_start: u32::from_le_bytes(chunk[24..28].try_into().unwrap()),
+            quality_len: u32::from_le_bytes(chunk[28..32].try_into().unwrap()),
+        });
+    }
+    Ok(out)
+}
+
+fn validate_len(actual: usize, expected: usize) -> io::Result<()>
+{
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed lane length mismatch",
+        ))
+    }
+}
+
+fn expect_magic<R: Read>(input: &mut R, magic: &[u8; 4]) -> io::Result<()>
+{
+    let mut actual = [0; 4];
+    input.read_exact(&mut actual)?;
+    if &actual == magic {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group magic mismatch",
+        ))
+    }
+}
+
+fn write_u8<W: Write>(output: &mut W, value: u8) -> io::Result<()>
+{
+    output.write_all(&[value])
+}
+
+fn write_u32<W: Write>(output: &mut W, value: u32) -> io::Result<()>
+{
+    output.write_all(&value.to_le_bytes())
+}
+
+fn write_u64<W: Write>(output: &mut W, value: u64) -> io::Result<()>
+{
+    output.write_all(&value.to_le_bytes())
+}
+
+fn read_u8<R: Read>(input: &mut R) -> io::Result<u8>
+{
+    let mut value = [0; 1];
+    input.read_exact(&mut value)?;
+    Ok(value[0])
+}
+
+fn read_u32<R: Read>(input: &mut R) -> io::Result<u32>
+{
+    let mut value = [0; 4];
+    input.read_exact(&mut value)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+fn read_u64<R: Read>(input: &mut R) -> io::Result<u64>
+{
+    let mut value = [0; 8];
+    input.read_exact(&mut value)?;
+    Ok(u64::from_le_bytes(value))
+}
