@@ -1,0 +1,8 @@
+record_slab_64_zstd6	convert	3.59	3.34	0.24	100%	108852
+record_slab_32_zstd6	convert	3.74	3.49	0.24	99%	108848
+byte_chunk_32k_zstd6	convert	3.59	3.34	0.25	99%	108860
+record_slab_64_lz4	convert	1.94	1.65	0.28	99%	108848
+record_slab_64_zstd1	convert	1.67	1.41	0.25	99%	109088
+byte_chunk_32k_zstd1	convert	1.32	1.10	0.21	100%	108920
+byte_chunk_16k_zstd1	convert	1.49	1.25	0.23	100%	109228
+record_slab_64_zstd6_dict	convert	5.28	5.02	0.25	99%	108648

@@ -1164,8 +1164,11 @@ impl Converter
         } else {
             None
         };
-        let mut record_groups = RecordGroupWriter::new(transform)
-            .with_sequence_dictionary(sequence_dictionary);
+        let mut record_groups = RecordGroupWriter::with_profile(
+            self.compression_profile.record_groups.clone(),
+            transform,
+        )
+        .with_sequence_dictionary(sequence_dictionary);
         for record in buffered_records {
             record_groups
                 .push(&mut out_fh, record)
@@ -2403,6 +2406,7 @@ mod tests
                 branch_factor: 128,
                 front_coded_restart: 2,
             },
+            record_groups: Default::default(),
         };
 
         let mut converter = Converter::default();

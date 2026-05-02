@@ -70,3 +70,35 @@ Decision: reject. Size growth was acceptable at `+0.18%`, but random ordinal
 fetch regressed from Experiment A (`50.9 ms` -> `62.5 ms`). The extra checkpoint
 lane and per-query checkpoint decode did not beat decoding the compact metadata
 once per visited group.
+
+## Experiment C: Configurable Record-Group Layouts
+
+Change: record-group lane codecs and random-access layout are now profile-driven
+through `CompressionProfile.record_groups`. This keeps zstd as the default
+benchmark codec while allowing future profiles to tune lane codecs, chunk sizes,
+and record-slab layout without more hard-coded constants.
+
+| Profile | Size | Random mean | View mean | Decision |
+| --- | ---: | ---: | ---: | --- |
+| `record_slab_64_zstd6` | `82,950,497` | `39.0 ms` | `611.7 ms` | reject as default, useful random profile |
+| `record_slab_32_zstd6` | `84,412,933` | `37.2 ms` | `930.8 ms` | reject; near size limit and poor linear |
+| `byte_chunk_32k_zstd6` | `82,891,919` | `37.0 ms` | `524.3 ms` | best zstd random/size compromise |
+| `record_slab_64_zstd1` | `82,886,079` | `37.0 ms` | `601.0 ms` | no clear win over zstd6 |
+| `byte_chunk_32k_zstd1` | `82,672,234` | `38.7 ms` | `523.0 ms` | smaller, slower random than zstd6 |
+| `byte_chunk_16k_zstd1` | `84,756,207` | `37.1 ms` | `748.6 ms` | reject; exceeds `+8%` size budget |
+| `record_slab_64_zstd6_dict` | `87,707,352` | `44.7 ms` | `662.4 ms` | reject; size and speed both worse |
+| `record_slab_64_lz4` | `133,883,708` | `28.5 ms` | `233.3 ms` | reject for size; useful decompression bound |
+
+Additional `faidx` checks:
+
+| Profile | `faidx --threads 8 --no-wrap` |
+| --- | ---: |
+| `byte_chunk_32k_zstd6` | `100.8 ms` |
+| `record_slab_64_lz4` | `85.5 ms` |
+
+Decision: keep the configurable layout/profile plumbing and the experiment
+profiles. Do not change the default record-group profile yet: the best acceptable
+zstd random profile improves ordinal random fetch (`50.9 ms` -> `37.0 ms`) but
+regresses `view --threads 4` too much (`308.2 ms` -> `524.3 ms`). LZ4 proves the
+old random-access target is reachable on decompression speed alone, but not
+within the size budget.

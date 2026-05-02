@@ -6,7 +6,12 @@ use std::{
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{
-    datatypes::Sequence,
+    datatypes::{
+        Sequence,
+        compression_profile::{
+            RecordGroupCompressionProfile, RecordGroupRandomAccessLayout,
+        },
+    },
     libcompression::{
         CompressionConfig, CompressionTransform, read_compression_config,
         write_compression_config,
@@ -17,7 +22,6 @@ const MAGIC: &[u8; 4] = b"SFRG";
 const GROUP_MAGIC: &[u8; 4] = b"SFGP";
 const HASH_MAGIC: &[u8; 4] = b"SFHI";
 const VERSION: u32 = 1;
-const GROUP_TARGET_BYTES: usize = 512 * 1024;
 const LANE_CHUNK_TARGET_BYTES: usize = 128 * 1024;
 const PROTEIN_DICT_LANE_CHUNK_TARGET_BYTES: usize = 256 * 1024;
 const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
@@ -44,6 +48,20 @@ impl Default for RecordGroupCodecs
             sequences: CompressionConfig::new().with_compression_level(9),
             qualities: CompressionConfig::new().with_compression_level(9),
             metadata: CompressionConfig::new().with_compression_level(1),
+        }
+    }
+}
+
+impl From<&RecordGroupCompressionProfile> for RecordGroupCodecs
+{
+    fn from(profile: &RecordGroupCompressionProfile) -> Self
+    {
+        Self {
+            ids: profile.ids.clone(),
+            headers: profile.headers.clone(),
+            sequences: profile.sequences.clone(),
+            qualities: profile.qualities.clone(),
+            metadata: profile.metadata.clone(),
         }
     }
 }
@@ -1007,6 +1025,7 @@ impl RecordGroupStore
 pub struct RecordGroupWriter
 {
     codecs: RecordGroupCodecs,
+    profile: RecordGroupCompressionProfile,
     groups: Vec<GroupMeta>,
     hash_records: Vec<(Vec<u8>, u32)>,
     pending: Vec<RecordGroupRecord>,
@@ -1019,10 +1038,30 @@ impl RecordGroupWriter
 {
     pub fn new(sequence_transform: CompressionTransform) -> Self
     {
-        let mut codecs = RecordGroupCodecs::default();
-        codecs.sequences.pre_compression_transform = sequence_transform;
+        let mut profile = RecordGroupCompressionProfile::default();
+        profile.sequences.pre_compression_transform = sequence_transform;
+        let codecs = RecordGroupCodecs::from(&profile);
+        Self::from_profile(profile, codecs)
+    }
+
+    pub fn with_profile(
+        mut profile: RecordGroupCompressionProfile,
+        sequence_transform: CompressionTransform,
+    ) -> Self
+    {
+        profile.sequences.pre_compression_transform = sequence_transform;
+        let codecs = RecordGroupCodecs::from(&profile);
+        Self::from_profile(profile, codecs)
+    }
+
+    fn from_profile(
+        profile: RecordGroupCompressionProfile,
+        codecs: RecordGroupCodecs,
+    ) -> Self
+    {
         Self {
             codecs,
+            profile,
             groups: Vec::new(),
             hash_records: Vec::new(),
             pending: Vec::new(),
@@ -1042,6 +1081,7 @@ impl RecordGroupWriter
             .sequences
             .clone()
             .with_compression_dict(dictionary);
+        self.profile.sequences = self.codecs.sequences.clone();
         self
     }
 
@@ -1063,7 +1103,7 @@ impl RecordGroupWriter
             self.has_qualities = true;
         }
         self.pending.push(record);
-        if self.pending_bytes >= GROUP_TARGET_BYTES
+        if self.pending_bytes >= self.profile.group_target_bytes
             || self.pending.len() >= MAX_RECORDS_PER_GROUP
         {
             self.flush_group(output)?;
@@ -1151,15 +1191,12 @@ impl RecordGroupWriter
             });
         }
 
-        let mut sequence_chunk_target =
-            choose_lane_chunk_target(&metas, LaneKind::Sequence);
-        if sequence_chunk_target == usize::MAX
-            && self.codecs.sequences.compression_dict.is_some()
-        {
-            sequence_chunk_target = PROTEIN_DICT_LANE_CHUNK_TARGET_BYTES;
-        }
-        let quality_chunk_target =
-            choose_lane_chunk_target(&metas, LaneKind::Quality);
+        let sequence_chunks =
+            self.compress_sequence_chunks(&metas, &sequences)?;
+        let quality_chunk_target = normalized_chunk_target(
+            self.profile.quality_chunk_bytes,
+            usize::MAX,
+        );
         let metadata = encode_record_metadata(&metas);
         output.write_all(GROUP_MAGIC)?;
         write_u32(output, metas.len() as u32)?;
@@ -1168,11 +1205,6 @@ impl RecordGroupWriter
         write_u64(output, sequences.len() as u64)?;
         write_u64(output, qualities.len() as u64)?;
         write_u64(output, metadata.len() as u64)?;
-        let sequence_chunks = compress_lane_chunks(
-            &self.codecs.sequences,
-            &sequences,
-            sequence_chunk_target,
-        )?;
         let quality_chunks = compress_lane_chunks(
             &self.codecs.qualities,
             &qualities,
@@ -1195,6 +1227,38 @@ impl RecordGroupWriter
         });
         self.pending_bytes = 0;
         Ok(())
+    }
+
+    fn compress_sequence_chunks(
+        &self,
+        records: &[RecordMeta],
+        sequences: &[u8],
+    ) -> io::Result<Vec<EncodedChunk>>
+    {
+        match self.profile.random_access_layout {
+            RecordGroupRandomAccessLayout::WholeGroup => compress_lane_chunks(
+                &self.codecs.sequences,
+                sequences,
+                usize::MAX,
+            ),
+            RecordGroupRandomAccessLayout::ByteChunks => {
+                let chunk_target =
+                    choose_sequence_chunk_target(records, &self.profile);
+                compress_lane_chunks(
+                    &self.codecs.sequences,
+                    sequences,
+                    chunk_target,
+                )
+            }
+            RecordGroupRandomAccessLayout::RecordSlabs => {
+                compress_sequence_record_slabs(
+                    &self.codecs.sequences,
+                    records,
+                    sequences,
+                    self.profile.record_slab_records,
+                )
+            }
+        }
     }
 
     fn write_hash_index<W>(&mut self, output: &mut W) -> io::Result<()>
@@ -1276,32 +1340,77 @@ fn compress_lane_chunks(
     Ok(chunks)
 }
 
-fn choose_lane_chunk_target(records: &[RecordMeta], lane: LaneKind) -> usize
+fn compress_sequence_record_slabs(
+    codec: &CompressionConfig,
+    records: &[RecordMeta],
+    sequences: &[u8],
+    records_per_slab: usize,
+) -> io::Result<Vec<EncodedChunk>>
+{
+    if sequences.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records_per_slab = records_per_slab.max(1);
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < records.len() {
+        let first = records[cursor];
+        let end_record = (cursor + records_per_slab).min(records.len()) - 1;
+        let last = records[end_record];
+        let start = first.sequence_start as usize;
+        let end = last.sequence_start as usize + last.sequence_len as usize;
+        chunks.push(EncodedChunk {
+            uncompressed_start: first.sequence_start,
+            uncompressed_len: (end - start) as u32,
+            compressed: codec.compress(&sequences[start..end])?,
+        });
+        cursor += records_per_slab;
+    }
+    Ok(chunks)
+}
+
+fn normalized_chunk_target(value: usize, fallback: usize) -> usize
+{
+    if value == 0 { fallback } else { value }
+}
+
+fn choose_sequence_chunk_target(
+    records: &[RecordMeta],
+    profile: &RecordGroupCompressionProfile,
+) -> usize
 {
     if records.is_empty() {
-        return LANE_CHUNK_TARGET_BYTES;
+        return normalized_chunk_target(
+            profile.sequence_chunk_bytes,
+            LANE_CHUNK_TARGET_BYTES,
+        );
     }
 
     let has_qualities = records.iter().any(|record| record.quality_len > 0);
     let max_record_len = records
         .iter()
-        .map(|record| match lane {
-            LaneKind::Sequence => record.sequence_len,
-            LaneKind::Quality => record.quality_len,
-        })
+        .map(|record| record.sequence_len)
         .max()
         .unwrap_or(0);
-
-    match lane {
-        LaneKind::Sequence
-            if !has_qualities
-                && max_record_len <= PROTEIN_LIKE_MAX_RECORD_LEN =>
-        {
-            usize::MAX
-        }
-        LaneKind::Quality => usize::MAX,
-        _ => LANE_CHUNK_TARGET_BYTES,
+    if !has_qualities && max_record_len <= PROTEIN_LIKE_MAX_RECORD_LEN {
+        let target = if profile.sequences.compression_dict.is_some() {
+            normalized_chunk_target(
+                profile.protein_dict_sequence_chunk_bytes,
+                PROTEIN_DICT_LANE_CHUNK_TARGET_BYTES,
+            )
+        } else {
+            normalized_chunk_target(
+                profile.protein_sequence_chunk_bytes,
+                usize::MAX,
+            )
+        };
+        return target;
     }
+
+    normalized_chunk_target(
+        profile.sequence_chunk_bytes,
+        LANE_CHUNK_TARGET_BYTES,
+    )
 }
 
 fn write_chunked_lane<W>(

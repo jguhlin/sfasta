@@ -156,7 +156,7 @@ fn default_ordinal_id_restart_interval() -> usize
     16
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 /// Compression settings specific to the string ID B+ tree.
 pub struct IdIndexCompressionProfile
 {
@@ -319,7 +319,10 @@ impl CompressionProfile
             ordinal_id_page_target_records:
                 default_ordinal_id_page_target_records(),
             ordinal_id_restart_interval: default_ordinal_id_restart_interval(),
-            id_index: IdIndexCompressionProfile::from_compression(config),
+            id_index: IdIndexCompressionProfile::from_compression(
+                config.clone(),
+            ),
+            record_groups: RecordGroupCompressionProfile::splat(config),
         }
     }
 
@@ -366,7 +369,120 @@ impl Default for CompressionProfile
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+/// Sequence-lane layout used by record-group files.
+pub enum RecordGroupRandomAccessLayout
+{
+    /// One compressed sequence payload per group.
+    WholeGroup,
+    /// Split sequence payloads by byte targets.
+    ByteChunks,
+    /// Split sequence payloads on record boundaries.
+    RecordSlabs,
+}
+
+fn default_record_group_group_target_bytes() -> usize
+{
+    512 * 1024
+}
+
+fn default_record_group_sequence_chunk_bytes() -> usize
+{
+    128 * 1024
+}
+
+fn default_record_group_quality_chunk_bytes() -> usize
+{
+    0
+}
+
+fn default_record_group_protein_sequence_chunk_bytes() -> usize
+{
+    0
+}
+
+fn default_record_group_protein_dict_sequence_chunk_bytes() -> usize
+{
+    256 * 1024
+}
+
+fn default_record_group_record_slab_records() -> usize
+{
+    64
+}
+
+fn default_record_group_random_access_layout() -> RecordGroupRandomAccessLayout
+{
+    RecordGroupRandomAccessLayout::ByteChunks
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Compression and layout policy for record-group files.
+pub struct RecordGroupCompressionProfile
+{
+    pub ids: CompressionConfig,
+    pub headers: CompressionConfig,
+    pub sequences: CompressionConfig,
+    pub qualities: CompressionConfig,
+    pub metadata: CompressionConfig,
+    #[serde(default = "default_record_group_group_target_bytes")]
+    pub group_target_bytes: usize,
+    #[serde(default = "default_record_group_sequence_chunk_bytes")]
+    pub sequence_chunk_bytes: usize,
+    #[serde(default = "default_record_group_quality_chunk_bytes")]
+    pub quality_chunk_bytes: usize,
+    #[serde(default = "default_record_group_protein_sequence_chunk_bytes")]
+    pub protein_sequence_chunk_bytes: usize,
+    #[serde(
+        default = "default_record_group_protein_dict_sequence_chunk_bytes"
+    )]
+    pub protein_dict_sequence_chunk_bytes: usize,
+    #[serde(default = "default_record_group_record_slab_records")]
+    pub record_slab_records: usize,
+    #[serde(default = "default_record_group_random_access_layout")]
+    pub random_access_layout: RecordGroupRandomAccessLayout,
+}
+
+impl Default for RecordGroupCompressionProfile
+{
+    fn default() -> Self
+    {
+        Self {
+            ids: CompressionConfig::new().with_compression_level(6),
+            headers: CompressionConfig::new().with_compression_level(6),
+            sequences: CompressionConfig::new().with_compression_level(9),
+            qualities: CompressionConfig::new().with_compression_level(9),
+            metadata: CompressionConfig::new().with_compression_level(1),
+            group_target_bytes: default_record_group_group_target_bytes(),
+            sequence_chunk_bytes: default_record_group_sequence_chunk_bytes(),
+            quality_chunk_bytes: default_record_group_quality_chunk_bytes(),
+            protein_sequence_chunk_bytes:
+                default_record_group_protein_sequence_chunk_bytes(),
+            protein_dict_sequence_chunk_bytes:
+                default_record_group_protein_dict_sequence_chunk_bytes(),
+            record_slab_records: default_record_group_record_slab_records(),
+            random_access_layout: default_record_group_random_access_layout(),
+        }
+    }
+}
+
+impl RecordGroupCompressionProfile
+{
+    fn splat(config: CompressionConfig) -> Self
+    {
+        Self {
+            ids: config.clone(),
+            headers: config.clone(),
+            sequences: config.clone(),
+            qualities: config.clone(),
+            metadata: config,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 /// Complete compression policy for a single `.sfasta` file.
 pub struct CompressionProfile
 {
@@ -392,6 +508,9 @@ pub struct CompressionProfile
     pub ordinal_id_restart_interval: usize,
     /// Compression policy for the string ID B+ tree.
     pub id_index: IdIndexCompressionProfile,
+    /// Compression and layout policy for record-group files.
+    #[serde(default)]
+    pub record_groups: RecordGroupCompressionProfile,
 }
 
 impl CompressionProfile
@@ -421,6 +540,7 @@ impl CompressionProfile
         Self::write_u64_le(out, self.id_index.order as u64)?;
         Self::write_u64_le(out, self.id_index.branch_factor as u64)?;
         Self::write_u64_le(out, self.id_index.front_coded_restart as u64)?;
+        Self::write_record_group_profile(out, &self.record_groups)?;
         Ok(())
     }
 
@@ -492,18 +612,94 @@ impl CompressionProfile
         })
     }
 
+    fn write_record_group_profile<W: Write>(
+        out: &mut W,
+        profile: &RecordGroupCompressionProfile,
+    ) -> io::Result<()>
+    {
+        write_compression_config(out, &profile.ids)?;
+        write_compression_config(out, &profile.headers)?;
+        write_compression_config(out, &profile.sequences)?;
+        write_compression_config(out, &profile.qualities)?;
+        write_compression_config(out, &profile.metadata)?;
+        Self::write_u64_le(out, profile.group_target_bytes as u64)?;
+        Self::write_u64_le(out, profile.sequence_chunk_bytes as u64)?;
+        Self::write_u64_le(out, profile.quality_chunk_bytes as u64)?;
+        Self::write_u64_le(out, profile.protein_sequence_chunk_bytes as u64)?;
+        Self::write_u64_le(
+            out,
+            profile.protein_dict_sequence_chunk_bytes as u64,
+        )?;
+        Self::write_u64_le(out, profile.record_slab_records as u64)?;
+        out.write_all(&[match profile.random_access_layout {
+            RecordGroupRandomAccessLayout::WholeGroup => 0,
+            RecordGroupRandomAccessLayout::ByteChunks => 1,
+            RecordGroupRandomAccessLayout::RecordSlabs => 2,
+        }])
+    }
+
+    fn read_record_group_profile<R: Read>(
+        input: &mut R,
+    ) -> io::Result<RecordGroupCompressionProfile>
+    {
+        let ids = read_compression_config(input)?;
+        let headers = read_compression_config(input)?;
+        let sequences = read_compression_config(input)?;
+        let qualities = read_compression_config(input)?;
+        let metadata = read_compression_config(input)?;
+        let group_target_bytes =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let sequence_chunk_bytes =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let quality_chunk_bytes =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let protein_sequence_chunk_bytes =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let protein_dict_sequence_chunk_bytes =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let record_slab_records =
+            Self::read_u32_as_usize(Self::read_u64_le(input)?)?;
+        let mut layout = [0u8; 1];
+        input.read_exact(&mut layout)?;
+        let random_access_layout = match layout[0] {
+            0 => RecordGroupRandomAccessLayout::WholeGroup,
+            1 => RecordGroupRandomAccessLayout::ByteChunks,
+            2 => RecordGroupRandomAccessLayout::RecordSlabs,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown record-group random-access layout",
+                ));
+            }
+        };
+        Ok(RecordGroupCompressionProfile {
+            ids,
+            headers,
+            sequences,
+            qualities,
+            metadata,
+            group_target_bytes,
+            sequence_chunk_bytes,
+            quality_chunk_bytes,
+            protein_sequence_chunk_bytes,
+            protein_dict_sequence_chunk_bytes,
+            record_slab_records,
+            random_access_layout,
+        })
+    }
+
     pub(crate) fn write_to_writer<W: Write>(
         &self,
         out: &mut W,
     ) -> io::Result<()>
     {
-        Self::write_u64_le(out, 1)?; // table version
+        Self::write_u64_le(out, 2)?; // table version
         self.write_compression_profile(out)
     }
 
     pub(crate) fn read_from_reader<R: Read>(input: &mut R) -> io::Result<Self>
     {
-        let _version = Self::read_u64_le(input)?;
+        let version = Self::read_u64_le(input)?;
         let block_size =
             u32::try_from(Self::read_u64_le(input)?).map_err(|_| {
                 io::Error::new(
@@ -518,6 +714,11 @@ impl CompressionProfile
         let order = Self::read_u64_le(input)?;
         let branch_factor = Self::read_u64_le(input)?;
         let front_coded_restart = Self::read_u64_le(input)?;
+        let record_groups = if version >= 2 {
+            Self::read_record_group_profile(input)?
+        } else {
+            RecordGroupCompressionProfile::default()
+        };
 
         Ok(Self {
             block_size,
@@ -537,11 +738,12 @@ impl CompressionProfile
                     front_coded_restart,
                 )?,
             },
+            record_groups,
         })
     }
 }
 
-#[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 /// Per-store codecs for data payloads.
 pub struct DataCompressionProfile
 {
@@ -577,7 +779,7 @@ impl DataCompressionProfile
     }
 }
 
-#[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 /// Per-store codecs for secondary indexes and side structures.
 pub struct IndexCompressionProfile
 {

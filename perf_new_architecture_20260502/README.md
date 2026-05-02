@@ -277,3 +277,29 @@ batch checkpoint (`77.8 ms` -> `50.9 ms`) with no file-size change, and the
 FASTQ linear checkpoint stays within the `5%` acceptance threshold. `faidx`
 still needs a separate fix because exact ID verification and FASTA output need
 ID/header data.
+
+## Configurable Record-Group Layout Checkpoint
+
+This follow-up wires record-group codecs and random-access layout into the
+compression profile table. Experiment profiles can now choose per-lane codecs,
+sequence chunk sizes, and record-slab layout through YAML instead of hard-coded
+constants. The default record-group behavior is unchanged.
+
+### Uniprot Profile Matrix
+
+| Profile | Size | `sfasta_random_fetch ... 8` | `sfa view --threads 4` |
+| --- | ---: | ---: | ---: |
+| current default | `78,244,814` | `50.9 ms` | `308.2 ms` |
+| `byte_chunk_32k_zstd6` | `82,891,919` | `37.0 ms` | `524.3 ms` |
+| `record_slab_64_zstd6` | `82,950,497` | `39.0 ms` | `611.7 ms` |
+| `record_slab_32_zstd6` | `84,412,933` | `37.2 ms` | `930.8 ms` |
+| `record_slab_64_lz4` | `133,883,708` | `28.5 ms` | `233.3 ms` |
+
+### Interpretation
+
+The best zstd random-access profile now reaches `37.0 ms` within the `+8%`
+size budget, but it is not a safe default because linear output regresses too
+much. LZ4 gets close to the old random-access target (`24.8 ms`) but is a size
+non-starter. The useful outcome is configurability plus a clear next direction:
+keep default compact lanes for streaming, and add a separate random-access
+accelerator rather than making the primary sequence lane small for everyone.

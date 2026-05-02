@@ -1,0 +1,8 @@
+record_slab_64_zstd6	82950497
+record_slab_32_zstd6	84412933
+byte_chunk_32k_zstd6	82891919
+record_slab_64_lz4	133883708
+record_slab_64_zstd1	82886079
+byte_chunk_32k_zstd1	82672234
+byte_chunk_16k_zstd1	84756207
+record_slab_64_zstd6_dict	87707352

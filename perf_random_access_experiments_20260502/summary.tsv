@@ -12,3 +12,21 @@ experiment_a	reads100k	5759579	sfa view --fastq --threads 4	48.6	1.4	7 runs
 experiment_a	reads100k	5759579	sfasta_random_fetch ... 8	17.7	0.6	200 ordinals, seed 7, 8 threads
 experiment_b_rejected	uniprot	78383360	sfa view --threads 4	318.9	18.7	metadata checkpoints every 64 records
 experiment_b_rejected	uniprot	78383360	sfasta_random_fetch ... 8	62.5	3.5	regressed vs experiment_a
+experiment_c_profile	record_slab_64_zstd6	82950497	sfasta_random_fetch ... 8	39.0	1.5	zstd record slabs; random profile only
+experiment_c_profile	record_slab_64_zstd6	82950497	sfa view --threads 4	611.7	10.0	linear regression
+experiment_c_profile	record_slab_32_zstd6	84412933	sfasta_random_fetch ... 8	37.2	0.9	near size limit
+experiment_c_profile	record_slab_32_zstd6	84412933	sfa view --threads 4	930.8	16.5	linear regression
+experiment_c_profile	byte_chunk_32k_zstd6	82891919	sfasta_random_fetch ... 8	37.0	1.1	best zstd random/size compromise
+experiment_c_profile	byte_chunk_32k_zstd6	82891919	sfa view --threads 4	524.3	25.0	linear regression
+experiment_c_profile	byte_chunk_32k_zstd6	82891919	sfa faidx --threads 8 --no-wrap	100.8	3.9	secondary faidx check
+experiment_c_profile	record_slab_64_zstd1	82886079	sfasta_random_fetch ... 8	37.0	2.0	no clear win over zstd6
+experiment_c_profile	record_slab_64_zstd1	82886079	sfa view --threads 4	601.0	8.7	linear regression
+experiment_c_profile	byte_chunk_32k_zstd1	82672234	sfasta_random_fetch ... 8	38.7	1.1	smaller but slower than zstd6
+experiment_c_profile	byte_chunk_32k_zstd1	82672234	sfa view --threads 4	523.0	20.2	linear regression
+experiment_c_rejected	byte_chunk_16k_zstd1	84756207	sfasta_random_fetch ... 8	37.1	1.6	exceeds +8% size budget
+experiment_c_rejected	byte_chunk_16k_zstd1	84756207	sfa view --threads 4	748.6	22.9	linear regression
+experiment_c_rejected	record_slab_64_zstd6_dict	87707352	sfasta_random_fetch ... 8	44.7	3.5	size and speed worse
+experiment_c_rejected	record_slab_64_zstd6_dict	87707352	sfa view --threads 4	662.4	28.4	linear regression
+experiment_c_rejected	record_slab_64_lz4	133883708	sfasta_random_fetch ... 8	28.5	1.6	fast decompression bound; size rejected
+experiment_c_rejected	record_slab_64_lz4	133883708	sfa view --threads 4	233.3	12.6	fast decompression bound; size rejected
+experiment_c_rejected	record_slab_64_lz4	133883708	sfa faidx --threads 8 --no-wrap	85.5	4.3	fast decompression bound; size rejected

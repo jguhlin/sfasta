@@ -1,0 +1,41 @@
+block_size: 512
+data:
+  ids: &zstd9 { compression_type: ZSTD, compression_level: 9 }
+  headers: *zstd9
+  sequence: *zstd9
+  masking: *zstd9
+  quality: *zstd9
+  signals: *zstd9
+  modifications: *zstd9
+index:
+  ids: &zstd1 { compression_type: ZSTD, compression_level: 1 }
+  headers: *zstd1
+  sequence: *zstd1
+  masking: *zstd1
+  quality: *zstd1
+  signals: *zstd1
+  modifications: *zstd1
+seqlocs: *zstd1
+seqloc_page_target_records: 256
+seqloc_restart_interval: 16
+ordinal_id_page_target_records: 256
+ordinal_id_restart_interval: 16
+id_index:
+  compression_type: ZSTD
+  compression_level: 1
+  order: 256
+  branch_factor: 256
+  front_coded_restart: 16
+record_groups:
+  ids: &rg_zstd6 { compression_type: ZSTD, compression_level: 6 }
+  headers: *rg_zstd6
+  sequences: *rg_zstd6
+  qualities: *rg_zstd6
+  metadata: { compression_type: ZSTD, compression_level: 1 }
+  group_target_bytes: 524288
+  sequence_chunk_bytes: 131072
+  quality_chunk_bytes: 0
+  protein_sequence_chunk_bytes: 0
+  protein_dict_sequence_chunk_bytes: 262144
+  record_slab_records: 64
+  random_access_layout: record_slabs
