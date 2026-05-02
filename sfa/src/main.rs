@@ -153,8 +153,7 @@ enum Commands
         /// Emit FASTQ instead of FASTA. Requires quality scores.
         #[clap(long)]
         fastq: bool,
-        /// Worker threads for linear export. Values >1 are currently
-        /// used only for FASTQ export.
+        /// Worker threads for linear export.
         #[clap(short, long, default_value_t = 1)]
         threads: usize,
         /// Reject files using unknown compression profiles
@@ -669,7 +668,9 @@ fn run_with_preload(custom_preload: Option<String>, command: Vec<String>) -> !
 fn run_with_preload(_custom_preload: Option<String>, _command: Vec<String>)
     -> !
 {
-    eprintln!("sfa run requires LD_PRELOAD-compatible runtime and is currently supported on Unix only.");
+    eprintln!(
+        "sfa run requires LD_PRELOAD-compatible runtime and is currently supported on Unix only."
+    );
     std::process::exit(1);
 }
 
@@ -794,8 +795,9 @@ fn run_faidx_batch(
     let sequences = {
         let file = File::open(&sfasta_filename)
             .map_err(|why| format!("Unable to open file: {why}"))?;
-        let mut sfasta = SfastaParser::open_from_buffer(BufReader::new(file))
-            .map_err(|why| format!("Unable to open sfasta: {why}"))?;
+        let mut sfasta =
+            SfastaParser::open_from_buffer(BufReader::new(file))
+                .map_err(|why| format!("Unable to open sfasta: {why}"))?;
         if sfasta.record_groups.is_some() && sfasta.has_quality_scores() {
             let borrowed =
                 query_ids.iter().map(String::as_str).collect::<Vec<_>>();
@@ -986,6 +988,19 @@ fn stats(input: &str) -> CliResult
         );
         print_line("  pages", index.page_bytes, index.total_bytes, None);
         print_line("  metadata", index.metadata_bytes, index.total_bytes, None);
+    }
+
+    if let Some(store) = &stats.record_groups {
+        let detail = format!(
+            "entries={} groups={} hash_entries={} hash_buckets={}",
+            store.entries, store.groups, store.hash_entries, store.hash_buckets
+        );
+        print_line(
+            "record_groups",
+            store.total_bytes,
+            stats.file_bytes,
+            Some(&detail),
+        );
     }
 
     print_line("accounted", stats.accounted_bytes, stats.file_bytes, None);
@@ -1334,6 +1349,49 @@ fn view(
         } else {
             sfasta.write_fastq(&mut stdout).map_err(|reason| {
                 format!("Unable to stream FASTQ output: {reason}")
+            })?;
+        }
+    } else if threads > 1 {
+        let total = sfasta.sequence_count();
+        let threads = threads.max(1).min(total.max(1));
+        let ranges = split_ranges(total, threads);
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let input = input.to_string();
+            handles.push(std::thread::spawn(
+                move || -> Result<Vec<u8>, String> {
+                    let file = File::open(&input)
+                        .map_err(|e| format!("Unable to open file: {e}"))?;
+                    #[cfg(unix)]
+                    nix::fcntl::posix_fadvise(
+                        &file,
+                        0,
+                        0,
+                        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
+                    )
+                    .map_err(|e| format!("Fadvise Failed: {e}"))?;
+
+                    let mut local =
+                        SfastaParser::open_from_buffer(BufReader::new(file))
+                            .map_err(|e| e.to_string())?;
+                    let mut buf = Vec::new();
+                    local
+                        .write_fasta_range(&mut buf, start, end, line_length)
+                        .map_err(|e| e.to_string())?;
+                    Ok(buf)
+                },
+            ));
+        }
+
+        for handle in handles {
+            let chunk = handle
+                .join()
+                .map_err(|_| "FASTA export worker panicked".to_string())?
+                .map_err(|reason| {
+                    format!("FASTA export worker failed: {reason}")
+                })?;
+            stdout.write_all(&chunk).map_err(|reason| {
+                format!("Unable to stream FASTA output: {reason}")
             })?;
         }
     } else {

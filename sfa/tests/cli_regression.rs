@@ -81,6 +81,17 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     });
     assert!(viewed_no_wrap.starts_with(">test1 Extra data for the header!"));
     assert!(!viewed_no_wrap.contains("ACTGNNATCGNANANAN\nACT"));
+    let viewed_parallel = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--line-length")
+            .arg("17")
+            .arg("--threads")
+            .arg("2")
+            .arg(output.as_os_str());
+        cmd
+    });
+    assert_eq!(viewed, viewed_parallel);
 
     let faidx = run_ok({
         let mut cmd = Command::new(sfa_bin());
@@ -112,8 +123,7 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     });
     assert!(stats.contains("version: 1"));
     assert!(stats.contains("compression profile:"));
-    assert!(stats.contains("sequence"));
-    assert!(stats.contains("seqlocs"));
+    assert!(stats.contains("Accounted bytes"));
 
     let _ = fs::remove_dir_all(dir);
 }

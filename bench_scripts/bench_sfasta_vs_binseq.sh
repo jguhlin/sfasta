@@ -90,7 +90,7 @@ if [[ "$KIND" != "protein" ]]; then
   "$BINSEQ_WRITE" "${BINSEQ_WRITE_ARGS[@]}" "$INPUT_BASENAME" >/dev/null
 fi
 
-SF_COUNT=$("$SFA_BIN" stats "$SF_OUT" | awk '/seqlocs/ { for (i=1;i<=NF;i++) if ($i ~ /^entries=/) { sub("entries=","",$i); print $i; exit } }')
+SF_COUNT=$("$SFA_BIN" stats "$SF_OUT" | awk '/seqlocs|record_groups/ { for (i=1;i<=NF;i++) if ($i ~ /^entries=/) { sub("entries=","",$i); print $i; exit } }')
 ORDINALS_FILE="$WORK_DIR/${NAME}_ordinals_${RANDOM_COUNT}.txt"
 python3 - <<PY
 import random
@@ -141,7 +141,7 @@ linear_args=(
   --export-markdown "$OUT_DIR/${NAME}_linear.md"
   --export-csv "$OUT_DIR/${NAME}_linear.csv"
   --command-name sfasta_view
-  "$SFA_BIN view '$SF_OUT' >/dev/null"
+  "$SFA_BIN view --threads 4 '$SF_OUT' >/dev/null"
 )
 if [[ "$KIND" != "protein" ]]; then
   linear_args+=( --command-name binseq_read "$BINSEQ_READ -T '$THREADS' '${NAME}.cbq' >/dev/null" )
@@ -167,7 +167,7 @@ if [[ "$KIND" != "protein" ]]; then
   rm -f "${NAME}.cbq.res"
 fi
 
-/usr/bin/time -f 'sfasta_view\t%e\t%U\t%S\t%P\t%M' "$SFA_BIN" view "$SF_OUT" >/dev/null 2> "$OUT_DIR/${NAME}_linear_resources.tsv"
+/usr/bin/time -f 'sfasta_view\t%e\t%U\t%S\t%P\t%M' "$SFA_BIN" view --threads 4 "$SF_OUT" >/dev/null 2> "$OUT_DIR/${NAME}_linear_resources.tsv"
 if [[ "$KIND" != "protein" ]]; then
   /usr/bin/time -f 'binseq_read\t%e\t%U\t%S\t%P\t%M' "$BINSEQ_READ" -T "$THREADS" "${NAME}.cbq" >/dev/null 2>> "$OUT_DIR/${NAME}_linear_resources.tsv"
 fi

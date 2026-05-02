@@ -19,6 +19,7 @@ const HASH_MAGIC: &[u8; 4] = b"SFHI";
 const VERSION: u32 = 1;
 const GROUP_TARGET_BYTES: usize = 512 * 1024;
 const LANE_CHUNK_TARGET_BYTES: usize = 128 * 1024;
+const PROTEIN_DICT_LANE_CHUNK_TARGET_BYTES: usize = 256 * 1024;
 const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
 const MAX_RECORDS_PER_GROUP: usize = 4096;
 const HASH_BUCKET_TARGET: u64 = 128;
@@ -132,6 +133,7 @@ struct StreamingGroup
 pub struct RecordGroupStore
 {
     offset: u64,
+    total_bytes: u64,
     record_count: u64,
     has_qualities: bool,
     codecs: RecordGroupCodecs,
@@ -139,6 +141,13 @@ pub struct RecordGroupStore
     buckets: Vec<HashBucket>,
     entries: Vec<HashEntry>,
     cache: Option<GroupCore>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecordGroupQueryHit
+{
+    pub query_index: usize,
+    pub group_index: usize,
 }
 
 impl RecordGroupStore
@@ -168,6 +177,7 @@ impl RecordGroupStore
         };
         let group_table_offset = read_u64(input)?;
         let hash_index_offset = read_u64(input)?;
+        let header_end = input.stream_position()?;
 
         input.seek(SeekFrom::Start(group_table_offset))?;
         let mut groups = Vec::with_capacity(group_count);
@@ -179,6 +189,7 @@ impl RecordGroupStore
                 payload_len: read_u64(input)?,
             });
         }
+        let group_table_end = input.stream_position()?;
 
         input.seek(SeekFrom::Start(hash_index_offset))?;
         expect_magic(input, HASH_MAGIC)?;
@@ -198,9 +209,23 @@ impl RecordGroupStore
                 ordinal: read_u32(input)?,
             });
         }
+        let hash_index_end = input.stream_position()?;
+        let data_start = groups
+            .iter()
+            .map(|group| group.payload_offset)
+            .chain([group_table_offset, hash_index_offset, offset])
+            .min()
+            .unwrap_or(offset);
+        let data_end = groups
+            .iter()
+            .map(|group| group.payload_offset.saturating_add(group.payload_len))
+            .chain([group_table_end, hash_index_end, header_end])
+            .max()
+            .unwrap_or(header_end);
 
         Ok(Self {
             offset,
+            total_bytes: data_end.saturating_sub(data_start),
             record_count,
             has_qualities,
             codecs,
@@ -224,6 +249,26 @@ impl RecordGroupStore
     pub fn section_offset(&self) -> u64
     {
         self.offset
+    }
+
+    pub fn total_bytes(&self) -> u64
+    {
+        self.total_bytes
+    }
+
+    pub fn group_count(&self) -> usize
+    {
+        self.groups.len()
+    }
+
+    pub fn hash_entry_count(&self) -> usize
+    {
+        self.entries.len()
+    }
+
+    pub fn hash_bucket_count(&self) -> usize
+    {
+        self.buckets.len()
     }
 
     pub fn lookup_ordinal<R>(
@@ -288,6 +333,27 @@ impl RecordGroupStore
         Ok(out)
     }
 
+    pub fn lookup_query_hits_by_group<R>(
+        &mut self,
+        input: &mut R,
+        ids: &[&str],
+    ) -> io::Result<Vec<RecordGroupQueryHit>>
+    where
+        R: Read + Seek,
+    {
+        let ordinals = self.lookup_ordinals(input, ids)?;
+        let mut hits = Vec::new();
+        for (query_index, maybe_ordinal) in ordinals.into_iter().enumerate() {
+            if let Some(ordinal) = maybe_ordinal {
+                hits.push(RecordGroupQueryHit {
+                    query_index,
+                    group_index: self.group_index_for_ordinal(ordinal)?,
+                });
+            }
+        }
+        Ok(hits)
+    }
+
     pub fn id_by_ordinal<R>(
         &mut self,
         input: &mut R,
@@ -328,7 +394,10 @@ impl RecordGroupStore
         let header = if meta.header_len == 0 {
             None
         } else {
-            Some(slice(&group.headers, meta.header_start, meta.header_len).to_vec())
+            Some(
+                slice(&group.headers, meta.header_start, meta.header_len)
+                    .to_vec(),
+            )
         };
         let sequence = self.read_lane_range(
             input,
@@ -381,6 +450,55 @@ impl RecordGroupStore
             meta.sequence_len,
         )
         .map(Some)
+    }
+
+    pub fn sequence_bytes_by_ordinals<R>(
+        &mut self,
+        input: &mut R,
+        ordinals: &[u32],
+    ) -> io::Result<Vec<Option<Vec<u8>>>>
+    where
+        R: Read + Seek,
+    {
+        let mut hits = Vec::new();
+        for (query_idx, &ordinal) in ordinals.iter().enumerate() {
+            if u64::from(ordinal) < self.record_count {
+                hits.push((
+                    self.group_index_for_ordinal(ordinal)?,
+                    ordinal,
+                    query_idx,
+                ));
+            }
+        }
+        hits.sort_unstable_by_key(|(group_idx, ordinal, _)| {
+            (*group_idx, *ordinal)
+        });
+
+        let mut out = vec![None; ordinals.len()];
+        let mut cursor = 0usize;
+        while cursor < hits.len() {
+            let group_idx = hits[cursor].0;
+            let first_ordinal = self.groups[group_idx].first_ordinal;
+            let core = self.load_group_core(input, group_idx)?.clone();
+            let mut sequence_chunk_cache: HashMap<usize, Vec<u8>> =
+                HashMap::new();
+
+            while cursor < hits.len() && hits[cursor].0 == group_idx {
+                let (_, ordinal, query_idx) = hits[cursor];
+                let local = (ordinal - first_ordinal) as usize;
+                let meta = core.records[local];
+                out[query_idx] = Some(read_lane_range_cached(
+                    input,
+                    &self.codecs.sequences,
+                    &core.sequence_chunks,
+                    meta.sequence_start,
+                    meta.sequence_len,
+                    &mut sequence_chunk_cache,
+                )?);
+                cursor += 1;
+            }
+        }
+        Ok(out)
     }
 
     pub fn sequence_len_by_ordinal<R>(
@@ -520,7 +638,8 @@ impl RecordGroupStore
         let end = end.min(self.len());
         for group_idx in 0..self.groups.len() {
             let first = self.groups[group_idx].first_ordinal as usize;
-            let group_end = first + self.groups[group_idx].record_count as usize;
+            let group_end =
+                first + self.groups[group_idx].record_count as usize;
             if group_end <= start || first >= end {
                 continue;
             }
@@ -595,7 +714,8 @@ impl RecordGroupStore
         let end = end.min(self.len());
         for group_idx in 0..self.groups.len() {
             let first = self.groups[group_idx].first_ordinal as usize;
-            let group_end = first + self.groups[group_idx].record_count as usize;
+            let group_end =
+                first + self.groups[group_idx].record_count as usize;
             if group_end <= start || first >= end {
                 continue;
             }
@@ -797,10 +917,9 @@ impl RecordGroupStore
                     core.sequence_chunks.clone(),
                     self.codecs.sequences.clone(),
                 ),
-                LaneKind::Quality => (
-                    core.quality_chunks.clone(),
-                    self.codecs.qualities.clone(),
-                ),
+                LaneKind::Quality => {
+                    (core.quality_chunks.clone(), self.codecs.qualities.clone())
+                }
             }
         };
         let mut out = Vec::with_capacity(len as usize);
@@ -812,7 +931,8 @@ impl RecordGroupStore
             }
             let decoded = read_chunk_payload(input, &codec, &chunk)?;
             let take_start = start.saturating_sub(chunk_start) as usize;
-            let take_end = end.min(chunk_end).saturating_sub(chunk_start) as usize;
+            let take_end =
+                end.min(chunk_end).saturating_sub(chunk_start) as usize;
             out.extend_from_slice(&decoded[take_start..take_end]);
         }
         validate_len(out.len(), len as usize)?;
@@ -846,6 +966,19 @@ impl RecordGroupWriter
             next_ordinal: 0,
             has_qualities: false,
         }
+    }
+
+    pub fn with_sequence_dictionary(
+        mut self,
+        dictionary: Option<Vec<u8>>,
+    ) -> Self
+    {
+        self.codecs.sequences = self
+            .codecs
+            .sequences
+            .clone()
+            .with_compression_dict(dictionary);
+        self
     }
 
     pub fn push<W>(
@@ -940,16 +1073,27 @@ impl RecordGroupWriter
                 id_start,
                 id_len: record.id.len() as u32,
                 header_start,
-                header_len: record.header.as_ref().map_or(0, |h| h.len() as u32),
+                header_len: record
+                    .header
+                    .as_ref()
+                    .map_or(0, |h| h.len() as u32),
                 sequence_start,
                 sequence_len: record.sequence.len() as u32,
                 quality_start,
-                quality_len: record.qualities.as_ref().map_or(0, |q| q.len() as u32),
+                quality_len: record
+                    .qualities
+                    .as_ref()
+                    .map_or(0, |q| q.len() as u32),
             });
         }
 
-        let sequence_chunk_target =
+        let mut sequence_chunk_target =
             choose_lane_chunk_target(&metas, LaneKind::Sequence);
+        if sequence_chunk_target == usize::MAX
+            && self.codecs.sequences.compression_dict.is_some()
+        {
+            sequence_chunk_target = PROTEIN_DICT_LANE_CHUNK_TARGET_BYTES;
+        }
         let quality_chunk_target =
             choose_lane_chunk_target(&metas, LaneKind::Quality);
         let metadata = encode_record_metadata(&metas);
@@ -960,18 +1104,16 @@ impl RecordGroupWriter
         write_u64(output, sequences.len() as u64)?;
         write_u64(output, qualities.len() as u64)?;
         write_u64(output, metadata.len() as u64)?;
-        let sequence_chunks =
-            compress_lane_chunks(
-                &self.codecs.sequences,
-                &sequences,
-                sequence_chunk_target,
-            )?;
-        let quality_chunks =
-            compress_lane_chunks(
-                &self.codecs.qualities,
-                &qualities,
-                quality_chunk_target,
-            )?;
+        let sequence_chunks = compress_lane_chunks(
+            &self.codecs.sequences,
+            &sequences,
+            sequence_chunk_target,
+        )?;
+        let quality_chunks = compress_lane_chunks(
+            &self.codecs.qualities,
+            &qualities,
+            quality_chunk_target,
+        )?;
         write_u32(output, sequence_chunks.len() as u32)?;
         write_u32(output, quality_chunks.len() as u32)?;
         write_compressed_lane(output, &self.codecs.ids, &ids)?;
@@ -979,7 +1121,8 @@ impl RecordGroupWriter
         write_compressed_lane(output, &self.codecs.metadata, &metadata)?;
         write_chunked_lane(output, sequence_chunks)?;
         write_chunked_lane(output, quality_chunks)?;
-        let payload_len = output.stream_position()?.saturating_sub(payload_offset);
+        let payload_len =
+            output.stream_position()?.saturating_sub(payload_offset);
         self.groups.push(GroupMeta {
             first_ordinal,
             record_count: metas.len() as u32,
@@ -1087,7 +1230,8 @@ fn choose_lane_chunk_target(records: &[RecordMeta], lane: LaneKind) -> usize
 
     match lane {
         LaneKind::Sequence
-            if !has_qualities && max_record_len <= PROTEIN_LIKE_MAX_RECORD_LEN =>
+            if !has_qualities
+                && max_record_len <= PROTEIN_LIKE_MAX_RECORD_LEN =>
         {
             usize::MAX
         }
@@ -1156,11 +1300,15 @@ fn skip_chunk_payloads<R>(input: &mut R, chunks: &[ChunkMeta]) -> io::Result<()>
 where
     R: Seek,
 {
-    let Some(end) = chunks.iter().map(|chunk| {
-        chunk
-            .payload_offset
-            .saturating_add(u64::from(chunk.compressed_len))
-    }).max() else {
+    let Some(end) = chunks
+        .iter()
+        .map(|chunk| {
+            chunk
+                .payload_offset
+                .saturating_add(u64::from(chunk.compressed_len))
+        })
+        .max()
+    else {
         return Ok(());
     };
     input.seek(SeekFrom::Start(end))?;
@@ -1282,7 +1430,10 @@ fn encode_record_metadata(records: &[RecordMeta]) -> Vec<u8>
     out
 }
 
-fn decode_record_metadata(bytes: &[u8], count: usize) -> io::Result<Vec<RecordMeta>>
+fn decode_record_metadata(
+    bytes: &[u8],
+    count: usize,
+) -> io::Result<Vec<RecordMeta>>
 {
     let mut input = bytes;
     let mut out = Vec::with_capacity(count);

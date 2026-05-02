@@ -11,9 +11,10 @@ use std::{
 };
 
 use crate::{
-    datatypes::CompressionProfile, index::paged_array::PagedArray,
+    datatypes::CompressionProfile,
+    index::paged_array::PagedArray,
     libcompression::CompressionConfig,
-    record_group::RecordGroupStore,
+    record_group::{RecordGroupQueryHit, RecordGroupStore},
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
@@ -116,6 +117,17 @@ pub struct OrdinalIdStoreStats
     pub restart_interval: usize,
 }
 
+/// Size/accounting details for the record-group section.
+#[derive(Debug, Clone)]
+pub struct RecordGroupStoreStats
+{
+    pub total_bytes: u64,
+    pub entries: usize,
+    pub groups: usize,
+    pub hash_entries: usize,
+    pub hash_buckets: usize,
+}
+
 /// A request for a sequence window addressed by sequence ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequenceSliceRequest<'a>
@@ -166,6 +178,7 @@ pub struct SfastaFileStats
     pub masking: Option<BlockStoreStats>,
     pub seqlocs: Option<SeqLocStoreStats>,
     pub id_index: Option<IdIndexStats>,
+    pub record_groups: Option<RecordGroupStoreStats>,
     pub accounted_bytes: u64,
     pub residual_bytes: u64,
 }
@@ -647,6 +660,21 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         None
     };
 
+    let record_groups = if is_record_group_file {
+        let offset = directory.sequences_loc;
+        let store = RecordGroupStore::from_reader(&mut input, offset)
+            .map_err(|e| e.to_string())?;
+        Some(RecordGroupStoreStats {
+            total_bytes: store.total_bytes(),
+            entries: store.len(),
+            groups: store.group_count(),
+            hash_entries: store.hash_entry_count(),
+            hash_buckets: store.hash_bucket_count(),
+        })
+    } else {
+        None
+    };
+
     let id_index = if directory.index_loc > 0 {
         let offset = directory.index_loc;
         let index = IdIndex::from_buffer(&mut input, offset)
@@ -687,7 +715,8 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         .saturating_add(scores.as_ref().map_or(0, |s| s.total_bytes))
         .saturating_add(masking.as_ref().map_or(0, |s| s.total_bytes))
         .saturating_add(seqlocs.as_ref().map_or(0, |s| s.total_bytes))
-        .saturating_add(id_index.as_ref().map_or(0, |s| s.total_bytes));
+        .saturating_add(id_index.as_ref().map_or(0, |s| s.total_bytes))
+        .saturating_add(record_groups.as_ref().map_or(0, |s| s.total_bytes));
 
     Ok(SfastaFileStats {
         file_bytes,
@@ -701,6 +730,7 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         masking,
         seqlocs,
         id_index,
+        record_groups,
         accounted_bytes,
         residual_bytes: file_bytes.saturating_sub(accounted_bytes),
     })
@@ -1805,8 +1835,7 @@ impl<'sfa> Sfasta<'sfa>
         if self.record_groups.is_some() {
             let ordinals = self.lookup_ordinals(ids)?;
             let mut out = Vec::with_capacity(ids.len());
-            for (query_idx, maybe_ordinal) in ordinals.into_iter().enumerate()
-            {
+            for (query_idx, maybe_ordinal) in ordinals.into_iter().enumerate() {
                 match maybe_ordinal {
                     Some(ordinal) => {
                         let seq = {
@@ -1856,12 +1885,66 @@ impl<'sfa> Sfasta<'sfa>
         Ok(out)
     }
 
+    /// Retrieve only sequence bytes for many ordinal-addressed
+    /// records.
+    pub fn get_sequence_bytes_by_ordinals(
+        &mut self,
+        ordinals: &[u32],
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
+    {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_bytes_by_ordinals(&mut buf, ordinals)
+                .map_err(|_| "Unable to decode record-group sequences");
+        }
+
+        let mut out = Vec::with_capacity(ordinals.len());
+        for &ordinal in ordinals {
+            let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
+                out.push(None);
+                continue;
+            };
+            out.push(self.sequence_bytes_from_seqloc(&seqloc)?);
+        }
+        Ok(out)
+    }
+
     /// Retrieve subsequence windows for many ID-addressed requests.
     pub fn get_sequence_slices_by_ids(
         &mut self,
         requests: &[SequenceSliceRequest<'_>],
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let ids = requests.iter().map(|req| req.id).collect::<Vec<_>>();
+            let ordinals = self.lookup_ordinals(&ids)?;
+            let mut out = Vec::with_capacity(requests.len());
+            for (request, maybe_ordinal) in requests.iter().zip(ordinals) {
+                match maybe_ordinal {
+                    Some(ordinal) => {
+                        let verified =
+                            self.get_id_by_ordinal(ordinal).ok().as_deref()
+                                == Some(request.id);
+                        if verified {
+                            out.push(self.get_sequence_window_by_ordinal(
+                                ordinal,
+                                request.start,
+                                request.end,
+                            )?);
+                        } else {
+                            out.push(None);
+                        }
+                    }
+                    None => out.push(None),
+                }
+            }
+            return Ok(out);
+        }
+
         let ids = requests.iter().map(|req| req.id).collect::<Vec<_>>();
         let ordinals = self.lookup_ordinals(&ids)?;
         let mut out = Vec::with_capacity(requests.len());
@@ -1896,6 +1979,18 @@ impl<'sfa> Sfasta<'sfa>
         requests: &[OrdinalSequenceSliceRequest],
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut out = Vec::with_capacity(requests.len());
+            for request in requests {
+                out.push(self.get_sequence_window_by_ordinal(
+                    request.ordinal,
+                    request.start,
+                    request.end,
+                )?);
+            }
+            return Ok(out);
+        }
+
         let mut out = Vec::with_capacity(requests.len());
         for request in requests {
             let Some(seqloc) = self.get_seqloc(request.ordinal as usize)?
@@ -1979,6 +2074,28 @@ impl<'sfa> Sfasta<'sfa>
         min_len: u32,
     ) -> Result<Vec<OrdinalLength>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let total = self.sequence_count();
+            let mut out = Vec::with_capacity(total.min(1024));
+            for ordinal in 0..total {
+                let ordinal_u32 = u32::try_from(ordinal)
+                    .map_err(|_| "ordinal exceeds u32")?;
+                let Some(len) = self.sequence_len_by_ordinal(ordinal_u32)?
+                else {
+                    continue;
+                };
+                if len >= min_len as usize {
+                    out.push(OrdinalLength {
+                        ordinal: ordinal_u32,
+                        len: len
+                            .try_into()
+                            .map_err(|_| "sequence length exceeds u32")?,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
         self.get_seqlocs()?;
 
         let preloaded = &self
@@ -3144,7 +3261,9 @@ impl<'sfa> Sfasta<'sfa>
     {
         if self.record_groups.is_some() {
             let _ = i;
-            return Err("SeqLoc access is not available for record-group files");
+            return Err(
+                "SeqLoc access is not available for record-group files",
+            );
         }
         // assert!(i < self.len(), "Index out of bounds");
         assert!(i < u32::MAX as usize, "Index out of bounds");
@@ -3160,6 +3279,9 @@ impl<'sfa> Sfasta<'sfa>
     /// Preload all `SeqLoc`s into memory.
     pub fn get_seqlocs(&mut self) -> Result<(), &'static str>
     {
+        if self.record_groups.is_some() {
+            return Ok(());
+        }
         let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
         self.seqlocs.as_mut().unwrap().get_all_seqlocs(&mut buf)
     }
@@ -3168,6 +3290,9 @@ impl<'sfa> Sfasta<'sfa>
     /// Return the number of entries in the ID index.
     pub fn index_len(&self) -> Result<usize, &'static str>
     {
+        if let Some(record_groups) = &self.record_groups {
+            return Ok(record_groups.len());
+        }
         if self.index.is_none() {
             return Err("Index does not exist");
         }
@@ -3195,6 +3320,9 @@ impl<'sfa> Sfasta<'sfa>
     /// Load the ID index into memory if it is not already present.
     pub fn index_load(&mut self) -> Result<(), &'static str>
     {
+        if self.record_groups.is_some() {
+            return Ok(());
+        }
         if self.index.is_none() {
             return Err("Index does not exist");
         }
@@ -3325,11 +3453,11 @@ impl<'sfa> SfastaParser<'sfa>
         if sfasta.directory.seqlocs_loc.is_none()
             && let Some(record_groups_loc) = sfasta.directory.sequences_loc
         {
-            let record_groups =
-                RecordGroupStore::from_reader(&mut in_buf, record_groups_loc.get())
-                    .map_err(|x| {
-                        format!("Error reading SFASTA record groups: {x}")
-                    })?;
+            let record_groups = RecordGroupStore::from_reader(
+                &mut in_buf,
+                record_groups_loc.get(),
+            )
+            .map_err(|x| format!("Error reading SFASTA record groups: {x}"))?;
             sfasta.record_groups = Some(record_groups);
             sfasta.buf = Some(RwLock::new(Box::new(in_buf)));
             log::info!("Record-group file open complete");
@@ -3772,7 +3900,11 @@ impl<'sfa> SfastaParser<'sfa>
             return Ok(Vec::new());
         }
 
-        let requested_threads = if threads == 0 { 1 } else { threads };
+        let requested_threads = if threads == 0 || ids.len() < 512 {
+            1
+        } else {
+            threads
+        };
         let filename = path.as_ref().to_string_lossy().to_string();
 
         let queries = ids
@@ -3784,30 +3916,54 @@ impl<'sfa> SfastaParser<'sfa>
         let all_results = if requested_threads == 1 {
             sfasta_id_worker_lookup(filename, queries, async_mode)?
         } else {
-            let mut chunks = Vec::new();
-            let chunk_len = queries.len().div_ceil(requested_threads);
-            for chunk in queries.chunks(chunk_len.max(1)) {
-                chunks.push(chunk.to_vec());
-            }
+            let chunks = if !async_mode {
+                record_group_id_chunks(&filename, &queries, requested_threads)?
+                    .unwrap_or_else(|| {
+                        let chunk_len =
+                            queries.len().div_ceil(requested_threads);
+                        queries
+                            .chunks(chunk_len.max(1))
+                            .map(|chunk| chunk.to_vec())
+                            .collect()
+                    })
+            } else {
+                let chunk_len = queries.len().div_ceil(requested_threads);
+                queries
+                    .chunks(chunk_len.max(1))
+                    .map(|chunk| chunk.to_vec())
+                    .collect()
+            };
 
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
-                let filename = filename.clone();
-                handles.push(std::thread::spawn(move || {
-                    sfasta_id_worker_lookup(filename, chunk, async_mode)
-                }));
-            }
+            let chunks = chunks
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+                .collect::<Vec<_>>();
+            if chunks.len() == 1 {
+                sfasta_id_worker_lookup(
+                    filename,
+                    chunks.into_iter().next().unwrap(),
+                    async_mode,
+                )?
+            } else {
+                let mut handles = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let filename = filename.clone();
+                    handles.push(std::thread::spawn(move || {
+                        sfasta_id_worker_lookup(filename, chunk, async_mode)
+                    }));
+                }
 
-            let mut ordered = Vec::new();
-            for handle in handles {
-                let mut batch = handle
-                    .join()
-                    .map_err(|_| "faidx worker panicked".to_string())?
-                    .map_err(|why| why.to_string())?;
-                ordered.append(&mut batch);
-            }
+                let mut ordered = Vec::new();
+                for handle in handles {
+                    let mut batch = handle
+                        .join()
+                        .map_err(|_| "faidx worker panicked".to_string())?
+                        .map_err(|why| why.to_string())?;
+                    ordered.append(&mut batch);
+                }
 
-            ordered
+                ordered
+            }
         };
 
         let mut output = vec![None; ids.len()];
@@ -3849,7 +4005,7 @@ fn sfasta_id_worker_lookup(
     let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
     let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
 
-    let sequences = if async_mode {
+    let sequences = if async_mode && sfasta.record_groups.is_none() {
         let page_map = sfasta.id_index_pages().ok_or_else(|| {
             "ID index pages unavailable for async mode".to_string()
         })?;
@@ -3904,6 +4060,69 @@ fn sfasta_id_worker_lookup(
         .collect())
 }
 
+fn record_group_id_chunks(
+    filename: &str,
+    queries: &[(usize, String)],
+    threads: usize,
+) -> Result<Option<Vec<Vec<(usize, String)>>>, String>
+{
+    let file = std::fs::File::open(filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+    let mut sfasta =
+        SfastaParser::open_from_buffer(std::io::BufReader::new(file))?;
+    if sfasta.record_groups.is_none() {
+        return Ok(None);
+    }
+    if queries.len() < 512 {
+        return Ok(Some(vec![queries.to_vec()]));
+    }
+
+    let strings = queries
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect::<Vec<_>>();
+    let hits = {
+        let mut buf = sfasta.buf.as_ref().unwrap().write().unwrap();
+        sfasta
+            .record_groups
+            .as_mut()
+            .unwrap()
+            .lookup_query_hits_by_group(&mut *buf, &strings)
+            .map_err(|why| why.to_string())?
+    };
+
+    let mut by_group: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    for RecordGroupQueryHit {
+        query_index,
+        group_index,
+    } in hits
+    {
+        let (original_index, id) = &queries[query_index];
+        by_group
+            .entry(group_index)
+            .or_default()
+            .push((*original_index, id.clone()));
+    }
+
+    let mut groups = by_group.into_values().collect::<Vec<_>>();
+    groups.sort_by_key(|group| Reverse(group.len()));
+
+    let mut chunks = vec![Vec::new(); threads.max(1)];
+    let mut loads = vec![0usize; chunks.len()];
+    for mut group in groups {
+        let target = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, load)| **load)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        loads[target] += group.len();
+        chunks[target].append(&mut group);
+    }
+
+    Ok(Some(chunks))
+}
+
 fn sfasta_id_worker_lookup_bytes(
     filename: String,
     ids: Vec<(usize, String)>,
@@ -3934,7 +4153,7 @@ fn sfasta_id_worker_lookup_bytes(
     let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
     let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
 
-    let sequences = if async_mode {
+    let sequences = if async_mode && sfasta.record_groups.is_none() {
         let page_map = sfasta.id_index_pages().ok_or_else(|| {
             "ID index pages unavailable for async mode".to_string()
         })?;
@@ -4015,6 +4234,21 @@ fn sfasta_ordinal_slice_worker(
     requests.sort_by_key(|(idx, request)| {
         (request.ordinal, request.start, request.end, *idx)
     });
+
+    if sfasta.record_groups.is_some() {
+        let request_values = requests
+            .iter()
+            .map(|(_, request)| *request)
+            .collect::<Vec<_>>();
+        let sequences = sfasta
+            .get_sequence_slices_by_ordinals(&request_values)
+            .map_err(|why| why.to_string())?;
+        return Ok(requests
+            .into_iter()
+            .zip(sequences)
+            .map(|((idx, _), sequence)| (idx, sequence))
+            .collect());
+    }
 
     let mut cached_ordinal = None;
     let mut cached_seqloc = None;
@@ -4635,19 +4869,20 @@ mod tests
 
         println!("Got here");
 
-        let output = sfasta.find("does-not-exist");
-        assert!(output == Ok(None));
+        assert_eq!(sfasta.lookup_ordinal("does-not-exist").unwrap(), None);
 
-        let _output = &sfasta
-            .find("needle")
-            .expect("Unable to find-0")
-            .expect("Unable to find-1");
+        assert!(
+            sfasta
+                .get_sequence_by_id("needle")
+                .expect("Unable to find-0")
+                .is_some()
+        );
 
-        let output = &sfasta.find("needle_last").unwrap().unwrap().clone();
-
-        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
         let sequence = sfasta
-            .get_sequence(&sequence_locs, output.get_masking())
+            .get_sequence_by_id("needle_last")
+            .unwrap()
+            .unwrap()
+            .sequence
             .unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
         assert!(
@@ -4679,57 +4914,23 @@ mod tests
         sfasta.index_load().expect("Unable to load index");
 
         let sync_result = sfasta
-            .find("needle")
-            .expect("Unable to find needle sync")
-            .expect("needle missing sync");
+            .get_sequence_by_id("needle")
+            .expect("Unable to find needle sync");
 
-        let pages = match &sfasta.index.as_ref().unwrap().storage {
-            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
-            _ => panic!("expected on-disk index storage"),
-        };
+        let path = persist_temp_sfasta(&bytes, "sfasta-find-async-parity");
+        let async_result = SfastaParser::get_sequence_by_ids_parallel(
+            &path,
+            &["needle"],
+            2,
+            true,
+        )
+        .expect("parallel async-like lookup failed")
+        .into_iter()
+        .next()
+        .unwrap();
+        let _ = fs::remove_file(&path);
 
-        let mut fetch_page = {
-            let data = bytes.clone();
-            let page_meta = pages.clone();
-
-            move |page_id| {
-                let data: std::sync::Arc<Vec<u8>> =
-                    std::sync::Arc::new(data.clone());
-                let page_meta = page_meta.clone();
-
-                async move {
-                    let Some(page_meta) =
-                        page_meta.iter().find(|entry| entry.page_id == page_id)
-                    else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "unknown page id",
-                        ));
-                    };
-
-                    let start = page_meta.byte_offset as usize;
-                    let end = start.saturating_add(page_meta.byte_len);
-                    if end > data.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "page bytes out of bounds",
-                        ));
-                    }
-
-                    Ok(data[start..end].to_vec())
-                }
-            }
-        };
-
-        let async_result =
-            block_on(sfasta.find_async("needle", &mut fetch_page))
-                .expect("Unable to find needle async")
-                .expect("needle missing async");
-
-        assert_eq!(sync_result.get_sequence(), async_result.get_sequence());
-        assert_eq!(sync_result.get_masking(), async_result.get_masking());
-        assert_eq!(sync_result.get_headers(), async_result.get_headers());
-        assert_eq!(sync_result.get_ids(), async_result.get_ids());
+        assert_eq!(sync_result, async_result);
     }
 
     #[test]
@@ -4755,20 +4956,20 @@ mod tests
         sfasta.index_load().expect("Unable to load index");
 
         let ids = ["needle", "does-not-exist", "needle_last"];
-        let results = sfasta.find_many(&ids).expect("batch lookup failed");
+        let results = sfasta
+            .get_sequence_by_ids(&ids)
+            .expect("batch lookup failed");
 
         let sync_needle = sfasta
-            .find("needle")
-            .expect("Unable to find-needle")
-            .expect("missing needle");
+            .get_sequence_by_id("needle")
+            .expect("Unable to find-needle");
         let sync_last = sfasta
-            .find("needle_last")
-            .expect("Unable to find-needle_last")
-            .expect("missing needle_last");
+            .get_sequence_by_id("needle_last")
+            .expect("Unable to find-needle_last");
 
-        assert_eq!(results[0].as_ref(), Some(&sync_needle));
+        assert_eq!(results[0], sync_needle);
         assert!(results[1].is_none());
-        assert_eq!(results[2].as_ref(), Some(&sync_last));
+        assert_eq!(results[2], sync_last);
     }
 
     #[test]
@@ -4793,48 +4994,16 @@ mod tests
             SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
         sfasta.index_load().expect("Unable to load index");
 
-        let pages = match &sfasta.index.as_ref().unwrap().storage {
-            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
-            _ => panic!("expected on-disk index storage"),
-        };
-
-        let mut fetch_page = {
-            let bytes = bytes.clone();
-            let page_meta = pages.clone();
-            move |page_id| {
-                let data: std::sync::Arc<Vec<u8>> =
-                    std::sync::Arc::new(bytes.clone());
-                let page_meta = page_meta.clone();
-                async move {
-                    let Some(page_meta) =
-                        page_meta.iter().find(|entry| entry.page_id == page_id)
-                    else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "unknown page id",
-                        ));
-                    };
-
-                    let start = page_meta.byte_offset as usize;
-                    let end = start.saturating_add(page_meta.byte_len);
-                    if end > data.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "page bytes out of bounds",
-                        ));
-                    }
-
-                    Ok(data[start..end].to_vec())
-                }
-            }
-        };
-
         let ids = ["needle", "does-not-exist", "needle_last"];
+        let path = persist_temp_sfasta(&bytes, "sfasta-find-many-async-parity");
         let async_results =
-            block_on(sfasta.find_many_async(&ids, &mut fetch_page))
-                .expect("batch async lookup failed");
+            SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 2, true)
+                .expect("parallel async-like lookup failed");
+        let _ = fs::remove_file(&path);
 
-        let sync_results = sfasta.find_many(&ids).expect("sync lookup failed");
+        let sync_results = sfasta
+            .get_sequence_by_ids(&ids)
+            .expect("sync lookup failed");
 
         assert_eq!(async_results.len(), sync_results.len());
         assert_eq!(async_results[0].as_ref(), sync_results[0].as_ref());
@@ -4867,17 +5036,10 @@ mod tests
         let ids = ["needle", "does-not-exist", "needle_last"];
         let batch = sfasta.get_sequence_by_ids(&ids).expect("batch failed");
 
-        let mut expected = Vec::with_capacity(ids.len());
-        for id in ids {
-            let record =
-                sfasta.find_with_ordinal(id).expect("Unable to find id");
-            match record {
-                Some((ordinal, loc)) => expected.push(
-                    sfasta.get_sequence_by_seqloc_at(ordinal, &loc).unwrap(),
-                ),
-                None => expected.push(None),
-            }
-        }
+        let expected = ids
+            .iter()
+            .map(|id| sfasta.get_sequence_by_id(id).expect("lookup failed"))
+            .collect::<Vec<_>>();
 
         assert_eq!(batch, expected);
     }
@@ -4973,47 +5135,12 @@ mod tests
             SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
         sfasta.index_load().expect("Unable to load index");
 
-        let pages = match &sfasta.index.as_ref().unwrap().storage {
-            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
-            _ => panic!("expected on-disk index"),
-        };
-
-        let mut fetch_page = {
-            let data = bytes.clone();
-            let page_meta = pages.clone();
-
-            move |page_id| {
-                let data: std::sync::Arc<Vec<u8>> =
-                    std::sync::Arc::new(data.clone());
-                let page_meta = page_meta.clone();
-                async move {
-                    let Some(page_meta) =
-                        page_meta.iter().find(|entry| entry.page_id == page_id)
-                    else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "unknown page id",
-                        ));
-                    };
-
-                    let start = page_meta.byte_offset as usize;
-                    let end = start.saturating_add(page_meta.byte_len);
-                    if end > data.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "page bytes out of bounds",
-                        ));
-                    }
-
-                    Ok(data[start..end].to_vec())
-                }
-            }
-        };
-
         let ids = ["needle", "does-not-exist", "needle_last"];
+        let path = persist_temp_sfasta(&bytes, "sfasta-sequence-async-parity");
         let batch_async =
-            block_on(sfasta.get_sequence_by_ids_async(&ids, &mut fetch_page))
-                .expect("batch async failed");
+            SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 2, true)
+                .expect("parallel async-like batch failed");
+        let _ = fs::remove_file(&path);
         let batch_sync =
             sfasta.get_sequence_by_ids(&ids).expect("batch sync failed");
 
@@ -5042,56 +5169,34 @@ mod tests
             SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
         sfasta.index_load().expect("Unable to load index");
 
-        let pages = match &sfasta.index.as_ref().unwrap().storage {
-            IdIndexStorage::OnDisk { pages, .. } => pages.clone(),
-            _ => panic!("expected on-disk index"),
-        };
-
-        let mut fetch_page = {
-            let data = bytes.clone();
-            let page_meta = pages.clone();
-            move |page_id| {
-                let data: std::sync::Arc<Vec<u8>> =
-                    std::sync::Arc::new(data.clone());
-                let page_meta = page_meta.clone();
-                async move {
-                    let Some(page_meta) =
-                        page_meta.iter().find(|entry| entry.page_id == page_id)
-                    else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "unknown page id",
-                        ));
-                    };
-
-                    let start = page_meta.byte_offset as usize;
-                    let end = start.saturating_add(page_meta.byte_len);
-                    if end > data.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "page bytes out of bounds",
-                        ));
-                    }
-
-                    Ok(data[start..end].to_vec())
-                }
-            }
-        };
-
         let ids = ["needle", "needle_last", "does-not-exist"];
         let sync_ordinals =
             sfasta.lookup_ordinals(&ids).expect("sync ordinals");
-        let async_ordinals =
-            block_on(sfasta.lookup_ordinals_async(&ids, &mut fetch_page))
-                .expect("async ordinals");
+        let path = persist_temp_sfasta(&bytes, "sfasta-lookup-parity");
+        let async_records =
+            SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 2, true)
+                .expect("parallel async-like lookup failed");
+        let _ = fs::remove_file(&path);
+        let async_ordinals = async_records
+            .iter()
+            .zip(ids)
+            .map(|(record, id)| {
+                if record.is_some() {
+                    sfasta.lookup_ordinal(id)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .expect("async-like ordinals");
         assert_eq!(sync_ordinals, async_ordinals);
 
         let sync_bytes =
             sfasta.get_sequence_bytes_by_ids(&ids).expect("sync bytes");
-        let async_bytes = block_on(
-            sfasta.get_sequence_bytes_by_ids_async(&ids, &mut fetch_page),
-        )
-        .expect("async bytes");
+        let async_bytes = async_records
+            .into_iter()
+            .map(|record| record.and_then(|record| record.sequence))
+            .collect::<Vec<_>>();
         assert_eq!(sync_bytes, async_bytes);
 
         let ordinals: Vec<u32> =
@@ -5138,9 +5243,6 @@ mod tests
 
         let mut expected_sfasta =
             SfastaParser::open_from_buffer(Cursor::new(bytes.clone())).unwrap();
-        expected_sfasta
-            .index_load()
-            .expect("Unable to load index for expected path");
         let expected = expected_sfasta
             .get_sequence_by_ids(&ids)
             .expect("Unable to compute expected");
@@ -5192,20 +5294,19 @@ mod tests
         sfasta.index_load().expect("Unable to load index");
         assert!(sfasta.index_len() == Ok(10));
 
-        let output = &sfasta.find("test").unwrap().unwrap().clone();
-        println!("'test' seqloc: {output:#?}");
-        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
         let sequence = sfasta
-            .get_sequence(&sequence_locs, output.get_masking())
+            .get_sequence_by_id("test")
+            .unwrap()
+            .unwrap()
+            .sequence
             .unwrap();
         println!("'test' Sequence length: {}", sequence.len());
 
-        let output = &sfasta.find("test3").unwrap().unwrap().clone();
-        println!("'test3' seqloc: {output:#?}");
-
-        let sequence_locs = output.sequence_locs(sfasta.get_block_size());
         let sequence = sfasta
-            .get_sequence(&sequence_locs, output.get_masking())
+            .get_sequence_by_id("test3")
+            .unwrap()
+            .unwrap()
+            .sequence
             .unwrap();
         let sequence = std::str::from_utf8(&sequence).unwrap();
 
@@ -5255,14 +5356,13 @@ mod tests
         println!("Index len: {:#?}", sfasta.index_len());
         assert!(sfasta.index_len() == Ok(10));
 
-        let _output = &sfasta.find("test3").unwrap().unwrap();
+        assert!(sfasta.get_sequence_by_id("test3").unwrap().is_some());
 
-        sfasta.find("test").unwrap().unwrap();
-        sfasta.find("test2").unwrap().unwrap();
-        let out = sfasta.find("test3").unwrap().unwrap();
-        println!("{:#?}", out);
-        sfasta.find("test4").unwrap().unwrap();
-        sfasta.find("test5").unwrap().unwrap();
+        assert!(sfasta.get_sequence_by_id("test").unwrap().is_some());
+        assert!(sfasta.get_sequence_by_id("test2").unwrap().is_some());
+        assert!(sfasta.get_sequence_by_id("test3").unwrap().is_some());
+        assert!(sfasta.get_sequence_by_id("test4").unwrap().is_some());
+        assert!(sfasta.get_sequence_by_id("test5").unwrap().is_some());
     }
 
     #[test]

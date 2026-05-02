@@ -1,15 +1,23 @@
-use std::{fs, hint::black_box, path::{Path, PathBuf}, sync::Arc, thread};
+use std::{
+    fs,
+    hint::black_box,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+};
 
 use libsfasta::prelude::SfastaParser;
 
-fn main() {
+fn main()
+{
     if let Err(err) = real_main() {
         eprintln!("sfasta_random_fetch: {err}");
         std::process::exit(1);
     }
 }
 
-fn real_main() -> Result<(), String> {
+fn real_main() -> Result<(), String>
+{
     let mut args = std::env::args().skip(1);
     let file = args.next().ok_or_else(|| usage().to_string())?;
     let ordinals = args.next().ok_or_else(|| usage().to_string())?;
@@ -31,22 +39,42 @@ fn real_main() -> Result<(), String> {
         handles.push(thread::spawn(move || -> Result<usize, String> {
             let mut reader = SfastaParser::open(path.as_path())?;
             let mut total = 0usize;
-            for ordinal in chunk {
-                let seq = if reader.record_groups.is_some() {
-                    reader
-                        .get_sequence_by_index(ordinal)?
-                        .and_then(|record| record.sequence)
-                        .ok_or_else(|| format!("missing ordinal {ordinal}"))?
-                } else {
+            if reader.record_groups.is_some() {
+                let ordinals = chunk
+                    .iter()
+                    .map(|ordinal| {
+                        u32::try_from(*ordinal).map_err(|_| {
+                            format!("ordinal {ordinal} exceeds u32")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sequences =
+                    reader.get_sequence_bytes_by_ordinals(&ordinals)?;
+                for (ordinal, seq) in chunk.iter().zip(sequences) {
+                    let seq = seq
+                        .ok_or_else(|| format!("missing ordinal {ordinal}"))?;
+                    total = total.wrapping_add(seq.len());
+                    black_box(&seq);
+                }
+            } else {
+                for ordinal in chunk {
                     let len = reader
                         .sequence_len_by_ordinal(ordinal as u32)?
-                        .ok_or_else(|| format!("missing ordinal {ordinal}"))?;
-                    reader
-                        .get_sequence_window_by_ordinal(ordinal as u32, 0, len as u32)?
-                        .ok_or_else(|| format!("missing window for ordinal {ordinal}"))?
-                };
-                total = total.wrapping_add(seq.len());
-                black_box(&seq);
+                        .ok_or_else(|| {
+                        format!("missing ordinal {ordinal}")
+                    })?;
+                    let seq = reader
+                        .get_sequence_window_by_ordinal(
+                            ordinal as u32,
+                            0,
+                            len as u32,
+                        )?
+                        .ok_or_else(|| {
+                            format!("missing window for ordinal {ordinal}")
+                        })?;
+                    total = total.wrapping_add(seq.len());
+                    black_box(&seq);
+                }
             }
             Ok(total)
         }));
@@ -54,17 +82,21 @@ fn real_main() -> Result<(), String> {
 
     let mut total = 0usize;
     for handle in handles {
-        total = total.wrapping_add(handle.join().map_err(|_| "worker panicked".to_string())??);
+        total = total.wrapping_add(
+            handle.join().map_err(|_| "worker panicked".to_string())??,
+        );
     }
     black_box(total);
     Ok(())
 }
 
-fn usage() -> &'static str {
+fn usage() -> &'static str
+{
     "usage: sfasta_random_fetch <file.sfasta> <ordinals.txt> [threads]"
 }
 
-fn load_ordinals(path: &Path) -> Result<Vec<usize>, String> {
+fn load_ordinals(path: &Path) -> Result<Vec<usize>, String>
+{
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut ordinals = Vec::new();
     for (lineno, line) in text.lines().enumerate() {
@@ -80,7 +112,8 @@ fn load_ordinals(path: &Path) -> Result<Vec<usize>, String> {
     Ok(ordinals)
 }
 
-fn split_evenly<'a, T>(items: &'a [T], parts: usize) -> Vec<&'a [T]> {
+fn split_evenly<'a, T>(items: &'a [T], parts: usize) -> Vec<&'a [T]>
+{
     let mut out = Vec::new();
     let base = items.len() / parts;
     let extra = items.len() % parts;

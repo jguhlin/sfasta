@@ -19,8 +19,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{datatypes::*, formats::*, libcompression::*};
-use crate::record_group::{RecordGroupRecord, RecordGroupWriter};
+use crate::{
+    datatypes::*,
+    formats::*,
+    libcompression::*,
+    record_group::{RecordGroupRecord, RecordGroupWriter},
+};
 use std::cmp::Reverse;
 
 type ProcessOutput = (
@@ -227,6 +231,36 @@ fn choose_auto_sequence_transform(
         CompressionTransform::Pack2BitMasked
     } else {
         CompressionTransform::None
+    }
+}
+
+fn train_record_group_sequence_dictionary(
+    records: &[RecordGroupRecord],
+    dict_size: usize,
+) -> Option<Vec<u8>>
+{
+    if records.len() < 8 || dict_size == 0 {
+        return None;
+    }
+
+    let samples = records
+        .iter()
+        .filter(|record| !record.sequence.is_empty())
+        .map(|record| record.sequence.clone())
+        .collect::<Vec<_>>();
+    if samples.len() < 8 {
+        return None;
+    }
+
+    match zstd::dict::from_samples(&samples, dict_size) {
+        Ok(dictionary) => {
+            log::info!("Record-group sequence dict size: {}", dictionary.len());
+            Some(dictionary)
+        }
+        Err(err) => {
+            log::warn!("Unable to train record-group sequence dict: {err}");
+            None
+        }
     }
 }
 
@@ -1122,7 +1156,16 @@ impl Converter
             sequence_sample.records,
             sequence_sample.total_bases,
         );
-        let mut record_groups = RecordGroupWriter::new(transform);
+        let sequence_dictionary = if self.dict {
+            train_record_group_sequence_dictionary(
+                &buffered_records,
+                self.dict_size as usize,
+            )
+        } else {
+            None
+        };
+        let mut record_groups = RecordGroupWriter::new(transform)
+            .with_sequence_dictionary(sequence_dictionary);
         for record in buffered_records {
             record_groups
                 .push(&mut out_fh, record)
@@ -1170,9 +1213,7 @@ impl Converter
 
         self.write_headers(&mut out_fh, &sfasta);
 
-        out_fh
-            .flush()
-            .expect("Unable to flush output file");
+        out_fh.flush().expect("Unable to flush output file");
         out_fh
     }
 
@@ -1987,8 +2028,8 @@ mod tests
             .expect("Unable to open converted sfasta");
         sfasta.index_load().expect("Unable to load index");
 
-        assert!(sfasta.find("dup").unwrap().is_some());
-        assert_eq!(sfasta.find("missing").unwrap(), None);
+        assert!(sfasta.lookup_ordinal("dup").unwrap().is_some());
+        assert_eq!(sfasta.lookup_ordinal("missing").unwrap(), None);
     }
 
     #[test]
@@ -2103,24 +2144,18 @@ mod tests
         sfasta.index_load().expect("Unable to load id index");
 
         let first = sfasta
-            .get_seqloc(0)
-            .expect("Unable to load first seqloc")
-            .expect("Missing first seqloc");
-        assert!(first.has_fixed_sequence());
-        assert!(first.has_fixed_scores());
+            .get_sequence_by_index(0)
+            .expect("Unable to load first record")
+            .expect("Missing first record");
+        assert_eq!(first.sequence.as_deref(), Some(&b"ACGTACGTACGTACGT"[..]));
+        assert_eq!(first.scores.as_deref(), Some(&b"FFFFFFFFFFFFFFFF"[..]));
 
         let last = sfasta
-            .find("read39")
+            .get_sequence_by_id("read39")
             .expect("Unable to find final read")
             .expect("Missing final read");
-        assert!(last.has_fixed_sequence());
-        assert!(last.has_fixed_scores());
-
-        let sequence_locs = last.sequence_locs(sfasta.get_block_size());
-        let sequence = sfasta
-            .get_sequence(&sequence_locs, last.get_masking())
-            .expect("Unable to retrieve fixed-layout sequence");
-        assert_eq!(sequence, b"ACGTACGTACGTACGT");
+        assert_eq!(last.sequence.as_deref(), Some(&b"ACGTACGTACGTACGT"[..]));
+        assert_eq!(last.scores.as_deref(), Some(&b"FFFFFFFFFFFFFFFF"[..]));
     }
 
     #[test]
@@ -2153,11 +2188,11 @@ mod tests
         sfasta.index_load().expect("Unable to load id index");
 
         let first = sfasta
-            .get_seqloc(0)
-            .expect("Unable to load first seqloc")
-            .expect("Missing first seqloc");
-        assert!(!first.has_fixed_sequence());
-        assert!(!first.has_fixed_scores());
+            .get_sequence_by_index(0)
+            .expect("Unable to load first record")
+            .expect("Missing first record");
+        assert_eq!(first.sequence.as_deref(), Some(&b"ACGTACGTACGTACGT"[..]));
+        assert_eq!(first.scores.as_deref(), Some(&b"FFFFFFFFFFFFFFFF"[..]));
     }
 
     #[test]
@@ -2254,16 +2289,7 @@ mod tests
         ))
         .expect("Unable to open converted sfasta");
 
-        let effective_expected_kind = match expected_kind {
-            CompressionProfileKind::Default => {
-                CompressionProfileKind::DefaultDna
-            }
-            CompressionProfileKind::Archive => {
-                CompressionProfileKind::ArchiveDna
-            }
-            other => other,
-        };
-        assert_eq!(sfasta.compression_profile, effective_expected_kind);
+        assert_eq!(sfasta.compression_profile, expected_kind);
         let params = sfasta
             .parameters
             .as_ref()

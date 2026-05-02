@@ -1573,9 +1573,14 @@ impl CompressionConfig
     {
         let decompressed = match self.compression_type {
             CompressionType::ZSTD => {
-                ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
-                    zstd_decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
-                })
+                if let Some(dict) = &self.compression_dict {
+                    zstd_decompressor(Some(dict))
+                        .decompress(bytes, MAX_DECOMPRESS_SIZE)
+                } else {
+                    ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
+                        zstd_decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
+                    })
+                }
             }
             CompressionType::LZ4 => {
                 Ok(decompress_size_prepended(bytes).unwrap())
@@ -1656,11 +1661,17 @@ impl CompressionConfig
         match self.compression_type {
             CompressionType::ZSTD => {
                 output.clear();
-                ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
-                    zstd_decompressor
+                if let Some(dict) = &self.compression_dict {
+                    zstd_decompressor(Some(dict))
                         .decompress_to_buffer(bytes, output)
-                        .map(|_| ())
-                })?;
+                        .map(|_| ())?;
+                } else {
+                    ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
+                        zstd_decompressor
+                            .decompress_to_buffer(bytes, output)
+                            .map(|_| ())
+                    })?;
+                }
                 if !matches!(
                     self.pre_compression_transform,
                     CompressionTransform::None

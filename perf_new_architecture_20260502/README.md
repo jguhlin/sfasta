@@ -172,3 +172,75 @@ Compact metadata is the first clear size win across all three benchmark corpora
 and keeps the FASTQ streaming/random wins. FASTA linear output and Uniprot random
 access remain slower than the old layout, so the next experiment should focus on
 protein-specific small-record access rather than general record-group metadata.
+
+## Parallel FASTA / Grouped `faidx` Checkpoint
+
+This follow-up makes `sfa view --threads N` work for FASTA by splitting ordinal
+ranges across workers and writing completed buffers in range order. It also
+groups record-group `faidx` work by candidate group for larger ID batches, while
+keeping small batches on the single-worker path to avoid thread/open overhead.
+
+### Correctness
+
+- `sfa view` and `sfa view --threads 4` produced identical SHA-256 output on the
+  local proteins artifact.
+- `sfa view --no-wrap` and `sfa view --threads 4 --no-wrap` produced identical
+  SHA-256 output on the local fragmented-genome artifact.
+- `sfa faidx --threads 1` and `sfa faidx --threads 4` produced identical
+  SHA-256 output for 100 protein IDs.
+
+### Local Timing Smoke Test
+
+| Corpus/artifact | Command | Mean |
+| --- | --- | ---: |
+| proteins | `sfa view` | `474.2 ms` |
+| proteins | `sfa view --threads 4` | `291.9 ms` |
+| proteins | `sfa view --threads 8` | `334.6 ms` |
+| fragmented_genome | `sfa view --no-wrap` | `227.8 ms` |
+| fragmented_genome | `sfa view --threads 4 --no-wrap` | `387.6 ms` |
+| proteins, 100 IDs | `sfa faidx --threads 1` | `17.0 ms` |
+| proteins, 100 IDs | `sfa faidx --threads 4` | `11.7 ms` |
+
+### Interpretation
+
+The FASTA threaded view path is a clear win on protein-style small records with
+4 threads (`1.62x` faster in this smoke run) and no file-size change. It is not
+automatically beneficial for the fragmented-genome artifact, where the extra
+worker buffers and file handles cost more than they save. The grouped `faidx`
+path preserves output order and exact verification; larger query batches should
+benefit most because repeated group decodes are avoided.
+
+## Opt-In Dictionary Chunking Prototype
+
+The existing converter `--dict` option now also trains a record-group sequence
+dictionary from the initial sampled records. When a dictionary is present,
+protein-like FASTA sequence lanes use 256 KiB chunks instead of whole-group
+sequence compression. This is intentionally opt-in until a full corpus benchmark
+shows it meets the size threshold; default conversion behavior is unchanged.
+
+## Record-Group Test / Random-Batch Checkpoint
+
+This follow-up makes the test suite record-group-aware, adds record-group stats,
+and changes `sfasta_random_fetch` to batch ordinal reads per worker. The batched
+path groups ordinals by record group and reuses decoded sequence chunks within
+each worker batch.
+
+### Uniprot Smoke Numbers
+
+| Command / artifact | Mean / size |
+| --- | ---: |
+| default record-group size | `78,244,814` bytes |
+| `sfa view --threads 4` | `323.3 ms` |
+| `sfasta_random_fetch ... 8` | `77.8 ms` |
+| `--dict` record-group size | `83,373,099` bytes |
+| `--dict sfasta_random_fetch ... 8` | `77.1 ms` |
+
+### Interpretation
+
+Using `sfa view --threads 4` makes Uniprot linear output faster than the old
+single-thread baseline while preserving the compact record-group size win.
+Batched ordinal fetches improve Uniprot random access modestly versus the
+compact checkpoint (`82.6 ms` -> `77.8 ms`) without changing file size. The
+dictionary/chunked protein lane remains opt-in: it reads correctly now, but it
+adds about `6.6%` over compact record groups for essentially the same random
+access time in this smoke run.
