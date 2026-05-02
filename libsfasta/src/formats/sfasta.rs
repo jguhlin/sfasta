@@ -1802,6 +1802,38 @@ impl<'sfa> Sfasta<'sfa>
         ids: &[&str],
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let ordinals = self.lookup_ordinals(ids)?;
+            let mut out = Vec::with_capacity(ids.len());
+            for (query_idx, maybe_ordinal) in ordinals.into_iter().enumerate()
+            {
+                match maybe_ordinal {
+                    Some(ordinal) => {
+                        let seq = {
+                            let mut buf = &mut *self
+                                .buf
+                                .as_ref()
+                                .unwrap()
+                                .write()
+                                .unwrap();
+                            self.record_groups
+                                .as_mut()
+                                .unwrap()
+                                .sequence_bytes_by_ordinal(&mut buf, ordinal)
+                                .map_err(|_| {
+                                    "Unable to decode record-group sequence"
+                                })?
+                        };
+                        let verified =
+                            self.get_id_by_ordinal(ordinal).ok().as_deref()
+                                == Some(ids[query_idx]);
+                        out.push(if verified { seq } else { None });
+                    }
+                    None => out.push(None),
+                }
+            }
+            return Ok(out);
+        }
         let ordinals = self.lookup_ordinals(ids)?;
         let mut out = Vec::with_capacity(ids.len());
         for maybe_ordinal in ordinals {
@@ -3064,9 +3096,13 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Option<usize>, &'static str>
     {
         if self.record_groups.is_some() {
-            return Ok(self
-                .get_sequence_by_index(ordinal as usize)?
-                .and_then(|record| record.sequence.map(|seq| seq.len())));
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_len_by_ordinal(&mut buf, ordinal)
+                .map_err(|_| "Unable to decode record-group sequence length");
         }
         let Some(seqloc) = self.get_seqloc(ordinal as usize)? else {
             return Ok(None);

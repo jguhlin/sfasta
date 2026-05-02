@@ -115,10 +115,17 @@ struct GroupCore
     ids: Vec<u8>,
     headers: Vec<u8>,
     records: Vec<RecordMeta>,
-    sequence_len: usize,
-    quality_len: usize,
     sequence_chunks: Vec<ChunkMeta>,
     quality_chunks: Vec<ChunkMeta>,
+}
+
+struct StreamingGroup
+{
+    ids: Vec<u8>,
+    headers: Vec<u8>,
+    records: Vec<RecordMeta>,
+    sequences: Vec<u8>,
+    qualities: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +357,53 @@ impl RecordGroupStore
         }))
     }
 
+    pub fn sequence_bytes_by_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+    ) -> io::Result<Option<Vec<u8>>>
+    where
+        R: Read + Seek,
+    {
+        if ordinal as u64 >= self.record_count {
+            return Ok(None);
+        }
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let first_ordinal = self.groups[group_idx].first_ordinal;
+        let group = self.load_group_core(input, group_idx)?;
+        let local = (ordinal - first_ordinal) as usize;
+        let meta = group.records[local];
+        self.read_lane_range(
+            input,
+            group_idx,
+            LaneKind::Sequence,
+            meta.sequence_start,
+            meta.sequence_len,
+        )
+        .map(Some)
+    }
+
+    pub fn sequence_len_by_ordinal<R>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+    ) -> io::Result<Option<usize>>
+    where
+        R: Read + Seek,
+    {
+        if ordinal as u64 >= self.record_count {
+            return Ok(None);
+        }
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let first_ordinal = self.groups[group_idx].first_ordinal;
+        let local = (ordinal - first_ordinal) as usize;
+        let core = self.load_group_core(input, group_idx)?;
+        Ok(core
+            .records
+            .get(local)
+            .map(|record| record.sequence_len as usize))
+    }
+
     pub fn sequences_by_ids<R>(
         &mut self,
         input: &mut R,
@@ -429,13 +483,25 @@ impl RecordGroupStore
     where
         R: Read + Seek,
     {
-        let Some(record) = self.sequence_by_ordinal(input, ordinal)? else {
+        if ordinal as u64 >= self.record_count {
             return Ok(None);
         };
-        let sequence = record.sequence.unwrap_or_default();
-        let start = start.min(sequence.len() as u32) as usize;
-        let end = end.min(sequence.len() as u32).max(start as u32) as usize;
-        Ok(Some(sequence[start..end].to_vec()))
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let first_ordinal = self.groups[group_idx].first_ordinal;
+        let group = self.load_group_core(input, group_idx)?;
+        let local = (ordinal - first_ordinal) as usize;
+        let meta = group.records[local];
+        let sequence_len = meta.sequence_len;
+        let start = start.min(sequence_len);
+        let end = end.min(sequence_len).max(start);
+        self.read_lane_range(
+            input,
+            group_idx,
+            LaneKind::Sequence,
+            meta.sequence_start.saturating_add(start),
+            end.saturating_sub(start),
+        )
+        .map(Some)
     }
 
     pub fn write_fasta_range<R, W>(
@@ -460,14 +526,7 @@ impl RecordGroupStore
             }
             let local_start = start.saturating_sub(first);
             let local_end = (end.min(group_end)).saturating_sub(first);
-            let sequence_codec = self.codecs.sequences.clone();
-            let group = self.load_group_core(input, group_idx)?;
-            let sequences = read_full_lane_from_chunks(
-                input,
-                &sequence_codec,
-                group.sequence_len,
-                &group.sequence_chunks,
-            )?;
+            let group = self.load_group_streaming(input, group_idx, false)?;
             for local in local_start..local_end {
                 let record = group.records[local];
                 out.push(b'>');
@@ -486,7 +545,7 @@ impl RecordGroupStore
                 }
                 out.push(b'\n');
                 let seq = slice(
-                    &sequences,
+                    &group.sequences,
                     record.sequence_start,
                     record.sequence_len,
                 );
@@ -542,21 +601,7 @@ impl RecordGroupStore
             }
             let local_start = start.saturating_sub(first);
             let local_end = (end.min(group_end)).saturating_sub(first);
-            let sequence_codec = self.codecs.sequences.clone();
-            let quality_codec = self.codecs.qualities.clone();
-            let group = self.load_group_core(input, group_idx)?;
-            let sequences = read_full_lane_from_chunks(
-                input,
-                &sequence_codec,
-                group.sequence_len,
-                &group.sequence_chunks,
-            )?;
-            let qualities = read_full_lane_from_chunks(
-                input,
-                &quality_codec,
-                group.quality_len,
-                &group.quality_chunks,
-            )?;
+            let group = self.load_group_streaming(input, group_idx, true)?;
             for local in local_start..local_end {
                 let record = group.records[local];
                 out.push(b'@');
@@ -575,13 +620,13 @@ impl RecordGroupStore
                 }
                 out.push(b'\n');
                 out.extend_from_slice(slice(
-                    &sequences,
+                    &group.sequences,
                     record.sequence_start,
                     record.sequence_len,
                 ));
                 out.extend_from_slice(b"\n+\n");
                 out.extend_from_slice(slice(
-                    &qualities,
+                    &group.qualities,
                     record.quality_start,
                     record.quality_len,
                 ));
@@ -645,8 +690,8 @@ impl RecordGroupStore
         let record_count = read_u32(input)? as usize;
         let ids_len = read_u64(input)? as usize;
         let headers_len = read_u64(input)? as usize;
-        let sequences_len = read_u64(input)? as usize;
-        let qualities_len = read_u64(input)? as usize;
+        let _sequences_len = read_u64(input)? as usize;
+        let _qualities_len = read_u64(input)? as usize;
         let metadata_len = read_u64(input)? as usize;
         let sequence_chunk_count = read_u32(input)? as usize;
         let quality_chunk_count = read_u32(input)? as usize;
@@ -667,12 +712,67 @@ impl RecordGroupStore
             ids,
             headers,
             records,
-            sequence_len: sequences_len,
-            quality_len: qualities_len,
             sequence_chunks,
             quality_chunks,
         });
         Ok(self.cache.as_ref().unwrap())
+    }
+
+    fn load_group_streaming<R>(
+        &self,
+        input: &mut R,
+        group_index: usize,
+        include_qualities: bool,
+    ) -> io::Result<StreamingGroup>
+    where
+        R: Read + Seek,
+    {
+        let meta = &self.groups[group_index];
+        input.seek(SeekFrom::Start(meta.payload_offset))?;
+        expect_magic(input, GROUP_MAGIC)?;
+        let record_count = read_u32(input)? as usize;
+        let ids_len = read_u64(input)? as usize;
+        let headers_len = read_u64(input)? as usize;
+        let sequences_len = read_u64(input)? as usize;
+        let qualities_len = read_u64(input)? as usize;
+        let metadata_len = read_u64(input)? as usize;
+        let sequence_chunk_count = read_u32(input)? as usize;
+        let quality_chunk_count = read_u32(input)? as usize;
+        let ids = read_compressed_lane(input, &self.codecs.ids)?;
+        let headers = read_compressed_lane(input, &self.codecs.headers)?;
+        let metadata = read_compressed_lane(input, &self.codecs.metadata)?;
+        validate_len(ids.len(), ids_len)?;
+        validate_len(headers.len(), headers_len)?;
+        validate_len(metadata.len(), metadata_len)?;
+        let records = decode_record_metadata(&metadata, record_count)?;
+
+        let sequence_chunks = read_chunk_table(input, sequence_chunk_count)?;
+        let sequences = read_full_lane_from_current_chunks(
+            input,
+            &self.codecs.sequences,
+            sequences_len,
+            &sequence_chunks,
+        )?;
+
+        let quality_chunks = read_chunk_table(input, quality_chunk_count)?;
+        let qualities = if include_qualities {
+            read_full_lane_from_current_chunks(
+                input,
+                &self.codecs.qualities,
+                qualities_len,
+                &quality_chunks,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        Ok(StreamingGroup {
+            ids,
+            headers,
+            records,
+            sequences,
+            qualities,
+        })
     }
 
     fn read_lane_range<R>(
@@ -1118,18 +1218,21 @@ where
     Ok(out)
 }
 
-fn read_full_lane_from_chunks<R>(
+fn read_full_lane_from_current_chunks<R>(
     input: &mut R,
     codec: &CompressionConfig,
     expected_len: usize,
     chunks: &[ChunkMeta],
 ) -> io::Result<Vec<u8>>
 where
-    R: Read + Seek,
+    R: Read,
 {
     let mut out = Vec::with_capacity(expected_len);
     for chunk in chunks {
-        let decoded = read_chunk_payload(input, codec, chunk)?;
+        let mut compressed = vec![0; chunk.compressed_len as usize];
+        input.read_exact(&mut compressed)?;
+        let decoded = codec.decompress(&compressed)?;
+        validate_len(decoded.len(), chunk.uncompressed_len as usize)?;
         out.extend_from_slice(&decoded);
     }
     validate_len(out.len(), expected_len)?;
@@ -1169,43 +1272,102 @@ where
 
 fn encode_record_metadata(records: &[RecordMeta]) -> Vec<u8>
 {
-    let mut out = Vec::with_capacity(records.len() * 32);
+    let mut out = Vec::with_capacity(records.len() * 8);
     for record in records {
-        out.extend_from_slice(&record.id_start.to_le_bytes());
-        out.extend_from_slice(&record.id_len.to_le_bytes());
-        out.extend_from_slice(&record.header_start.to_le_bytes());
-        out.extend_from_slice(&record.header_len.to_le_bytes());
-        out.extend_from_slice(&record.sequence_start.to_le_bytes());
-        out.extend_from_slice(&record.sequence_len.to_le_bytes());
-        out.extend_from_slice(&record.quality_start.to_le_bytes());
-        out.extend_from_slice(&record.quality_len.to_le_bytes());
+        write_varint_u32(&mut out, record.id_len);
+        write_varint_u32(&mut out, record.header_len);
+        write_varint_u32(&mut out, record.sequence_len);
+        write_varint_u32(&mut out, record.quality_len);
     }
     out
 }
 
 fn decode_record_metadata(bytes: &[u8], count: usize) -> io::Result<Vec<RecordMeta>>
 {
-    let expected = count.saturating_mul(32);
-    if bytes.len() != expected {
+    let mut input = bytes;
+    let mut out = Vec::with_capacity(count);
+    let mut id_start = 0u32;
+    let mut header_start = 0u32;
+    let mut sequence_start = 0u32;
+    let mut quality_start = 0u32;
+
+    for _ in 0..count {
+        let id_len = read_varint_u32(&mut input)?;
+        let header_len = read_varint_u32(&mut input)?;
+        let sequence_len = read_varint_u32(&mut input)?;
+        let quality_len = read_varint_u32(&mut input)?;
+        out.push(RecordMeta {
+            id_start,
+            id_len,
+            header_start,
+            header_len,
+            sequence_start,
+            sequence_len,
+            quality_start,
+            quality_len,
+        });
+        id_start = id_start
+            .checked_add(id_len)
+            .ok_or_else(|| metadata_overflow_error("id"))?;
+        header_start = header_start
+            .checked_add(header_len)
+            .ok_or_else(|| metadata_overflow_error("header"))?;
+        sequence_start = sequence_start
+            .checked_add(sequence_len)
+            .ok_or_else(|| metadata_overflow_error("sequence"))?;
+        quality_start = quality_start
+            .checked_add(quality_len)
+            .ok_or_else(|| metadata_overflow_error("quality"))?;
+    }
+
+    if !input.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "record metadata length mismatch",
+            "trailing bytes in record metadata",
         ));
     }
-    let mut out = Vec::with_capacity(count);
-    for chunk in bytes.chunks_exact(32) {
-        out.push(RecordMeta {
-            id_start: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-            id_len: u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-            header_start: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-            header_len: u32::from_le_bytes(chunk[12..16].try_into().unwrap()),
-            sequence_start: u32::from_le_bytes(chunk[16..20].try_into().unwrap()),
-            sequence_len: u32::from_le_bytes(chunk[20..24].try_into().unwrap()),
-            quality_start: u32::from_le_bytes(chunk[24..28].try_into().unwrap()),
-            quality_len: u32::from_le_bytes(chunk[28..32].try_into().unwrap()),
-        });
-    }
     Ok(out)
+}
+
+fn write_varint_u32(out: &mut Vec<u8>, mut value: u32)
+{
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint_u32(input: &mut &[u8]) -> io::Result<u32>
+{
+    let mut value = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let Some((&byte, rest)) = input.split_first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated record metadata varint",
+            ));
+        };
+        *input = rest;
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "record metadata varint is too long",
+    ))
+}
+
+fn metadata_overflow_error(lane: &str) -> io::Error
+{
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{lane} metadata offset overflow"),
+    )
 }
 
 fn validate_len(actual: usize, expected: usize) -> io::Result<()>

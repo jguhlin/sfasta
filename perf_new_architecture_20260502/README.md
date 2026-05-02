@@ -130,3 +130,45 @@ win and improving FASTQ streaming. It still misses the original FASTA linear and
 Uniprot random-access targets, which suggests the next experiment should focus
 on reducing per-record and per-group decode overhead rather than only changing
 chunk size.
+
+## Compact-Metadata Checkpoint
+
+This follow-up replaces fixed 32-byte record metadata entries with varint record
+lengths and reconstructs lane starts with prefix sums. It also adds sequence-only
+ordinal reads, a sequential streaming group reader for `view`, and a single-open
+batch `faidx` path for FASTQ record-group files.
+
+### Sizes
+
+| Corpus | Old sfasta | Compact record groups | Delta |
+| --- | ---: | ---: | ---: |
+| Uniprot | `81,303,460` | `78,244,814` | `-3.76%` |
+| Vgerm | `42,590,973` | `41,626,057` | `-2.27%` |
+| reads100k | `5,876,597` | `5,759,579` | `-1.99%` |
+
+### Linear Output
+
+| Corpus | Command | Old mean | Compact mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfa view` | `485.6 ms` | `523.9 ms` |
+| Uniprot | `sfa view --no-wrap` | `486.7 ms` | `517.3 ms` |
+| Vgerm | `sfa view` | `233.8 ms` | `301.7 ms` |
+| Vgerm | `sfa view --no-wrap` | `229.5 ms` | `295.6 ms` |
+| reads100k | `sfa view --fastq --threads 1` | `66.1 ms` | `47.7 ms` |
+| reads100k | `sfa view --fastq --threads 4` | `58.3 ms` | `46.8 ms` |
+
+### Random Access
+
+| Corpus | Command | Old mean | Compact mean |
+| --- | --- | ---: | ---: |
+| Uniprot | `sfasta_random_fetch ... 8` | `24.8 ms` | `82.6 ms` |
+| Uniprot | `sfa faidx ... --threads 8 --no-wrap` | `58.6 ms` | `110.1 ms` |
+| reads100k | `sfasta_random_fetch ... 8` | `16.1 ms` | `62.2 ms` |
+| reads100k | `sfa faidx ... --threads 8 --no-wrap` | `49.2 ms` | `27.5 ms` |
+
+### Interpretation
+
+Compact metadata is the first clear size win across all three benchmark corpora
+and keeps the FASTQ streaming/random wins. FASTA linear output and Uniprot random
+access remain slower than the old layout, so the next experiment should focus on
+protein-specific small-record access rather than general record-group metadata.

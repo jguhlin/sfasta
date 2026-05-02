@@ -791,13 +791,28 @@ fn run_faidx_batch(
 {
     let sfasta_filename = input.to_string();
     let mut missing = 0usize;
-    let sequences = SfastaParser::get_sequence_by_ids_parallel(
-        &sfasta_filename,
-        query_ids,
-        threads,
-        async_mode,
-    )
-    .map_err(|why| format!("Unable to execute faidx: {why}"))?;
+    let sequences = {
+        let file = File::open(&sfasta_filename)
+            .map_err(|why| format!("Unable to open file: {why}"))?;
+        let mut sfasta = SfastaParser::open_from_buffer(BufReader::new(file))
+            .map_err(|why| format!("Unable to open sfasta: {why}"))?;
+        if sfasta.record_groups.is_some() && sfasta.has_quality_scores() {
+            let borrowed =
+                query_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            sfasta
+                .get_sequence_by_ids(&borrowed)
+                .map_err(|why| format!("Unable to execute faidx: {why}"))?
+        } else {
+            drop(sfasta);
+            SfastaParser::get_sequence_by_ids_parallel(
+                &sfasta_filename,
+                query_ids,
+                threads,
+                async_mode,
+            )
+            .map_err(|why| format!("Unable to execute faidx: {why}"))?
+        }
+    };
 
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
