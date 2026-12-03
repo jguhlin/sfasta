@@ -13,8 +13,12 @@ use std::{
 use crate::{
     datatypes::CompressionProfile,
     index::paged_array::PagedArray,
+    io::{MmapReader, PreadReader},
     libcompression::CompressionConfig,
-    record_group::{RecordGroupQueryHit, RecordGroupStore},
+    record_group::{
+        CompactOrdinalLengths, FixedWindowBatch, RecordGroupQueryHit,
+        RecordGroupStore,
+    },
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha20Rng;
@@ -25,8 +29,51 @@ type OrdinalSliceResult =
     Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>;
 type IndexedBytesResult = Result<Vec<(usize, Option<Vec<u8>>)>, String>;
 type IndexedSequenceResult = Result<Vec<(usize, Option<Sequence>)>, String>;
-type IndexedKmerGroupResult =
-    Result<Vec<(usize, Vec<Option<Vec<u8>>>)>, String>;
+type IndexedCandidateBytesResult =
+    Result<Vec<(usize, u32, Option<Vec<u8>>)>, String>;
+type IndexedCandidateSequenceResult =
+    Result<Vec<(usize, u32, Option<Sequence>)>, String>;
+
+#[cfg(unix)]
+fn advise_file(
+    file: &std::fs::File,
+    advice: nix::fcntl::PosixFadviseAdvice,
+    filename: &str,
+)
+{
+    if let Err(reason) = nix::fcntl::posix_fadvise(file, 0, 0, advice) {
+        // Advice is an optional optimization. Some otherwise usable network
+        // and userspace filesystems reject it, so never turn that into a data
+        // access failure.
+        log::debug!(
+            "Unable to apply file-access advice to {filename}; continuing without it: {reason}"
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordGroupCandidateQuery
+{
+    output_index: usize,
+    id: String,
+    ordinal: u32,
+}
+
+#[derive(Debug, Clone)]
+struct RecordGroupSliceCandidateQuery
+{
+    output_index: usize,
+    id: String,
+    ordinal: u32,
+    start: u32,
+    end: u32,
+}
+
+struct RecordGroupChunkPlan
+{
+    store: RecordGroupStore,
+    chunks: Vec<Vec<RecordGroupCandidateQuery>>,
+}
 
 #[derive(Debug, Clone)]
 enum IdIndexStorage
@@ -122,6 +169,44 @@ pub struct OrdinalIdStoreStats
 pub struct RecordGroupStoreStats
 {
     pub total_bytes: u64,
+    pub accounted_bytes: u64,
+    pub residual_bytes: u64,
+    /// Fixed section-header bytes, excluding embedded codec
+    /// dictionaries.
+    pub section_header_bytes: u64,
+    pub dictionary_bytes: u64,
+    /// Aggregate group payload bytes; the lane fields below partition
+    /// this.
+    pub group_payload_bytes: u64,
+    pub group_header_bytes: u64,
+    /// Compressed ID lane bytes, including per-group length prefixes.
+    pub ids_bytes: u64,
+    /// Compressed header lane bytes, including per-group length
+    /// prefixes.
+    pub headers_bytes: u64,
+    /// Compressed full-record metadata, including per-group length
+    /// prefixes.
+    pub record_metadata_bytes: u64,
+    /// Compressed sequence-only metadata, including length prefixes.
+    pub sequence_metadata_bytes: u64,
+    pub sequence_chunk_metadata_bytes: u64,
+    pub sequence_payload_bytes: u64,
+    pub quality_chunk_metadata_bytes: u64,
+    pub quality_payload_bytes: u64,
+    /// Total bytes occupied by the optional ordinal-length sidecar.
+    pub ordinal_length_index_bytes: u64,
+    pub ordinal_length_payload_bytes: u64,
+    pub ordinal_length_directory_bytes: u64,
+    pub ordinal_length_footer_bytes: u64,
+    /// Uncompressed `u32` bytes represented by the sidecar.
+    pub ordinal_length_logical_bytes: u64,
+    pub ordinal_length_fixed_pages: u64,
+    pub ordinal_length_packed_pages: u64,
+    pub group_table_bytes: u64,
+    pub hash_header_bytes: u64,
+    pub hash_bucket_bytes: u64,
+    pub hash_entry_bytes: u64,
+    pub accounting_footer_bytes: u64,
     pub entries: usize,
     pub groups: usize,
     pub hash_entries: usize,
@@ -163,6 +248,157 @@ pub struct OrdinalLength
     pub len: u32,
 }
 
+/// Fixed-width sequence windows stored in sequence-lane physical
+/// order.
+///
+/// Row `physical_row` occupies the corresponding fixed-stride range
+/// in `bytes` and `valid`. `physical_to_input[physical_row]` is the
+/// row in the caller's original request list, so callers can restore
+/// input order with a single scatter operation. Physical order groups
+/// nearby ordinals and starts to improve compressed-chunk reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalFixedWindowBatch
+{
+    pub bytes: Vec<u8>,
+    pub valid: Vec<bool>,
+    pub physical_to_input: Vec<usize>,
+    pub window_len: u32,
+}
+
+impl PhysicalFixedWindowBatch
+{
+    /// Number of physical output rows in the batch.
+    pub fn len(&self) -> usize
+    {
+        self.valid.len()
+    }
+
+    /// Whether the batch contains no rows.
+    pub fn is_empty(&self) -> bool
+    {
+        self.valid.is_empty()
+    }
+}
+
+/// Fixed-width sequence windows encoded as canonical DNA5 tokens.
+///
+/// Each base occupies one byte: `A/a = 0`, `C/c = 1`, `G/g = 2`,
+/// and `T/t = 3`. Every other byte, including `U/u`, `N/n`, IUPAC
+/// ambiguity symbols, gaps, and non-letter bytes, maps to the unknown
+/// token `4`. Reverse-complemented rows use `0 <-> 3`, `1 <-> 2`,
+/// and leave `4` unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dna5WindowBatch
+{
+    pub tokens: Vec<u8>,
+    pub valid: Vec<bool>,
+    pub window_len: u32,
+}
+
+impl Dna5WindowBatch
+{
+    /// Number of rows in the batch.
+    pub fn len(&self) -> usize
+    {
+        self.valid.len()
+    }
+
+    /// Whether the batch contains no rows.
+    pub fn is_empty(&self) -> bool
+    {
+        self.valid.is_empty()
+    }
+}
+
+/// Canonical DNA5 windows stored in sequence-lane physical order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalDna5WindowBatch
+{
+    pub tokens: Vec<u8>,
+    pub valid: Vec<bool>,
+    pub physical_to_input: Vec<usize>,
+    pub window_len: u32,
+}
+
+impl PhysicalDna5WindowBatch
+{
+    /// Number of physical rows in the batch.
+    pub fn len(&self) -> usize
+    {
+        self.valid.len()
+    }
+
+    /// Whether the batch contains no rows.
+    pub fn is_empty(&self) -> bool
+    {
+        self.valid.is_empty()
+    }
+}
+
+/// Fixed-width canonical DNA windows with compact semantic packing.
+///
+/// `packed_bases` stores four bases per byte in row-major, MSB-first
+/// order (`A/a = 00`, `C/c = 01`, `G/g = 10`, `T/t = 11`).
+/// `ambiguity` stores one MSB-first bit per base. A set bit means the
+/// input was not case-insensitive A/C/G/T; this includes U, N, IUPAC
+/// symbols, gaps, and other bytes. The corresponding two base bits
+/// are zero and must be ignored. Rows never share a byte, and unused
+/// tail bits in both buffers are zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDnaWindowBatch
+{
+    pub packed_bases: Vec<u8>,
+    pub ambiguity: Vec<u8>,
+    pub valid: Vec<bool>,
+    pub window_len: u32,
+    pub packed_stride: u32,
+    pub ambiguity_stride: u32,
+}
+
+impl PackedDnaWindowBatch
+{
+    /// Number of rows in the batch.
+    pub fn len(&self) -> usize
+    {
+        self.valid.len()
+    }
+
+    /// Whether the batch contains no rows.
+    pub fn is_empty(&self) -> bool
+    {
+        self.valid.is_empty()
+    }
+}
+
+/// Compact semantic DNA windows stored in sequence-lane physical
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalPackedDnaWindowBatch
+{
+    pub packed_bases: Vec<u8>,
+    pub ambiguity: Vec<u8>,
+    pub valid: Vec<bool>,
+    pub physical_to_input: Vec<usize>,
+    pub window_len: u32,
+    pub packed_stride: u32,
+    pub ambiguity_stride: u32,
+}
+
+impl PhysicalPackedDnaWindowBatch
+{
+    /// Number of physical rows in the batch.
+    pub fn len(&self) -> usize
+    {
+        self.valid.len()
+    }
+
+    /// Whether the batch contains no rows.
+    pub fn is_empty(&self) -> bool
+    {
+        self.valid.is_empty()
+    }
+}
+
 /// Aggregate size/accounting information for an `.sfasta` file.
 #[derive(Debug, Clone)]
 pub struct SfastaFileStats
@@ -186,6 +422,144 @@ pub struct SfastaFileStats
 const BPLUS_MAGIC_U32: u32 = 0x4250_4c43;
 const SFASTA_FORMAT_VERSION: u64 = 1;
 const SFASTA_METADATA_FORMAT_VERSION: u8 = 1;
+const PARALLEL_ID_MIN_BATCH: usize = 64;
+const PARALLEL_ID_CANDIDATE_AMPLIFICATION_LIMIT: usize = 8;
+const PARALLEL_SLICE_SHARD_MIN_SPAN: u32 = 512 * 1024;
+
+fn excessive_id_candidate_amplification<T>(
+    chunks: &[Vec<T>],
+    query_count: usize,
+) -> bool
+{
+    chunks.iter().map(Vec::len).sum::<usize>()
+        > query_count.saturating_mul(PARALLEL_ID_CANDIDATE_AMPLIFICATION_LIMIT)
+}
+
+fn clamp_window_to_sequence_len(
+    sequence_len: usize,
+    start: u32,
+    end: u32,
+) -> (u32, u32)
+{
+    let sequence_len = sequence_len.min(u32::MAX as usize) as u32;
+    let start = start.min(sequence_len);
+    let end = end.min(sequence_len).max(start);
+    (start, end)
+}
+
+#[inline]
+fn canonical_dna_base(byte: u8) -> Option<u8>
+{
+    match byte {
+        b'A' | b'a' => Some(0),
+        b'C' | b'c' => Some(1),
+        b'G' | b'g' => Some(2),
+        b'T' | b't' => Some(3),
+        _ => None,
+    }
+}
+
+#[inline]
+fn dna5_token(byte: u8) -> u8
+{
+    canonical_dna_base(byte).unwrap_or(4)
+}
+
+#[inline]
+fn complement_dna5(token: u8) -> u8
+{
+    if token < 4 { 3 - token } else { 4 }
+}
+
+fn validate_reverse_complement_flags(
+    rows: usize,
+    reverse_complement: Option<&[bool]>,
+) -> Result<(), &'static str>
+{
+    if reverse_complement.is_some_and(|flags| flags.len() != rows) {
+        return Err("Reverse-complement flags must match request count");
+    }
+    Ok(())
+}
+
+fn encode_dna5_rows(
+    mut bytes: Vec<u8>,
+    rows: usize,
+    window_len: u32,
+    reverse_complement: Option<&[bool]>,
+) -> Vec<u8>
+{
+    let row_len = window_len as usize;
+    debug_assert_eq!(bytes.len(), rows.saturating_mul(row_len));
+    for row_index in 0..rows {
+        let row_start = row_index * row_len;
+        let row = &mut bytes[row_start..row_start + row_len];
+        if !reverse_complement.is_some_and(|flags| flags[row_index]) {
+            for byte in row {
+                *byte = dna5_token(*byte);
+            }
+            continue;
+        }
+        row.reverse();
+        for byte in row {
+            *byte = complement_dna5(dna5_token(*byte));
+        }
+    }
+    bytes
+}
+
+fn zeroed_batch_buffer(
+    rows: usize,
+    stride: usize,
+) -> Result<Vec<u8>, &'static str>
+{
+    let len = rows
+        .checked_mul(stride)
+        .ok_or("Semantic DNA batch size overflow")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|_| "Unable to allocate semantic DNA batch")?;
+    output.resize(len, 0);
+    Ok(output)
+}
+
+fn encode_packed_dna_rows(
+    bytes: Vec<u8>,
+    rows: usize,
+    window_len: u32,
+    reverse_complement: Option<&[bool]>,
+) -> Result<(Vec<u8>, Vec<u8>, u32, u32), &'static str>
+{
+    let row_len = window_len as usize;
+    debug_assert_eq!(bytes.len(), rows.saturating_mul(row_len));
+    let tokens = encode_dna5_rows(bytes, rows, window_len, reverse_complement);
+    let packed_stride = window_len.div_ceil(4);
+    let ambiguity_stride = window_len.div_ceil(8);
+    let mut packed_bases = zeroed_batch_buffer(rows, packed_stride as usize)?;
+    let mut ambiguity = zeroed_batch_buffer(rows, ambiguity_stride as usize)?;
+
+    for row_index in 0..rows {
+        let source_start = row_index * row_len;
+        let source = &tokens[source_start..source_start + row_len];
+        let packed_start = row_index * packed_stride as usize;
+        let ambiguity_start = row_index * ambiguity_stride as usize;
+        for (block_index, block) in source.chunks(8).enumerate() {
+            let mut ambiguity_byte = 0u8;
+            for (lane, &token) in block.iter().enumerate() {
+                if token < 4 {
+                    packed_bases[packed_start + block_index * 2 + lane / 4] |=
+                        token << (6 - (lane % 4) * 2);
+                } else {
+                    ambiguity_byte |= 1 << (7 - lane);
+                }
+            }
+            ambiguity[ambiguity_start + block_index] = ambiguity_byte;
+        }
+    }
+
+    Ok((packed_bases, ambiguity, packed_stride, ambiguity_stride))
+}
 
 pub(crate) fn write_u8_le<W>(out: &mut W, value: u8) -> io::Result<()>
 where
@@ -305,7 +679,13 @@ pub(crate) fn read_profile_id<R>(
 where
     R: Read,
 {
-    Ok(CompressionProfileKind::from_u8(read_u8_le(input)?))
+    let value = read_u8_le(input)?;
+    CompressionProfileKind::try_from_u8(value).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unknown SFASTA compression profile ID: {value}"),
+        )
+    })
 }
 
 fn write_optional_string<W>(
@@ -546,7 +926,23 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
     path: P,
 ) -> Result<SfastaFileStats, String>
 {
-    let path = path.as_ref();
+    inspect_sfasta_file_with_mode(path.as_ref(), false)
+}
+
+/// Read high-level accounting information and rescan every
+/// record-group lane directory, verifying any persisted summary.
+pub fn inspect_sfasta_file_exact<P: AsRef<std::path::Path>>(
+    path: P,
+) -> Result<SfastaFileStats, String>
+{
+    inspect_sfasta_file_with_mode(path.as_ref(), true)
+}
+
+fn inspect_sfasta_file_with_mode(
+    path: &std::path::Path,
+    exact_record_groups: bool,
+) -> Result<SfastaFileStats, String>
+{
     let file_bytes = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     let mut input = std::io::BufReader::new(
         std::fs::File::open(path).map_err(|e| e.to_string())?,
@@ -664,8 +1060,48 @@ pub fn inspect_sfasta_file<P: AsRef<std::path::Path>>(
         let offset = directory.sequences_loc;
         let store = RecordGroupStore::from_reader(&mut input, offset)
             .map_err(|e| e.to_string())?;
+        let accounting = if exact_record_groups {
+            store.size_accounting(&mut input)
+        } else {
+            store.size_accounting_fast(&mut input)
+        }
+        .map_err(|e| e.to_string())?;
         Some(RecordGroupStoreStats {
             total_bytes: store.total_bytes(),
+            accounted_bytes: accounting.accounted_bytes,
+            residual_bytes: accounting.residual_bytes,
+            section_header_bytes: accounting.section_header_bytes,
+            dictionary_bytes: accounting.dictionary_bytes,
+            group_payload_bytes: accounting
+                .group_payload_bytes()
+                .map_err(|e| e.to_string())?,
+            group_header_bytes: accounting.group_header_bytes,
+            ids_bytes: accounting.ids_bytes,
+            headers_bytes: accounting.headers_bytes,
+            record_metadata_bytes: accounting.record_metadata_bytes,
+            sequence_metadata_bytes: accounting.sequence_metadata_bytes,
+            sequence_chunk_metadata_bytes: accounting
+                .sequence_chunk_metadata_bytes,
+            sequence_payload_bytes: accounting.sequence_payload_bytes,
+            quality_chunk_metadata_bytes: accounting
+                .quality_chunk_metadata_bytes,
+            quality_payload_bytes: accounting.quality_payload_bytes,
+            ordinal_length_index_bytes: accounting
+                .length_index_payload_bytes
+                .saturating_add(accounting.length_index_directory_bytes)
+                .saturating_add(accounting.length_index_footer_bytes),
+            ordinal_length_payload_bytes: accounting.length_index_payload_bytes,
+            ordinal_length_directory_bytes: accounting
+                .length_index_directory_bytes,
+            ordinal_length_footer_bytes: accounting.length_index_footer_bytes,
+            ordinal_length_logical_bytes: accounting.length_index_logical_bytes,
+            ordinal_length_fixed_pages: accounting.length_index_fixed_pages,
+            ordinal_length_packed_pages: accounting.length_index_packed_pages,
+            group_table_bytes: accounting.group_table_bytes,
+            hash_header_bytes: accounting.hash_header_bytes,
+            hash_bucket_bytes: accounting.hash_bucket_bytes,
+            hash_entry_bytes: accounting.hash_entry_bytes,
+            accounting_footer_bytes: accounting.accounting_footer_bytes,
             entries: store.len(),
             groups: store.group_count(),
             hash_entries: store.hash_entry_count(),
@@ -1499,6 +1935,42 @@ impl<'sfa> Sfasta<'sfa>
         self.scoresblocks.is_some()
     }
 
+    /// Set the per-lane decoded record-group cache budget. This is a
+    /// no-op for legacy block-layout files.
+    pub fn set_decoded_lane_cache_max_bytes(&mut self, max_bytes: usize)
+    {
+        if let Some(record_groups) = &mut self.record_groups {
+            record_groups.set_decoded_lane_cache_max_bytes(max_bytes);
+        }
+    }
+
+    /// Return the configured per-lane record-group cache budget, when
+    /// this file uses the record-group layout.
+    pub fn decoded_lane_cache_max_bytes(&self) -> Option<usize>
+    {
+        self.record_groups
+            .as_ref()
+            .map(RecordGroupStore::decoded_lane_cache_max_bytes)
+    }
+
+    /// Set the decoded ordinal-length page-cache budget. This is a
+    /// no-op when the current archive omitted the optional sidecar.
+    pub fn set_ordinal_length_cache_max_bytes(&mut self, max_bytes: usize)
+    {
+        if let Some(record_groups) = &mut self.record_groups {
+            record_groups.set_ordinal_length_cache_max_bytes(max_bytes);
+        }
+    }
+
+    /// Return the ordinal-length page-cache budget when the archive
+    /// contains the optional sidecar.
+    pub fn ordinal_length_cache_max_bytes(&self) -> Option<usize>
+    {
+        self.record_groups
+            .as_ref()
+            .and_then(RecordGroupStore::ordinal_length_cache_max_bytes)
+    }
+
     /// Compute the sequence `Loc` slices for a subsequence range.
     pub fn seq_slice(
         &mut self,
@@ -1520,11 +1992,18 @@ impl<'sfa> Sfasta<'sfa>
         if !seqloc.has_sequence() {
             return Ok(None);
         }
-        let sequence_locs = seqloc.sequence_locs(self.get_block_size());
-        Ok(Some(
-            self.get_sequence(&sequence_locs, seqloc.get_masking())
-                .unwrap(),
-        ))
+        if seqloc.has_fixed_sequence() {
+            let sequence_locs = seqloc.sequence_locs(self.get_block_size());
+            Ok(Some(
+                self.get_sequence(&sequence_locs, seqloc.get_masking())
+                    .unwrap(),
+            ))
+        } else {
+            Ok(Some(
+                self.get_sequence(seqloc.get_sequence(), seqloc.get_masking())
+                    .unwrap(),
+            ))
+        }
     }
 
     #[inline]
@@ -1538,6 +2017,8 @@ impl<'sfa> Sfasta<'sfa>
         if !seqloc.has_sequence() {
             return Ok(None);
         }
+        let (start, end) =
+            clamp_window_to_sequence_len(self.seqloc_len(seqloc), start, end);
         if end <= start {
             return Ok(Some(Vec::new()));
         }
@@ -1595,7 +2076,7 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(out);
         }
 
-        let sequence_locs = seqloc.sequence_locs(block_size);
+        let sequence_locs = seqloc.get_sequence();
         if sequence_locs.len() == 1 {
             let loc = &sequence_locs[0];
             let slice = Loc::new(
@@ -1636,7 +2117,7 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(out);
         }
 
-        for loc in &sequence_locs {
+        for loc in sequence_locs {
             if remaining_len == 0 {
                 break;
             }
@@ -1675,20 +2156,25 @@ impl<'sfa> Sfasta<'sfa>
             return Ok(vec![Some(Vec::new()); starts.len()]);
         }
 
-        let sequence =
-            self.sequence_bytes_from_seqloc(seqloc)?.unwrap_or_default();
-        let seq_len = sequence.len() as u32;
-        let mut out = Vec::with_capacity(starts.len());
-        for &start in starts {
+        let seq_len = self.seqloc_len(seqloc).min(u32::MAX as usize) as u32;
+        let mut out = vec![None; starts.len()];
+        let mut valid = Vec::with_capacity(starts.len());
+        for (query_idx, &start) in starts.iter().enumerate() {
             let Some(end) = start.checked_add(k) else {
-                out.push(None);
                 continue;
             };
             if end > seq_len {
-                out.push(None);
                 continue;
             }
-            out.push(Some(sequence[start as usize..end as usize].to_vec()));
+            valid.push((start, end, query_idx));
+        }
+
+        // Monotonic windows maximize reuse of the legacy block store's
+        // decoded-block cache while retaining the caller's output order.
+        valid.sort_unstable_by_key(|&(start, _, _)| start);
+        for (start, end, query_idx) in valid {
+            out[query_idx] =
+                self.sequence_slice_bytes_from_seqloc(seqloc, start, end)?;
         }
         Ok(out)
     }
@@ -1833,35 +2319,13 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
         if self.record_groups.is_some() {
-            let ordinals = self.lookup_ordinals(ids)?;
-            let mut out = Vec::with_capacity(ids.len());
-            for (query_idx, maybe_ordinal) in ordinals.into_iter().enumerate() {
-                match maybe_ordinal {
-                    Some(ordinal) => {
-                        let seq = {
-                            let mut buf = &mut *self
-                                .buf
-                                .as_ref()
-                                .unwrap()
-                                .write()
-                                .unwrap();
-                            self.record_groups
-                                .as_mut()
-                                .unwrap()
-                                .sequence_bytes_by_ordinal(&mut buf, ordinal)
-                                .map_err(|_| {
-                                    "Unable to decode record-group sequence"
-                                })?
-                        };
-                        let verified =
-                            self.get_id_by_ordinal(ordinal).ok().as_deref()
-                                == Some(ids[query_idx]);
-                        out.push(if verified { seq } else { None });
-                    }
-                    None => out.push(None),
-                }
-            }
-            return Ok(out);
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_bytes_by_ids(&mut buf, ids)
+                .map_err(|_| "Unable to decode record-group sequences");
         }
         let ordinals = self.lookup_ordinals(ids)?;
         let mut out = Vec::with_capacity(ids.len());
@@ -1881,6 +2345,39 @@ impl<'sfa> Sfasta<'sfa>
                 }
                 None => out.push(None),
             }
+        }
+        Ok(out)
+    }
+
+    /// Retrieve full `Sequence` records for many ordinal-addressed
+    /// records. Results preserve the caller's order and include
+    /// quality scores when present.
+    pub fn get_sequence_by_ordinals(
+        &mut self,
+        ordinals: &[u32],
+    ) -> Result<Vec<Option<Sequence>>, &'static str>
+    {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequences_by_ordinals(&mut buf, ordinals)
+                .map_err(|_| "Unable to decode record-group sequences");
+        }
+
+        let mut planned =
+            ordinals.iter().copied().enumerate().collect::<Vec<_>>();
+        planned
+            .sort_unstable_by_key(|&(query_idx, ordinal)| (ordinal, query_idx));
+        let mut out = vec![None; ordinals.len()];
+        let record_count = self.len();
+        for (query_idx, ordinal) in planned {
+            if ordinal as usize >= record_count {
+                continue;
+            }
+            out[query_idx] = self.get_sequence_by_index(ordinal as usize)?;
         }
         Ok(out)
     }
@@ -1920,54 +2417,47 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
         if self.record_groups.is_some() {
-            let ids = requests.iter().map(|req| req.id).collect::<Vec<_>>();
-            let ordinals = self.lookup_ordinals(&ids)?;
-            let mut out = Vec::with_capacity(requests.len());
-            for (request, maybe_ordinal) in requests.iter().zip(ordinals) {
-                match maybe_ordinal {
-                    Some(ordinal) => {
-                        let verified =
-                            self.get_id_by_ordinal(ordinal).ok().as_deref()
-                                == Some(request.id);
-                        if verified {
-                            out.push(self.get_sequence_window_by_ordinal(
-                                ordinal,
-                                request.start,
-                                request.end,
-                            )?);
-                        } else {
-                            out.push(None);
-                        }
-                    }
-                    None => out.push(None),
-                }
-            }
-            return Ok(out);
+            let grouped_requests = requests
+                .iter()
+                .map(|request| (request.id, request.start, request.end))
+                .collect::<Vec<_>>();
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_windows_by_ids(&mut buf, &grouped_requests)
+                .map_err(|_| "Unable to decode record-group windows");
         }
 
         let ids = requests.iter().map(|req| req.id).collect::<Vec<_>>();
         let ordinals = self.lookup_ordinals(&ids)?;
-        let mut out = Vec::with_capacity(requests.len());
-        for (request, maybe_ordinal) in requests.iter().zip(ordinals) {
-            match maybe_ordinal {
-                Some(ordinal) => {
-                    let seqloc = {
-                        let mut in_buf =
-                            &mut *self.buf.as_ref().unwrap().write().unwrap();
-                        self.seqlocs
-                            .as_mut()
-                            .unwrap()
-                            .get_seqloc(&mut in_buf, ordinal)?
-                    }
+        let mut planned = requests
+            .iter()
+            .zip(ordinals)
+            .enumerate()
+            .filter_map(|(query_idx, (request, ordinal))| {
+                ordinal.map(|ordinal| {
+                    (ordinal, request.start, request.end, query_idx)
+                })
+            })
+            .collect::<Vec<_>>();
+        planned.sort_unstable();
+
+        let mut out = vec![None; requests.len()];
+        let mut cached: Option<(u32, SeqLoc)> = None;
+        for (ordinal, start, end, query_idx) in planned {
+            if cached.as_ref().map(|(value, _)| *value) != Some(ordinal) {
+                let seqloc = self
+                    .get_seqloc(ordinal as usize)?
                     .ok_or("Missing seqloc")?;
-                    out.push(self.sequence_slice_bytes_from_seqloc(
-                        &seqloc,
-                        request.start,
-                        request.end,
-                    )?);
-                }
-                None => out.push(None),
+                cached = Some((ordinal, seqloc));
             }
+            out[query_idx] = self.sequence_slice_bytes_from_seqloc(
+                &cached.as_ref().unwrap().1,
+                start,
+                end,
+            )?;
         }
         Ok(out)
     }
@@ -1980,31 +2470,291 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<Option<Vec<u8>>>, &'static str>
     {
         if self.record_groups.is_some() {
-            let mut out = Vec::with_capacity(requests.len());
-            for request in requests {
-                out.push(self.get_sequence_window_by_ordinal(
-                    request.ordinal,
-                    request.start,
-                    request.end,
-                )?);
-            }
-            return Ok(out);
+            let grouped_requests = requests
+                .iter()
+                .map(|request| (request.ordinal, request.start, request.end))
+                .collect::<Vec<_>>();
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_windows_by_ordinals(&mut buf, &grouped_requests)
+                .map_err(|_| "Unable to decode record-group windows");
         }
 
-        let mut out = Vec::with_capacity(requests.len());
-        for request in requests {
-            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)?
-            else {
-                out.push(None);
+        let mut planned =
+            requests.iter().copied().enumerate().collect::<Vec<_>>();
+        planned.sort_unstable_by_key(|(query_idx, request)| {
+            (request.ordinal, request.start, request.end, *query_idx)
+        });
+
+        let mut out = vec![None; requests.len()];
+        let mut cached_ordinal = None;
+        let mut cached_seqloc = None;
+        for (query_idx, request) in planned {
+            if cached_ordinal != Some(request.ordinal) {
+                cached_ordinal = Some(request.ordinal);
+                cached_seqloc = self.get_seqloc(request.ordinal as usize)?;
+            }
+            let Some(seqloc) = cached_seqloc.as_ref() else {
                 continue;
             };
-            out.push(self.sequence_slice_bytes_from_seqloc(
-                &seqloc,
+            out[query_idx] = self.sequence_slice_bytes_from_seqloc(
+                seqloc,
                 request.start,
                 request.end,
-            )?);
+            )?;
         }
         Ok(out)
+    }
+
+    /// Retrieve exact-width ordinal windows in one contiguous,
+    /// fixed-stride allocation.
+    ///
+    /// Each request is `(ordinal, start)`. Rows extending beyond a
+    /// sequence, overflowing coordinates, or referring to a missing
+    /// ordinal remain filled with `padding` and are marked invalid.
+    /// Record-group files read only sequence metadata and sequence
+    /// chunks; IDs, headers, and quality scores are not decoded.
+    pub fn get_fixed_sequence_windows_by_ordinals(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        padding: u8,
+    ) -> Result<FixedWindowBatch, &'static str>
+    {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .fixed_sequence_windows_by_ordinals(
+                    &mut buf, requests, window_len, padding,
+                )
+                .map_err(|_| "Unable to decode fixed sequence windows");
+        }
+
+        let mut output =
+            FixedWindowBatch::padded(requests.len(), window_len, padding)
+                .map_err(|_| "Unable to allocate fixed sequence windows")?;
+        let row_len = window_len as usize;
+        for (query_idx, &(ordinal, start)) in requests.iter().enumerate() {
+            let Some(end) = start.checked_add(window_len) else {
+                continue;
+            };
+            let Some(sequence_len) = self.sequence_len_by_ordinal(ordinal)?
+            else {
+                continue;
+            };
+            if end as usize > sequence_len {
+                continue;
+            }
+            let Some(sequence) =
+                self.get_sequence_window_by_ordinal(ordinal, start, end)?
+            else {
+                continue;
+            };
+            if sequence.len() != row_len {
+                return Err("Fixed sequence window length mismatch");
+            }
+            let row_start = query_idx * row_len;
+            output.bytes[row_start..row_start + row_len]
+                .copy_from_slice(&sequence);
+            output.valid[query_idx] = true;
+        }
+        Ok(output)
+    }
+
+    /// Retrieve exact-width ordinal windows in sequence-lane physical
+    /// order.
+    ///
+    /// Unlike [`Self::get_fixed_sequence_windows_by_ordinals`],
+    /// output rows are sorted by `(ordinal, start)` to preserve
+    /// locality all the way into the caller's row-major buffer.
+    /// `physical_to_input` maps every physical output row back to
+    /// its original request row, including duplicates and invalid
+    /// requests. This makes the result suitable for a zero-copy view
+    /// followed by one vectorized scatter when input order is
+    /// required.
+    pub fn get_fixed_sequence_windows_by_ordinals_physical(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        padding: u8,
+    ) -> Result<PhysicalFixedWindowBatch, &'static str>
+    {
+        let mut planned =
+            requests.iter().copied().enumerate().collect::<Vec<_>>();
+        planned.sort_unstable_by_key(|&(input_row, (ordinal, start))| {
+            (ordinal, start, input_row)
+        });
+
+        let mut physical_requests = Vec::with_capacity(planned.len());
+        let mut physical_to_input = Vec::with_capacity(planned.len());
+        for (input_row, request) in planned {
+            physical_requests.push(request);
+            physical_to_input.push(input_row);
+        }
+
+        let batch = self.get_fixed_sequence_windows_by_ordinals(
+            &physical_requests,
+            window_len,
+            padding,
+        )?;
+        Ok(PhysicalFixedWindowBatch {
+            bytes: batch.bytes,
+            valid: batch.valid,
+            physical_to_input,
+            window_len: batch.window_len,
+        })
+    }
+
+    /// Retrieve fixed-width windows as row-major canonical DNA5
+    /// tokens.
+    ///
+    /// A/a, C/c, G/g, and T/t map to 0, 1, 2, and 3. Every other
+    /// byte, including U/u and IUPAC ambiguity symbols, maps to 4.
+    /// When supplied, `reverse_complement` must contain one flag per
+    /// request; true rows are reversed and complemented after
+    /// canonicalization. Invalid rows contain only token 4.
+    pub fn get_dna5_sequence_windows_by_ordinals(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        reverse_complement: Option<&[bool]>,
+    ) -> Result<Dna5WindowBatch, &'static str>
+    {
+        validate_reverse_complement_flags(requests.len(), reverse_complement)?;
+        let batch = self.get_fixed_sequence_windows_by_ordinals(
+            requests, window_len, b'N',
+        )?;
+        let tokens = encode_dna5_rows(
+            batch.bytes,
+            batch.valid.len(),
+            batch.window_len,
+            reverse_complement,
+        );
+        Ok(Dna5WindowBatch {
+            tokens,
+            valid: batch.valid,
+            window_len: batch.window_len,
+        })
+    }
+
+    /// Retrieve canonical DNA5 windows in sequence-lane physical
+    /// order.
+    ///
+    /// Reverse-complement flags are indexed in the caller's original
+    /// request order. `physical_to_input` maps each output row back
+    /// to that order.
+    pub fn get_dna5_sequence_windows_by_ordinals_physical(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        reverse_complement: Option<&[bool]>,
+    ) -> Result<PhysicalDna5WindowBatch, &'static str>
+    {
+        validate_reverse_complement_flags(requests.len(), reverse_complement)?;
+        let batch = self.get_fixed_sequence_windows_by_ordinals_physical(
+            requests, window_len, b'N',
+        )?;
+        let physical_reverse = reverse_complement.map(|flags| {
+            batch
+                .physical_to_input
+                .iter()
+                .map(|&input_row| flags[input_row])
+                .collect::<Vec<_>>()
+        });
+        let tokens = encode_dna5_rows(
+            batch.bytes,
+            batch.valid.len(),
+            batch.window_len,
+            physical_reverse.as_deref(),
+        );
+        Ok(PhysicalDna5WindowBatch {
+            tokens,
+            valid: batch.valid,
+            physical_to_input: batch.physical_to_input,
+            window_len: batch.window_len,
+        })
+    }
+
+    /// Retrieve fixed-width windows as semantic, compact DNA.
+    ///
+    /// Four case-insensitive A/C/G/T bases are stored per MSB-first
+    /// byte. A separate MSB-first bitmap marks every non-ACGT input,
+    /// including U/u and IUPAC symbols; marked base bits are zero and
+    /// must be ignored. Rows have independent byte-aligned strides
+    /// and zero tail bits. Invalid rows have all ambiguity bits
+    /// set for their logical bases and `valid[row] == false`.
+    pub fn get_packed_dna_sequence_windows_by_ordinals(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        reverse_complement: Option<&[bool]>,
+    ) -> Result<PackedDnaWindowBatch, &'static str>
+    {
+        validate_reverse_complement_flags(requests.len(), reverse_complement)?;
+        let batch = self.get_fixed_sequence_windows_by_ordinals(
+            requests, window_len, b'N',
+        )?;
+        let (packed_bases, ambiguity, packed_stride, ambiguity_stride) =
+            encode_packed_dna_rows(
+                batch.bytes,
+                batch.valid.len(),
+                batch.window_len,
+                reverse_complement,
+            )?;
+        Ok(PackedDnaWindowBatch {
+            packed_bases,
+            ambiguity,
+            valid: batch.valid,
+            window_len: batch.window_len,
+            packed_stride,
+            ambiguity_stride,
+        })
+    }
+
+    /// Retrieve compact semantic DNA windows in physical order.
+    ///
+    /// Reverse-complement flags use the caller's original request
+    /// order and are reordered together with the windows.
+    pub fn get_packed_dna_sequence_windows_by_ordinals_physical(
+        &mut self,
+        requests: &[(u32, u32)],
+        window_len: u32,
+        reverse_complement: Option<&[bool]>,
+    ) -> Result<PhysicalPackedDnaWindowBatch, &'static str>
+    {
+        validate_reverse_complement_flags(requests.len(), reverse_complement)?;
+        let batch = self.get_fixed_sequence_windows_by_ordinals_physical(
+            requests, window_len, b'N',
+        )?;
+        let physical_reverse = reverse_complement.map(|flags| {
+            batch
+                .physical_to_input
+                .iter()
+                .map(|&input_row| flags[input_row])
+                .collect::<Vec<_>>()
+        });
+        let (packed_bases, ambiguity, packed_stride, ambiguity_stride) =
+            encode_packed_dna_rows(
+                batch.bytes,
+                batch.valid.len(),
+                batch.window_len,
+                physical_reverse.as_deref(),
+            )?;
+        Ok(PhysicalPackedDnaWindowBatch {
+            packed_bases,
+            ambiguity,
+            valid: batch.valid,
+            physical_to_input: batch.physical_to_input,
+            window_len: batch.window_len,
+            packed_stride,
+            ambiguity_stride,
+        })
     }
 
     /// Retrieve grouped k-mer windows for ordinals without repeated
@@ -2014,18 +2764,74 @@ impl<'sfa> Sfasta<'sfa>
         requests: &[OrdinalKmerGroupRequest],
     ) -> Result<Vec<Vec<Option<Vec<u8>>>>, &'static str>
     {
-        let mut out = Vec::with_capacity(requests.len());
-        for request in requests {
-            let Some(seqloc) = self.get_seqloc(request.ordinal as usize)?
-            else {
-                out.push(vec![None; request.starts.len()]);
+        if self.record_groups.is_some() {
+            let window_count =
+                requests.iter().map(|request| request.starts.len()).sum();
+            let mut grouped_requests = Vec::with_capacity(window_count);
+            let mut mappings = Vec::with_capacity(requests.len());
+            for request in requests {
+                let mut request_mappings =
+                    Vec::with_capacity(request.starts.len());
+                for &start in &request.starts {
+                    let Some(end) = start.checked_add(request.k) else {
+                        request_mappings.push(None);
+                        continue;
+                    };
+                    request_mappings.push(Some(grouped_requests.len()));
+                    grouped_requests.push((request.ordinal, start, end));
+                }
+                mappings.push(request_mappings);
+            }
+
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            let mut windows = self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_windows_by_ordinals(&mut buf, &grouped_requests)
+                .map_err(|_| "Unable to decode record-group k-mers")?;
+            let mut out = Vec::with_capacity(requests.len());
+            for (request, request_mappings) in requests.iter().zip(mappings) {
+                let mut kmers = Vec::with_capacity(request.starts.len());
+                for maybe_window_idx in request_mappings {
+                    let Some(window_idx) = maybe_window_idx else {
+                        kmers.push(None);
+                        continue;
+                    };
+                    let window = windows[window_idx].take();
+                    kmers.push(
+                        window
+                            .filter(|bytes| bytes.len() == request.k as usize),
+                    );
+                }
+                out.push(kmers);
+            }
+            return Ok(out);
+        }
+
+        let mut planned = requests.iter().enumerate().collect::<Vec<_>>();
+        planned.sort_unstable_by_key(|(query_idx, request)| {
+            (request.ordinal, *query_idx)
+        });
+        let mut out = requests
+            .iter()
+            .map(|request| vec![None; request.starts.len()])
+            .collect::<Vec<_>>();
+        let mut cached_ordinal = None;
+        let mut cached_seqloc = None;
+        for (query_idx, request) in planned {
+            if cached_ordinal != Some(request.ordinal) {
+                cached_ordinal = Some(request.ordinal);
+                cached_seqloc = self.get_seqloc(request.ordinal as usize)?;
+            }
+            let Some(seqloc) = cached_seqloc.as_ref() else {
                 continue;
             };
-            out.push(self.sequence_kmers_from_seqloc(
-                &seqloc,
+            out[query_idx] = self.sequence_kmers_from_seqloc(
+                seqloc,
                 &request.starts,
                 request.k,
-            )?);
+            )?;
         }
         Ok(out)
     }
@@ -2075,46 +2881,76 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<OrdinalLength>, &'static str>
     {
         if self.record_groups.is_some() {
-            let total = self.sequence_count();
-            let mut out = Vec::with_capacity(total.min(1024));
-            for ordinal in 0..total {
-                let ordinal_u32 = u32::try_from(ordinal)
-                    .map_err(|_| "ordinal exceeds u32")?;
-                let Some(len) = self.sequence_len_by_ordinal(ordinal_u32)?
-                else {
-                    continue;
-                };
-                if len >= min_len as usize {
-                    out.push(OrdinalLength {
-                        ordinal: ordinal_u32,
-                        len: len
-                            .try_into()
-                            .map_err(|_| "sequence length exceeds u32")?,
-                    });
-                }
-            }
-            return Ok(out);
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .ordinal_lengths_at_least(&mut buf, min_len)
+                .map(|lengths| {
+                    lengths
+                        .into_iter()
+                        .map(|(ordinal, len)| OrdinalLength { ordinal, len })
+                        .collect()
+                })
+                .map_err(|_| "Unable to decode record-group lengths");
         }
 
-        self.get_seqlocs()?;
-
-        let preloaded = &self
-            .seqlocs
-            .as_ref()
-            .ok_or("Missing seqlocs store")?
-            .preloaded_data;
-
-        let mut out = Vec::with_capacity(preloaded.len().min(1024));
-        for (ordinal, seqloc) in preloaded.iter().enumerate() {
-            let len = self.seqloc_len(seqloc) as u32;
-            if len >= min_len {
+        let total = self.len();
+        let mut out = Vec::with_capacity(total.min(1024));
+        let mut next_ordinal = 0u32;
+        while (next_ordinal as usize) < total {
+            let (page_ordinal, page_lengths) = {
+                let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+                let Some((page_ordinal, records)) = self
+                    .seqlocs
+                    .as_mut()
+                    .ok_or("Missing seqlocs store")?
+                    .page_records_from_ordinal(&mut buf, next_ordinal)?
+                else {
+                    break;
+                };
+                let lengths = records
+                    .iter()
+                    .map(|seqloc| {
+                        if seqloc.has_fixed_sequence() {
+                            seqloc.fixed_sequence_len
+                        } else {
+                            seqloc
+                                .get_sequence()
+                                .iter()
+                                .fold(0u32, |total, loc| {
+                                    total.saturating_add(loc.len)
+                                })
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (page_ordinal, lengths)
+            };
+            if page_lengths.is_empty() {
+                break;
+            }
+            for (local, len) in page_lengths.iter().copied().enumerate() {
+                if len < min_len {
+                    continue;
+                }
+                let local =
+                    u32::try_from(local).map_err(|_| "ordinal exceeds u32")?;
                 out.push(OrdinalLength {
-                    ordinal: ordinal
-                        .try_into()
-                        .map_err(|_| "ordinal exceeds u32")?,
+                    ordinal: page_ordinal
+                        .checked_add(local)
+                        .ok_or("ordinal exceeds u32")?,
                     len,
                 });
             }
+            next_ordinal = page_ordinal
+                .checked_add(
+                    page_lengths
+                        .len()
+                        .try_into()
+                        .map_err(|_| "ordinal exceeds u32")?,
+                )
+                .ok_or("ordinal exceeds u32")?;
         }
         Ok(out)
     }
@@ -2130,6 +2966,52 @@ impl<'sfa> Sfasta<'sfa>
     ) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
     {
         let required_len = window_len.max(min_len);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            let record_groups = self.record_groups.as_mut().unwrap();
+            if let Some(ranks) = record_groups
+                .eligible_ordinal_length_ranks(&mut buf, required_len)
+                .map_err(|_| "Unable to decode record-group lengths")?
+            {
+                if ranks.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut rng = ChaCha20Rng::seed_from_u64(seed);
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let eligible_index = rng.random_range(..ranks.len());
+                    let (ordinal, len) = record_groups
+                        .ordinal_length_at_eligible_rank(
+                            &mut buf,
+                            &ranks,
+                            eligible_index,
+                        )
+                        .map_err(|_| "Unable to decode record-group lengths")?
+                        .ok_or("no eligible ordinals available")?;
+                    let max_start = len.saturating_sub(window_len);
+                    let start = if max_start == 0 {
+                        0
+                    } else {
+                        rng.random_range(0..=max_start)
+                    };
+                    out.push(OrdinalSequenceSliceRequest {
+                        ordinal,
+                        start,
+                        end: start.saturating_add(window_len),
+                    });
+                }
+                return Ok(out);
+            }
+            let eligible = record_groups
+                .compact_ordinal_lengths_at_least(&mut buf, required_len)
+                .map_err(|_| "Unable to decode record-group lengths")?;
+            return sample_windows_from_compact_eligible_lengths(
+                &eligible, count, window_len, seed,
+            );
+        }
         let eligible =
             self.eligible_ordinal_lengths_by_min_len(required_len)?;
         sample_windows_from_eligible_lengths(&eligible, count, window_len, seed)
@@ -3233,11 +4115,37 @@ impl<'sfa> Sfasta<'sfa>
         ordinals: &[u32],
     ) -> Result<Vec<Option<usize>>, &'static str>
     {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_lens_by_ordinals(&mut buf, ordinals)
+                .map_err(|_| "Unable to decode record-group sequence lengths");
+        }
         let mut out = Vec::with_capacity(ordinals.len());
         for &ordinal in ordinals {
             out.push(self.sequence_len_by_ordinal(ordinal)?);
         }
         Ok(out)
+    }
+
+    /// Validate every payload page in the optional ordinal-length
+    /// sidecar. Legacy files and archives which omitted it are valid
+    /// no-ops.
+    pub fn validate_ordinal_length_index(&mut self)
+    -> Result<(), &'static str>
+    {
+        if self.record_groups.is_some() {
+            let mut buf = &mut *self.buf.as_ref().unwrap().write().unwrap();
+            self.record_groups
+                .as_mut()
+                .unwrap()
+                .validate_ordinal_length_index(&mut buf)
+                .map_err(|_| "Unable to validate ordinal-length index")?;
+        }
+        Ok(())
     }
 
     // Get length from SeqLoc (only for sequence)
@@ -3333,6 +4241,674 @@ impl<'sfa> Sfasta<'sfa>
     }
 }
 
+#[derive(Debug, Clone)]
+enum SfastaSessionReader
+{
+    Pread(PreadReader),
+    Mmap(MmapReader),
+}
+
+impl Read for SfastaSessionReader
+{
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize>
+    {
+        match self {
+            Self::Pread(reader) => reader.read(output),
+            Self::Mmap(reader) => reader.read(output),
+        }
+    }
+}
+
+impl BufRead for SfastaSessionReader
+{
+    fn fill_buf(&mut self) -> io::Result<&[u8]>
+    {
+        match self {
+            Self::Pread(reader) => reader.fill_buf(),
+            Self::Mmap(reader) => reader.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amount: usize)
+    {
+        match self {
+            Self::Pread(reader) => reader.consume(amount),
+            Self::Mmap(reader) => reader.consume(amount),
+        }
+    }
+}
+
+impl Seek for SfastaSessionReader
+{
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64>
+    {
+        match self {
+            Self::Pread(reader) => reader.seek(position),
+            Self::Mmap(reader) => reader.seek(position),
+        }
+    }
+}
+
+/// Persistent parallel reader for current record-group `.sfasta`
+/// files.
+///
+/// The file header and record-group directory are parsed exactly
+/// once. Parallel workers share that immutable metadata, create
+/// independent decode caches, and clone the same already-open
+/// positional reader or memory map. Replacing the pathname after
+/// opening therefore cannot redirect later workers to a different
+/// file.
+pub struct SfastaReadSession
+{
+    worker_reader: SfastaSessionReader,
+    coordinator_reader: SfastaSessionReader,
+    coordinator: RecordGroupStore,
+}
+
+impl SfastaReadSession
+{
+    fn try_from_parsed_reader(
+        reader: SfastaSessionReader,
+        parsed: &Sfasta<'_>,
+    ) -> Option<Self>
+    {
+        let coordinator = parsed.record_groups.as_ref()?.fresh_worker();
+        Some(Self {
+            worker_reader: reader.clone(),
+            coordinator_reader: reader,
+            coordinator,
+        })
+    }
+
+    fn try_from_reader(
+        reader: SfastaSessionReader,
+    ) -> Result<Option<Self>, String>
+    {
+        let mut parsed = SfastaParser::open_from_buffer(reader.clone())?;
+        let Some(coordinator) = parsed.record_groups.take() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            worker_reader: reader.clone(),
+            coordinator_reader: reader,
+            coordinator,
+        }))
+    }
+
+    fn require_record_groups(session: Option<Self>) -> Result<Self, String>
+    {
+        session.ok_or_else(|| {
+            "SfastaReadSession requires a current record-group file".to_string()
+        })
+    }
+
+    /// Build a session from an already-open positional reader when
+    /// the file uses the current record-group layout. The
+    /// returned session and any other clones of `reader` share
+    /// one open file description while keeping independent
+    /// cursors.
+    pub fn try_from_pread_reader(
+        reader: PreadReader,
+    ) -> Result<Option<Self>, String>
+    {
+        Self::try_from_reader(SfastaSessionReader::Pread(reader))
+    }
+
+    /// Build a session from an already-open positional reader.
+    pub fn from_pread_reader(reader: PreadReader) -> Result<Self, String>
+    {
+        Self::require_record_groups(Self::try_from_pread_reader(reader)?)
+    }
+
+    /// Build a zero-I/O session over metadata already parsed from a
+    /// clone of `reader`.
+    ///
+    /// The caller must ensure that `reader` is another cursor over
+    /// the same opened file identity used by `parsed`. Immutable
+    /// record-group metadata is shared with `parsed`; mutable
+    /// decode caches remain independent.
+    pub fn try_from_pread_reader_and_sfasta(
+        reader: PreadReader,
+        parsed: &Sfasta<'_>,
+    ) -> Option<Self>
+    {
+        Self::try_from_parsed_reader(SfastaSessionReader::Pread(reader), parsed)
+    }
+
+    /// Build a session from an already-open memory map when the file
+    /// uses the current record-group layout. The returned session
+    /// and any other clones of `reader` retain the same mapping.
+    pub fn try_from_mmap_reader(
+        reader: MmapReader,
+    ) -> Result<Option<Self>, String>
+    {
+        Self::try_from_reader(SfastaSessionReader::Mmap(reader))
+    }
+
+    /// Build a session from an already-open memory map.
+    pub fn from_mmap_reader(reader: MmapReader) -> Result<Self, String>
+    {
+        Self::require_record_groups(Self::try_from_mmap_reader(reader)?)
+    }
+
+    /// Build a zero-I/O session over metadata already parsed from a
+    /// clone of the supplied mapping.
+    ///
+    /// The caller must ensure that `reader` shares the mapping used
+    /// by `parsed`. Immutable record-group metadata is shared,
+    /// while mutable decode caches remain independent.
+    pub fn try_from_mmap_reader_and_sfasta(
+        reader: MmapReader,
+        parsed: &Sfasta<'_>,
+    ) -> Option<Self>
+    {
+        Self::try_from_parsed_reader(SfastaSessionReader::Mmap(reader), parsed)
+    }
+
+    /// Open a positional session when the file uses the current
+    /// record-group layout, or return `None` for a valid
+    /// legacy-layout file.
+    pub fn try_open_pread<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Option<Self>, String>
+    {
+        let path = path.as_ref();
+        let reader = PreadReader::open(path).map_err(|error| {
+            format!("Unable to open file {}: {error}", path.display())
+        })?;
+        Self::try_from_pread_reader(reader)
+    }
+
+    /// Open a persistent session backed by positional reads.
+    pub fn open_pread<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Self, String>
+    {
+        Self::require_record_groups(Self::try_open_pread(path)?)
+    }
+
+    /// Open a persistent session backed by one shared read-only
+    /// mapping.
+    ///
+    /// The mapped file must remain immutable and must not be
+    /// truncated while the session is alive. Atomic replacement
+    /// of its pathname is safe: the session retains the
+    /// already-open mapping.
+    pub fn open_mmap<P: AsRef<std::path::Path>>(path: P)
+    -> Result<Self, String>
+    {
+        Self::require_record_groups(Self::try_open_mmap(path)?)
+    }
+
+    /// Open a shared memory-mapped session when the file uses the
+    /// current record-group layout, or return `None` for a valid
+    /// legacy-layout file.
+    pub fn try_open_mmap<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Option<Self>, String>
+    {
+        let path = path.as_ref();
+        let reader = MmapReader::open(path).map_err(|error| {
+            format!("Unable to memory-map file {}: {error}", path.display())
+        })?;
+        Self::try_from_mmap_reader(reader)
+    }
+
+    /// Open a persistent memory-mapped session with random-access
+    /// advice.
+    ///
+    /// On Unix this applies `MADV_RANDOM` to the shared mapping. The
+    /// same immutability and truncation requirements as
+    /// [`Self::open_mmap`] apply.
+    pub fn open_mmap_random<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Self, String>
+    {
+        Self::require_record_groups(Self::try_open_mmap_random(path)?)
+    }
+
+    /// Open a randomly-advised shared memory-mapped session when the
+    /// file uses the current record-group layout, or return
+    /// `None` for a valid legacy-layout file.
+    pub fn try_open_mmap_random<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Option<Self>, String>
+    {
+        let path = path.as_ref();
+        let reader = MmapReader::open_random(path).map_err(|error| {
+            format!(
+                "Unable to memory-map file {} with random advice: {error}",
+                path.display(),
+            )
+        })?;
+        Self::try_from_mmap_reader(reader)
+    }
+
+    /// Number of records in the opened file.
+    pub fn len(&self) -> usize
+    {
+        self.coordinator.len()
+    }
+
+    /// Whether the opened file contains no records.
+    pub fn is_empty(&self) -> bool
+    {
+        self.len() == 0
+    }
+
+    /// Whether the opened file contains FASTQ quality scores.
+    pub fn has_quality_scores(&self) -> bool
+    {
+        self.coordinator.has_qualities()
+    }
+
+    /// Set the per-lane decoded cache budget used by the coordinator
+    /// and all subsequently forked workers.
+    pub fn set_decoded_lane_cache_max_bytes(&mut self, max_bytes: usize)
+    {
+        self.coordinator.set_decoded_lane_cache_max_bytes(max_bytes);
+    }
+
+    /// Return the per-lane decoded cache budget.
+    pub fn decoded_lane_cache_max_bytes(&self) -> usize
+    {
+        self.coordinator.decoded_lane_cache_max_bytes()
+    }
+
+    /// Set the decoded ordinal-length page-cache budget used by the
+    /// coordinator and subsequently forked workers.
+    pub fn set_ordinal_length_cache_max_bytes(&mut self, max_bytes: usize)
+    {
+        self.coordinator
+            .set_ordinal_length_cache_max_bytes(max_bytes);
+    }
+
+    /// Return the ordinal-length page-cache budget when present.
+    pub fn ordinal_length_cache_max_bytes(&self) -> Option<usize>
+    {
+        self.coordinator.ordinal_length_cache_max_bytes()
+    }
+
+    /// Retrieve full sequence bytes for many IDs in parallel.
+    pub fn get_sequence_bytes_by_ids_parallel<I>(
+        &mut self,
+        ids: &[I],
+        threads: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>
+    where
+        I: AsRef<str>,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
+            let output =
+                self.get_sequence_bytes_by_ids_parallel(&unique, threads)?;
+            return Ok(scatter_cloned_results(&output, &scatter));
+        }
+        let requested_threads =
+            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(ids.len())
+            };
+        let strings = ids
+            .iter()
+            .map(|id| id.as_ref().to_string())
+            .collect::<Vec<_>>();
+        let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
+        if requested_threads == 1 {
+            return self
+                .coordinator
+                .sequence_bytes_by_ids(&mut self.coordinator_reader, &borrowed)
+                .map_err(|why| why.to_string());
+        }
+
+        let queries = strings.iter().cloned().enumerate().collect::<Vec<_>>();
+        let chunks = plan_record_group_id_chunks(
+            &mut self.coordinator,
+            &mut self.coordinator_reader,
+            &queries,
+            requested_threads,
+        )?;
+        if excessive_id_candidate_amplification(&chunks, ids.len()) {
+            return self
+                .coordinator
+                .sequence_bytes_by_ids(&mut self.coordinator_reader, &borrowed)
+                .map_err(|why| why.to_string());
+        }
+        let candidates = self.run_id_candidate_workers(
+            chunks,
+            record_group_byte_candidate_worker,
+        )?;
+        Ok(merge_candidate_output(candidates, ids.len()))
+    }
+
+    /// Retrieve full records for many IDs in parallel.
+    pub fn get_sequence_by_ids_parallel<I>(
+        &mut self,
+        ids: &[I],
+        threads: usize,
+    ) -> Result<Vec<Option<Sequence>>, String>
+    where
+        I: AsRef<str>,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
+            let output = self.get_sequence_by_ids_parallel(&unique, threads)?;
+            return Ok(scatter_cloned_results(&output, &scatter));
+        }
+        let requested_threads =
+            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(ids.len())
+            };
+        let strings = ids
+            .iter()
+            .map(|id| id.as_ref().to_string())
+            .collect::<Vec<_>>();
+        let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
+        if requested_threads == 1 {
+            return self
+                .coordinator
+                .sequences_by_ids(&mut self.coordinator_reader, &borrowed)
+                .map_err(|why| why.to_string());
+        }
+
+        let queries = strings.iter().cloned().enumerate().collect::<Vec<_>>();
+        let chunks = plan_record_group_id_chunks(
+            &mut self.coordinator,
+            &mut self.coordinator_reader,
+            &queries,
+            requested_threads,
+        )?;
+        if excessive_id_candidate_amplification(&chunks, ids.len()) {
+            return self
+                .coordinator
+                .sequences_by_ids(&mut self.coordinator_reader, &borrowed)
+                .map_err(|why| why.to_string());
+        }
+        let candidates = self
+            .run_id_candidate_workers(chunks, record_group_candidate_worker)?;
+        Ok(merge_candidate_output(candidates, ids.len()))
+    }
+
+    /// Retrieve ID-addressed subsequences in parallel.
+    pub fn get_sequence_slices_by_ids_parallel(
+        &mut self,
+        requests: &[SequenceSliceRequest<'_>],
+        threads: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>
+    {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested_threads =
+            if threads == 0 || requests.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(requests.len())
+            };
+        let owned = requests
+            .iter()
+            .map(|request| (request.id.to_string(), request.start, request.end))
+            .collect::<Vec<_>>();
+        if requested_threads == 1 {
+            let borrowed = owned
+                .iter()
+                .map(|(id, start, end)| (id.as_str(), *start, *end))
+                .collect::<Vec<_>>();
+            return self
+                .coordinator
+                .sequence_windows_by_ids(
+                    &mut self.coordinator_reader,
+                    &borrowed,
+                )
+                .map_err(|why| why.to_string());
+        }
+
+        let id_queries = owned
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _, _))| (index, id.clone()))
+            .collect::<Vec<_>>();
+        let chunks = plan_record_group_id_chunks(
+            &mut self.coordinator,
+            &mut self.coordinator_reader,
+            &id_queries,
+            requested_threads,
+        )?;
+        if excessive_id_candidate_amplification(&chunks, requests.len()) {
+            let borrowed = owned
+                .iter()
+                .map(|(id, start, end)| (id.as_str(), *start, *end))
+                .collect::<Vec<_>>();
+            return self
+                .coordinator
+                .sequence_windows_by_ids(
+                    &mut self.coordinator_reader,
+                    &borrowed,
+                )
+                .map_err(|why| why.to_string());
+        }
+        let chunks = chunks
+            .into_iter()
+            .map(|chunk| {
+                chunk
+                    .into_iter()
+                    .map(|query| {
+                        let (_, start, end) = &owned[query.output_index];
+                        RecordGroupSliceCandidateQuery {
+                            output_index: query.output_index,
+                            id: query.id,
+                            ordinal: query.ordinal,
+                            start: *start,
+                            end: *end,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let chunks =
+            rebalance_record_group_slice_chunks(chunks, requested_threads);
+        let candidates = self.run_slice_candidate_workers(chunks)?;
+        Ok(merge_candidate_output(candidates, requests.len()))
+    }
+
+    /// Retrieve ordinal-addressed subsequences in parallel without
+    /// touching the ID hash index or ID/header lanes.
+    pub fn get_sequence_slices_by_ordinals_parallel(
+        &mut self,
+        requests: &[OrdinalSequenceSliceRequest],
+        threads: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>
+    {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested_threads = if threads == 0 { 1 } else { threads };
+        if requested_threads == 1 {
+            let grouped = requests
+                .iter()
+                .map(|request| (request.ordinal, request.start, request.end))
+                .collect::<Vec<_>>();
+            return self
+                .coordinator
+                .sequence_windows_by_ordinals(
+                    &mut self.coordinator_reader,
+                    &grouped,
+                )
+                .map_err(|why| why.to_string());
+        }
+
+        let indexed = requests.iter().copied().enumerate().collect::<Vec<_>>();
+        let chunks =
+            partition_ordinal_slice_requests(indexed, requested_threads);
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+            let reader = self.worker_reader.clone();
+            let store = self.coordinator.fresh_worker();
+            handles.push(std::thread::spawn(move || {
+                record_group_ordinal_slice_worker(reader, store, chunk)
+            }));
+        }
+        let mut output = vec![None; requests.len()];
+        for handle in handles {
+            let batch = handle
+                .join()
+                .map_err(|_| "ordinal slice worker panicked".to_string())??;
+            for (index, sequence) in batch {
+                output[index] = sequence;
+            }
+        }
+        Ok(output)
+    }
+
+    fn run_id_candidate_workers<T: Send + 'static>(
+        &self,
+        chunks: Vec<Vec<RecordGroupCandidateQuery>>,
+        worker: fn(
+            SfastaSessionReader,
+            RecordGroupStore,
+            Vec<RecordGroupCandidateQuery>,
+        ) -> Result<Vec<(usize, u32, Option<T>)>, String>,
+    ) -> Result<Vec<(usize, Option<T>)>, String>
+    {
+        let chunks = chunks
+            .into_iter()
+            .filter(|chunk| !chunk.is_empty())
+            .collect::<Vec<_>>();
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if chunks.len() == 1 {
+            return worker(
+                self.worker_reader.clone(),
+                self.coordinator.fresh_worker(),
+                chunks.into_iter().next().unwrap(),
+            )
+            .map(merge_exact_candidate_results);
+        }
+
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let reader = self.worker_reader.clone();
+            let store = self.coordinator.fresh_worker();
+            handles
+                .push(std::thread::spawn(move || worker(reader, store, chunk)));
+        }
+        let mut candidates = Vec::new();
+        for handle in handles {
+            let mut batch = handle
+                .join()
+                .map_err(|_| "record-group worker panicked".to_string())??;
+            candidates.append(&mut batch);
+        }
+        Ok(merge_exact_candidate_results(candidates))
+    }
+
+    fn run_slice_candidate_workers(
+        &self,
+        chunks: Vec<Vec<RecordGroupSliceCandidateQuery>>,
+    ) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
+    {
+        let chunks = chunks
+            .into_iter()
+            .filter(|chunk| !chunk.is_empty())
+            .collect::<Vec<_>>();
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if chunks.len() == 1 {
+            return record_group_slice_candidate_worker(
+                self.worker_reader.clone(),
+                self.coordinator.fresh_worker(),
+                chunks.into_iter().next().unwrap(),
+            )
+            .map(merge_exact_candidate_results);
+        }
+
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let reader = self.worker_reader.clone();
+            let store = self.coordinator.fresh_worker();
+            handles.push(std::thread::spawn(move || {
+                record_group_slice_candidate_worker(reader, store, chunk)
+            }));
+        }
+        let mut candidates = Vec::new();
+        for handle in handles {
+            let mut batch = handle.join().map_err(|_| {
+                "record-group slice worker panicked".to_string()
+            })??;
+            candidates.append(&mut batch);
+        }
+        Ok(merge_exact_candidate_results(candidates))
+    }
+
+    #[cfg(test)]
+    fn fresh_worker_shares_metadata(&self) -> bool
+    {
+        self.coordinator
+            .shares_static_metadata_with(&self.coordinator.fresh_worker())
+    }
+}
+
+fn merge_candidate_output<T>(
+    results: Vec<(usize, Option<T>)>,
+    output_len: usize,
+) -> Vec<Option<T>>
+{
+    let mut output = (0..output_len).map(|_| None).collect::<Vec<_>>();
+    for (index, value) in results {
+        if value.is_some() || output[index].is_none() {
+            output[index] = value;
+        }
+    }
+    output
+}
+
+/// Collapse repeated ID queries before hash lookup and decode. This
+/// matters most when an archive itself contains duplicate IDs:
+/// without it, a batch can produce `query duplicates * archive
+/// duplicates` candidate decodes.
+fn deduplicate_id_inputs<I>(ids: &[I]) -> Option<(Vec<String>, Vec<usize>)>
+where
+    I: AsRef<str>,
+{
+    let mut positions = HashMap::<&str, usize>::with_capacity(ids.len());
+    let mut unique = Vec::with_capacity(ids.len());
+    let mut scatter = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id.as_ref();
+        let unique_index = match positions.get(id).copied() {
+            Some(index) => index,
+            None => {
+                let index = unique.len();
+                positions.insert(id, index);
+                unique.push(id.to_string());
+                index
+            }
+        };
+        scatter.push(unique_index);
+    }
+    (unique.len() != ids.len()).then_some((unique, scatter))
+}
+
+fn scatter_cloned_results<T: Clone>(
+    unique: &[Option<T>],
+    scatter: &[usize],
+) -> Vec<Option<T>>
+{
+    scatter
+        .iter()
+        .map(|&unique_index| unique[unique_index].clone())
+        .collect()
+}
+
 /// Convenience entry points for opening files and running parallel
 /// read helpers.
 pub struct SfastaParser<'sfa>
@@ -3342,6 +4918,52 @@ pub struct SfastaParser<'sfa>
 
 impl<'sfa> SfastaParser<'sfa>
 {
+    /// Read only the fixed SFASTA prefix and return its stored
+    /// compression profile kind.
+    ///
+    /// This is intentionally much cheaper than [`Self::open`]:
+    /// callers that only need compatibility information do not
+    /// load indexes, block-store metadata, or the record-group
+    /// directory.
+    pub fn inspect_compression_profile<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<CompressionProfileKind, String>
+    {
+        let file = std::fs::File::open(&path).map_err(|error| {
+            format!("Unable to open file {}: {error}", path.as_ref().display())
+        })?;
+        Self::inspect_compression_profile_from_reader(file)
+    }
+
+    /// Read the fixed SFASTA prefix from an arbitrary reader.
+    pub fn inspect_compression_profile_from_reader<R: Read>(
+        mut input: R,
+    ) -> Result<CompressionProfileKind, String>
+    {
+        let mut marker = [0u8; 6];
+        input
+            .read_exact(&mut marker)
+            .map_err(|error| format!("Invalid SFASTA prefix: {error}"))?;
+        if marker != *b"sfasta" {
+            return Err(
+                "Invalid SFASTA Format. File is missing sfasta magic bytes."
+                    .to_string(),
+            );
+        }
+
+        let version = read_u64_le(&mut input).map_err(|error| {
+            format!("Error reading SFASTA version: {error}")
+        })?;
+        if version != SFASTA_FORMAT_VERSION {
+            return Err(format!(
+                "Invalid SFASTA Format. File is version {version} but this library only supports version {SFASTA_FORMAT_VERSION}",
+            ));
+        }
+
+        read_profile_id(&mut input)
+            .map_err(|error| format!("Error reading SFASTA profile: {error}"))
+    }
+
     /// Convenience function to open a file and parse it.
     ///
     /// ```no_run
@@ -3367,6 +4989,89 @@ impl<'sfa> SfastaParser<'sfa>
         });
         let in_buf = std::io::BufReader::new(in_buf);
         SfastaParser::open_from_buffer(in_buf)
+    }
+
+    /// Open an `.sfasta` file through one persistent read-only memory
+    /// map.
+    ///
+    /// The resulting [`Sfasta`] owns the mapping for its full
+    /// lifetime; no borrowed file handle or self-referential
+    /// storage is involved. If the platform or filesystem rejects
+    /// mapping, this transparently falls back to
+    /// [`Self::open_pread`].
+    ///
+    /// A successfully mapped file must remain immutable and must not
+    /// be truncated while the reader is alive. Concurrent mutation
+    /// can make mapped access undefined behavior; truncation may
+    /// terminate the process with `SIGBUS` on Unix. Use
+    /// [`Self::open_pread`] when replacement or truncation is
+    /// possible.
+    pub fn open_mmap<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Sfasta<'sfa>, String>
+    {
+        let path = path.as_ref();
+        match crate::io::MmapReader::open(path) {
+            Ok(reader) => Self::open_from_buffer(reader),
+            Err(error) => {
+                log::debug!(
+                    "Unable to memory-map {} ({error}); falling back to positional reads",
+                    path.display(),
+                );
+                Self::open_pread(path)
+            }
+        }
+    }
+
+    /// Open an `.sfasta` file through one persistent read-only memory
+    /// map with random-access advice.
+    ///
+    /// On Unix this requests `MADV_RANDOM` for the mapping so the
+    /// kernel does not speculate that future page faults will be
+    /// sequential. Other platforms retain the operating system's
+    /// normal mapping policy. If mapping or applying the advice
+    /// fails, this transparently falls back to
+    /// [`Self::open_pread`].
+    ///
+    /// A successfully mapped file must remain immutable and must not
+    /// be truncated while the reader is alive. Concurrent mutation
+    /// can make mapped access undefined behavior; truncation may
+    /// terminate the process with `SIGBUS` on Unix. Use
+    /// [`Self::open_pread`] when replacement or truncation is
+    /// possible.
+    pub fn open_mmap_random<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Sfasta<'sfa>, String>
+    {
+        let path = path.as_ref();
+        match crate::io::MmapReader::open_random(path) {
+            Ok(reader) => Self::open_from_buffer(reader),
+            Err(error) => {
+                log::debug!(
+                    "Unable to memory-map {} with random advice ({error}); falling back to positional reads",
+                    path.display(),
+                );
+                Self::open_pread(path)
+            }
+        }
+    }
+
+    /// Open an `.sfasta` file through an owning positional-read
+    /// cursor.
+    ///
+    /// This avoids descriptor `seek` calls on Unix and retains one
+    /// file handle for the parser lifetime. Platforms without a
+    /// true positional read use a synchronized normal file seek/read
+    /// fallback.
+    pub fn open_pread<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Sfasta<'sfa>, String>
+    {
+        let path = path.as_ref();
+        let reader = crate::io::PreadReader::open(path).map_err(|error| {
+            format!("Unable to open file {}: {error}", path.display())
+        })?;
+        Self::open_from_buffer(reader)
     }
 
     // NOTE: parallel load path can be revisited if needed.
@@ -3593,8 +5298,10 @@ impl<'sfa> SfastaParser<'sfa>
     /// workloads that issue many random ID lookups. It opens one
     /// reader handle per worker thread so internal mutable caches
     /// (sequence block cache, seqloc index page cache, etc.) stay
-    /// thread-local.
-    /// Parallel full-sequence byte retrieval by ID.
+    /// thread-local. Record-group workers share the validated
+    /// immutable group directory and create only fresh local
+    /// decode caches. Parallel full-sequence byte retrieval by
+    /// ID.
     pub fn get_sequence_bytes_by_ids_parallel<P, I>(
         path: P,
         ids: &[I],
@@ -3608,9 +5315,25 @@ impl<'sfa> SfastaParser<'sfa>
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
+            let output = Self::get_sequence_bytes_by_ids_parallel(
+                path, &unique, threads, async_mode,
+            )?;
+            return Ok(scatter_cloned_results(&output, &scatter));
+        }
 
-        let requested_threads = if threads == 0 { 1 } else { threads };
+        let requested_threads =
+            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(ids.len())
+            };
         let filename = path.as_ref().to_string_lossy().to_string();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
+        {
+            return session
+                .get_sequence_bytes_by_ids_parallel(ids, requested_threads);
+        }
 
         let queries = ids
             .iter()
@@ -3620,36 +5343,82 @@ impl<'sfa> SfastaParser<'sfa>
 
         let all_results = if requested_threads == 1 {
             sfasta_id_worker_lookup_bytes(filename, queries, async_mode)?
+        } else if let Some(plan) =
+            record_group_id_chunks(&filename, &queries, requested_threads)?
+        {
+            let RecordGroupChunkPlan { store, chunks } = plan;
+            let chunks = chunks
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+                .collect::<Vec<_>>();
+            let candidate_results = if chunks.is_empty() {
+                Vec::new()
+            } else if chunks.len() == 1 {
+                sfasta_record_group_byte_candidate_worker(
+                    filename,
+                    store.fresh_worker(),
+                    chunks.into_iter().next().unwrap(),
+                )?
+            } else {
+                let mut handles = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let filename = filename.clone();
+                    let worker_store = store.fresh_worker();
+                    handles.push(std::thread::spawn(move || {
+                        sfasta_record_group_byte_candidate_worker(
+                            filename,
+                            worker_store,
+                            chunk,
+                        )
+                    }));
+                }
+
+                let mut ordered = Vec::new();
+                for handle in handles {
+                    let mut batch = handle
+                        .join()
+                        .map_err(|_| "sequence worker panicked".to_string())?
+                        .map_err(|why| why.to_string())?;
+                    ordered.append(&mut batch);
+                }
+                ordered
+            };
+            merge_exact_candidate_results(candidate_results)
         } else {
-            let mut chunks = vec![Vec::new(); requested_threads];
-            for (chunk_idx, item) in queries.into_iter().enumerate() {
-                let target = chunk_idx % requested_threads;
-                chunks[target].push(item);
+            let legacy_ids = queries
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>();
+            let ordinals =
+                resolve_legacy_ordinals(&filename, &legacy_ids, async_mode)?;
+            let mut ordinal_requests = Vec::new();
+            let mut output_indices = Vec::new();
+            for ((output_index, _), ordinal) in
+                queries.into_iter().zip(ordinals)
+            {
+                let Some(ordinal) = ordinal else {
+                    continue;
+                };
+                output_indices.push(output_index);
+                ordinal_requests.push(OrdinalSequenceSliceRequest {
+                    ordinal,
+                    start: 0,
+                    end: u32::MAX,
+                });
             }
-
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
-                let filename = filename.clone();
-                handles.push(std::thread::spawn(move || {
-                    sfasta_id_worker_lookup_bytes(filename, chunk, async_mode)
-                }));
-            }
-
-            let mut ordered = Vec::new();
-            for handle in handles {
-                let mut batch = handle
-                    .join()
-                    .map_err(|_| "sequence worker panicked".to_string())?
-                    .map_err(|why| why.to_string())?;
-                ordered.append(&mut batch);
-            }
-
-            ordered
+            let sequences = Self::get_sequence_slices_by_ordinals_parallel(
+                &filename,
+                &ordinal_requests,
+                requested_threads,
+            )?;
+            output_indices.into_iter().zip(sequences).collect()
         };
 
         let mut output = vec![None; ids.len()];
         for (idx, seq) in all_results {
-            output[idx] = seq;
+            if seq.is_some() || output[idx].is_none() {
+                output[idx] = seq;
+            }
         }
 
         Ok(output)
@@ -3673,23 +5442,17 @@ impl<'sfa> SfastaParser<'sfa>
             .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
         #[cfg(unix)]
-        nix::fcntl::posix_fadvise(
+        advise_file(
             &file,
-            0,
-            0,
             nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        )
-        .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+            &filename,
+        );
 
         let in_buf = std::io::BufReader::new(file);
         let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-        let required_len = window_len.max(min_len);
-        let eligible =
-            sfasta.eligible_ordinal_lengths_by_min_len(required_len)?;
-        let requests = sample_windows_from_eligible_lengths(
-            &eligible, count, window_len, seed,
-        )
-        .map_err(|why| why.to_string())?;
+        let requests = sfasta
+            .sample_windows_by_length(count, window_len, min_len, seed)
+            .map_err(|why| why.to_string())?;
         let sequences = SfastaParser::get_sequence_slices_by_ordinals_parallel(
             &filename, &requests, threads,
         )?;
@@ -3736,6 +5499,13 @@ impl<'sfa> SfastaParser<'sfa>
 
         let requested_threads = if threads == 0 { 1 } else { threads };
         let filename = path.as_ref().to_string_lossy().to_string();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
+        {
+            return session.get_sequence_slices_by_ordinals_parallel(
+                requests,
+                requested_threads,
+            );
+        }
         let indexed = requests.iter().copied().enumerate().collect::<Vec<_>>();
 
         let all_results = if requested_threads == 1 {
@@ -3786,46 +5556,125 @@ impl<'sfa> SfastaParser<'sfa>
             return Ok(Vec::new());
         }
 
-        let requested_threads = if threads == 0 { 1 } else { threads };
+        let requested_threads =
+            if threads == 0 || requests.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(requests.len())
+            };
         let filename = path.as_ref().to_string_lossy().to_string();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
+        {
+            return session.get_sequence_slices_by_ids_parallel(
+                requests,
+                requested_threads,
+            );
+        }
         let indexed = requests
             .iter()
             .map(|req| (req.id.to_string(), req.start, req.end))
             .enumerate()
             .collect::<Vec<_>>();
 
+        let id_queries = indexed
+            .iter()
+            .map(|(idx, (id, _, _))| (*idx, id.clone()))
+            .collect::<Vec<_>>();
         let all_results = if requested_threads == 1 {
             sfasta_id_slice_worker(filename, indexed, async_mode)?
+        } else if let Some(plan) =
+            record_group_id_chunks(&filename, &id_queries, requested_threads)?
+        {
+            let RecordGroupChunkPlan { store, chunks } = plan;
+            let chunks = chunks
+                .into_iter()
+                .map(|chunk| {
+                    chunk
+                        .into_iter()
+                        .map(|query| {
+                            let request = requests[query.output_index];
+                            RecordGroupSliceCandidateQuery {
+                                output_index: query.output_index,
+                                id: query.id,
+                                ordinal: query.ordinal,
+                                start: request.start,
+                                end: request.end,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|chunk| !chunk.is_empty())
+                .collect::<Vec<_>>();
+            let chunks =
+                rebalance_record_group_slice_chunks(chunks, requested_threads);
+            let candidate_results = if chunks.is_empty() {
+                Vec::new()
+            } else if chunks.len() == 1 {
+                sfasta_record_group_slice_candidate_worker(
+                    filename,
+                    store.fresh_worker(),
+                    chunks.into_iter().next().unwrap(),
+                )?
+            } else {
+                let mut handles = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let filename = filename.clone();
+                    let worker_store = store.fresh_worker();
+                    handles.push(std::thread::spawn(move || {
+                        sfasta_record_group_slice_candidate_worker(
+                            filename,
+                            worker_store,
+                            chunk,
+                        )
+                    }));
+                }
+
+                let mut ordered = Vec::new();
+                for handle in handles {
+                    let mut batch = handle
+                        .join()
+                        .map_err(|_| "slice worker panicked".to_string())?
+                        .map_err(|why| why.to_string())?;
+                    ordered.append(&mut batch);
+                }
+                ordered
+            };
+            merge_exact_candidate_results(candidate_results)
         } else {
-            let mut chunks = vec![Vec::new(); requested_threads];
-            for (chunk_idx, item) in indexed.into_iter().enumerate() {
-                let target = chunk_idx % requested_threads;
-                chunks[target].push(item);
+            let legacy_ids = indexed
+                .iter()
+                .map(|(_, (id, _, _))| id.as_str())
+                .collect::<Vec<_>>();
+            let ordinals =
+                resolve_legacy_ordinals(&filename, &legacy_ids, async_mode)?;
+            let mut ordinal_requests = Vec::new();
+            let mut output_indices = Vec::new();
+            for ((output_index, (_, start, end)), ordinal) in
+                indexed.into_iter().zip(ordinals)
+            {
+                let Some(ordinal) = ordinal else {
+                    continue;
+                };
+                output_indices.push(output_index);
+                ordinal_requests.push(OrdinalSequenceSliceRequest {
+                    ordinal,
+                    start,
+                    end,
+                });
             }
-
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
-                let filename = filename.clone();
-                handles.push(std::thread::spawn(move || {
-                    sfasta_id_slice_worker(filename, chunk, async_mode)
-                }));
-            }
-
-            let mut ordered = Vec::new();
-            for handle in handles {
-                let mut batch = handle
-                    .join()
-                    .map_err(|_| "slice worker panicked".to_string())?
-                    .map_err(|why| why.to_string())?;
-                ordered.append(&mut batch);
-            }
-
-            ordered
+            let windows = Self::get_sequence_slices_by_ordinals_parallel(
+                &filename,
+                &ordinal_requests,
+                requested_threads,
+            )?;
+            output_indices.into_iter().zip(windows).collect()
         };
 
         let mut output = vec![None; requests.len()];
         for (idx, seq) in all_results {
-            output[idx] = seq;
+            if seq.is_some() || output[idx].is_none() {
+                output[idx] = seq;
+            }
         }
 
         Ok(output)
@@ -3844,44 +5693,46 @@ impl<'sfa> SfastaParser<'sfa>
             return Ok(Vec::new());
         }
 
-        let requested_threads = if threads == 0 { 1 } else { threads };
-        let filename = path.as_ref().to_string_lossy().to_string();
-        let indexed = requests.iter().cloned().enumerate().collect::<Vec<_>>();
-
-        let all_results = if requested_threads == 1 {
-            sfasta_ordinal_kmer_group_worker(filename, indexed)?
-        } else {
-            let mut chunks = vec![Vec::new(); requested_threads];
-            for (chunk_idx, item) in indexed.into_iter().enumerate() {
-                let target = chunk_idx % requested_threads;
-                chunks[target].push(item);
+        let window_count =
+            requests.iter().map(|request| request.starts.len()).sum();
+        let mut windows = Vec::with_capacity(window_count);
+        let mut mappings = Vec::with_capacity(requests.len());
+        for request in requests {
+            let mut request_mappings = Vec::with_capacity(request.starts.len());
+            for &start in &request.starts {
+                let Some(end) = start.checked_add(request.k) else {
+                    request_mappings.push(None);
+                    continue;
+                };
+                request_mappings.push(Some(windows.len()));
+                windows.push(OrdinalSequenceSliceRequest {
+                    ordinal: request.ordinal,
+                    start,
+                    end,
+                });
             }
-
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
-                let filename = filename.clone();
-                handles.push(std::thread::spawn(move || {
-                    sfasta_ordinal_kmer_group_worker(filename, chunk)
-                }));
-            }
-
-            let mut ordered = Vec::new();
-            for handle in handles {
-                let mut batch = handle
-                    .join()
-                    .map_err(|_| "kmer worker panicked".to_string())?
-                    .map_err(|why| why.to_string())?;
-                ordered.append(&mut batch);
-            }
-
-            ordered
-        };
-
-        let mut output = vec![Vec::new(); requests.len()];
-        for (idx, seqs) in all_results {
-            output[idx] = seqs;
+            mappings.push(request_mappings);
         }
 
+        let mut decoded = Self::get_sequence_slices_by_ordinals_parallel(
+            path, &windows, threads,
+        )?;
+        let mut output = Vec::with_capacity(requests.len());
+        for (request, request_mappings) in requests.iter().zip(mappings) {
+            let mut kmers = Vec::with_capacity(request.starts.len());
+            for maybe_window_idx in request_mappings {
+                let Some(window_idx) = maybe_window_idx else {
+                    kmers.push(None);
+                    continue;
+                };
+                kmers.push(
+                    decoded[window_idx]
+                        .take()
+                        .filter(|bytes| bytes.len() == request.k as usize),
+                );
+            }
+            output.push(kmers);
+        }
         Ok(output)
     }
 
@@ -3899,13 +5750,25 @@ impl<'sfa> SfastaParser<'sfa>
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
+            let output = Self::get_sequence_by_ids_parallel(
+                path, &unique, threads, async_mode,
+            )?;
+            return Ok(scatter_cloned_results(&output, &scatter));
+        }
 
-        let requested_threads = if threads == 0 || ids.len() < 512 {
-            1
-        } else {
-            threads
-        };
+        let requested_threads =
+            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
+                1
+            } else {
+                threads.min(ids.len())
+            };
         let filename = path.as_ref().to_string_lossy().to_string();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
+        {
+            return session
+                .get_sequence_by_ids_parallel(ids, requested_threads);
+        }
 
         let queries = ids
             .iter()
@@ -3916,35 +5779,53 @@ impl<'sfa> SfastaParser<'sfa>
         let all_results = if requested_threads == 1 {
             sfasta_id_worker_lookup(filename, queries, async_mode)?
         } else {
-            let chunks = if !async_mode {
+            if let Some(plan) =
                 record_group_id_chunks(&filename, &queries, requested_threads)?
-                    .unwrap_or_else(|| {
-                        let chunk_len =
-                            queries.len().div_ceil(requested_threads);
-                        queries
-                            .chunks(chunk_len.max(1))
-                            .map(|chunk| chunk.to_vec())
-                            .collect()
-                    })
+            {
+                let RecordGroupChunkPlan { store, chunks } = plan;
+                let chunks = chunks
+                    .into_iter()
+                    .filter(|chunk| !chunk.is_empty())
+                    .collect::<Vec<_>>();
+                let candidate_results = if chunks.is_empty() {
+                    Vec::new()
+                } else if chunks.len() == 1 {
+                    sfasta_record_group_candidate_worker(
+                        filename,
+                        store.fresh_worker(),
+                        chunks.into_iter().next().unwrap(),
+                    )?
+                } else {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        let filename = filename.clone();
+                        let worker_store = store.fresh_worker();
+                        handles.push(std::thread::spawn(move || {
+                            sfasta_record_group_candidate_worker(
+                                filename,
+                                worker_store,
+                                chunk,
+                            )
+                        }));
+                    }
+
+                    let mut ordered = Vec::new();
+                    for handle in handles {
+                        let mut batch = handle
+                            .join()
+                            .map_err(|_| "faidx worker panicked".to_string())?
+                            .map_err(|why| why.to_string())?;
+                        ordered.append(&mut batch);
+                    }
+                    ordered
+                };
+                merge_exact_candidate_results(candidate_results)
             } else {
                 let chunk_len = queries.len().div_ceil(requested_threads);
-                queries
+                let chunks = queries
                     .chunks(chunk_len.max(1))
                     .map(|chunk| chunk.to_vec())
-                    .collect()
-            };
-
-            let chunks = chunks
-                .into_iter()
-                .filter(|chunk| !chunk.is_empty())
-                .collect::<Vec<_>>();
-            if chunks.len() == 1 {
-                sfasta_id_worker_lookup(
-                    filename,
-                    chunks.into_iter().next().unwrap(),
-                    async_mode,
-                )?
-            } else {
+                    .collect::<Vec<_>>();
                 let mut handles = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
                     let filename = filename.clone();
@@ -3968,7 +5849,9 @@ impl<'sfa> SfastaParser<'sfa>
 
         let mut output = vec![None; ids.len()];
         for (idx, seq) in all_results {
-            output[idx] = seq;
+            if seq.is_some() || output[idx].is_none() {
+                output[idx] = seq;
+            }
         }
 
         Ok(output)
@@ -3989,13 +5872,11 @@ fn sfasta_id_worker_lookup(
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &file,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+        &filename,
+    );
 
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
@@ -4060,48 +5941,249 @@ fn sfasta_id_worker_lookup(
         .collect())
 }
 
+fn merge_exact_candidate_results<T>(
+    mut candidates: Vec<(usize, u32, Option<T>)>,
+) -> Vec<(usize, Option<T>)>
+{
+    candidates.sort_unstable_by_key(|(output_index, ordinal, _)| {
+        (*output_index, *ordinal)
+    });
+    let mut out = Vec::new();
+    let mut last_resolved = None;
+    for (output_index, _, value) in candidates {
+        if value.is_some() && last_resolved != Some(output_index) {
+            out.push((output_index, value));
+            last_resolved = Some(output_index);
+        }
+    }
+    out
+}
+
+fn record_group_candidate_worker<R>(
+    mut input: R,
+    mut store: RecordGroupStore,
+    queries: Vec<RecordGroupCandidateQuery>,
+) -> IndexedCandidateSequenceResult
+where
+    R: Read + Seek,
+{
+    let requests = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query.ordinal))
+        .collect::<Vec<_>>();
+    let sequences = store
+        .sequences_by_id_candidates(&mut input, &requests)
+        .map_err(|why| why.to_string())?;
+    drop(requests);
+    Ok(queries
+        .into_iter()
+        .zip(sequences)
+        .map(|(query, sequence)| (query.output_index, query.ordinal, sequence))
+        .collect())
+}
+
+fn record_group_byte_candidate_worker<R>(
+    mut input: R,
+    mut store: RecordGroupStore,
+    queries: Vec<RecordGroupCandidateQuery>,
+) -> IndexedCandidateBytesResult
+where
+    R: Read + Seek,
+{
+    let requests = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query.ordinal))
+        .collect::<Vec<_>>();
+    let sequences = store
+        .sequence_bytes_by_id_candidates(&mut input, &requests)
+        .map_err(|why| why.to_string())?;
+    drop(requests);
+    Ok(queries
+        .into_iter()
+        .zip(sequences)
+        .map(|(query, sequence)| (query.output_index, query.ordinal, sequence))
+        .collect())
+}
+
+fn record_group_slice_candidate_worker<R>(
+    mut input: R,
+    mut store: RecordGroupStore,
+    queries: Vec<RecordGroupSliceCandidateQuery>,
+) -> IndexedCandidateBytesResult
+where
+    R: Read + Seek,
+{
+    let requests = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query.ordinal, query.start, query.end))
+        .collect::<Vec<_>>();
+    let sequences = store
+        .sequence_windows_by_id_candidates(&mut input, &requests)
+        .map_err(|why| why.to_string())?;
+    drop(requests);
+    Ok(queries
+        .into_iter()
+        .zip(sequences)
+        .map(|(query, sequence)| (query.output_index, query.ordinal, sequence))
+        .collect())
+}
+
+fn record_group_ordinal_slice_worker<R>(
+    mut input: R,
+    mut store: RecordGroupStore,
+    mut requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
+) -> IndexedBytesResult
+where
+    R: Read + Seek,
+{
+    requests.sort_by_key(|(idx, request)| {
+        (request.ordinal, request.start, request.end, *idx)
+    });
+    let request_values = requests
+        .iter()
+        .map(|(_, request)| (request.ordinal, request.start, request.end))
+        .collect::<Vec<_>>();
+    let sequences = store
+        .sequence_windows_by_ordinals(&mut input, &request_values)
+        .map_err(|why| why.to_string())?;
+    Ok(requests
+        .into_iter()
+        .zip(sequences)
+        .map(|((idx, _), sequence)| (idx, sequence))
+        .collect())
+}
+
+fn sfasta_record_group_candidate_worker(
+    filename: String,
+    store: RecordGroupStore,
+    queries: Vec<RecordGroupCandidateQuery>,
+) -> IndexedCandidateSequenceResult
+{
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let file = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    advise_file(
+        &file,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        &filename,
+    );
+
+    record_group_candidate_worker(std::io::BufReader::new(file), store, queries)
+}
+
+fn sfasta_record_group_byte_candidate_worker(
+    filename: String,
+    store: RecordGroupStore,
+    queries: Vec<RecordGroupCandidateQuery>,
+) -> IndexedCandidateBytesResult
+{
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let file = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    advise_file(
+        &file,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        &filename,
+    );
+
+    record_group_byte_candidate_worker(
+        std::io::BufReader::new(file),
+        store,
+        queries,
+    )
+}
+
+fn sfasta_record_group_slice_candidate_worker(
+    filename: String,
+    store: RecordGroupStore,
+    queries: Vec<RecordGroupSliceCandidateQuery>,
+) -> IndexedCandidateBytesResult
+{
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let file = std::fs::File::open(&filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    advise_file(
+        &file,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        &filename,
+    );
+
+    record_group_slice_candidate_worker(
+        std::io::BufReader::new(file),
+        store,
+        queries,
+    )
+}
+
 fn record_group_id_chunks(
     filename: &str,
     queries: &[(usize, String)],
     threads: usize,
-) -> Result<Option<Vec<Vec<(usize, String)>>>, String>
+) -> Result<Option<RecordGroupChunkPlan>, String>
 {
     let file = std::fs::File::open(filename)
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
     let mut sfasta =
         SfastaParser::open_from_buffer(std::io::BufReader::new(file))?;
-    if sfasta.record_groups.is_none() {
+    let Some(mut store) = sfasta.record_groups.take() else {
         return Ok(None);
-    }
-    if queries.len() < 512 {
-        return Ok(Some(vec![queries.to_vec()]));
-    }
+    };
+    let chunks = {
+        let mut buf = sfasta.buf.as_ref().unwrap().write().unwrap();
+        plan_record_group_id_chunks(&mut store, &mut *buf, queries, threads)?
+    };
 
+    Ok(Some(RecordGroupChunkPlan { store, chunks }))
+}
+
+fn plan_record_group_id_chunks<R>(
+    store: &mut RecordGroupStore,
+    input: &mut R,
+    queries: &[(usize, String)],
+    threads: usize,
+) -> Result<Vec<Vec<RecordGroupCandidateQuery>>, String>
+where
+    R: Read + Seek,
+{
     let strings = queries
         .iter()
         .map(|(_, id)| id.as_str())
         .collect::<Vec<_>>();
-    let hits = {
-        let mut buf = sfasta.buf.as_ref().unwrap().write().unwrap();
-        sfasta
-            .record_groups
-            .as_mut()
-            .unwrap()
-            .lookup_query_hits_by_group(&mut *buf, &strings)
-            .map_err(|why| why.to_string())?
-    };
+    let hits = store
+        .lookup_query_hits_by_group(input, &strings)
+        .map_err(|why| why.to_string())?;
 
-    let mut by_group: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    let mut by_group: HashMap<usize, Vec<RecordGroupCandidateQuery>> =
+        HashMap::new();
     for RecordGroupQueryHit {
         query_index,
         group_index,
+        ordinal,
     } in hits
     {
         let (original_index, id) = &queries[query_index];
-        by_group
-            .entry(group_index)
-            .or_default()
-            .push((*original_index, id.clone()));
+        by_group.entry(group_index).or_default().push(
+            RecordGroupCandidateQuery {
+                output_index: *original_index,
+                id: id.clone(),
+                ordinal,
+            },
+        );
     }
 
     let mut groups = by_group.into_values().collect::<Vec<_>>();
@@ -4120,7 +6202,7 @@ fn record_group_id_chunks(
         chunks[target].append(&mut group);
     }
 
-    Ok(Some(chunks))
+    Ok(chunks)
 }
 
 fn sfasta_id_worker_lookup_bytes(
@@ -4137,13 +6219,11 @@ fn sfasta_id_worker_lookup_bytes(
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &file,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+        &filename,
+    );
 
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
@@ -4221,13 +6301,11 @@ fn sfasta_ordinal_slice_worker(
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &file,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+        &filename,
+    );
 
     let in_buf = std::io::BufReader::new(file);
     let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
@@ -4285,24 +6363,57 @@ fn sample_windows_from_eligible_lengths(
     seed: u64,
 ) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
 {
-    if eligible.is_empty() || count == 0 {
+    sample_windows_from_eligible_count(
+        eligible.len(),
+        |index| eligible.get(index).map(|entry| (entry.ordinal, entry.len)),
+        count,
+        window_len,
+        seed,
+    )
+}
+
+fn sample_windows_from_compact_eligible_lengths(
+    eligible: &CompactOrdinalLengths,
+    count: usize,
+    window_len: u32,
+    seed: u64,
+) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
+{
+    sample_windows_from_eligible_count(
+        eligible.len(),
+        |index| eligible.get(index),
+        count,
+        window_len,
+        seed,
+    )
+}
+
+fn sample_windows_from_eligible_count(
+    eligible_len: usize,
+    mut get: impl FnMut(usize) -> Option<(u32, u32)>,
+    count: usize,
+    window_len: u32,
+    seed: u64,
+) -> Result<Vec<OrdinalSequenceSliceRequest>, &'static str>
+{
+    if eligible_len == 0 || count == 0 {
         return Ok(Vec::new());
     }
 
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let entry = eligible
-            .choose(&mut rng)
-            .ok_or("no eligible ordinals available")?;
-        let max_start = entry.len.saturating_sub(window_len);
+        let eligible_index = rng.random_range(..eligible_len);
+        let (ordinal, len) =
+            get(eligible_index).ok_or("no eligible ordinals available")?;
+        let max_start = len.saturating_sub(window_len);
         let start = if max_start == 0 {
             0
         } else {
             rng.random_range(0..=max_start)
         };
         out.push(OrdinalSequenceSliceRequest {
-            ordinal: entry.ordinal,
+            ordinal,
             start,
             end: start.saturating_add(window_len),
         });
@@ -4311,36 +6422,218 @@ fn sample_windows_from_eligible_lengths(
 }
 
 fn partition_ordinal_slice_requests(
-    requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
+    mut requests: Vec<(usize, OrdinalSequenceSliceRequest)>,
     threads: usize,
 ) -> Vec<Vec<(usize, OrdinalSequenceSliceRequest)>>
 {
-    let mut groups: HashMap<u32, Vec<(usize, OrdinalSequenceSliceRequest)>> =
-        HashMap::new();
-    for (idx, request) in requests {
-        groups
-            .entry(request.ordinal)
-            .or_default()
-            .push((idx, request));
+    if requests.is_empty() {
+        return vec![Vec::new(); threads.max(1)];
     }
 
-    let mut grouped = groups.into_values().collect::<Vec<_>>();
-    grouped.sort_by_key(|group| Reverse(group.len()));
+    requests.sort_unstable_by_key(|(idx, request)| {
+        (request.ordinal, request.start, request.end, *idx)
+    });
+    let thread_count = threads.max(1).min(requests.len());
+    let target_len = requests.len().div_ceil(thread_count);
+    let mut units = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < requests.len() {
+        let ordinal = requests[cursor].1.ordinal;
+        let group_end = requests[cursor..]
+            .partition_point(|(_, request)| request.ordinal == ordinal)
+            + cursor;
+        let group_len = group_end - cursor;
+        let min_start = requests[cursor].1.start;
+        let max_end = requests[cursor..group_end]
+            .iter()
+            .map(|(_, request)| request.end)
+            .max()
+            .unwrap_or(min_start);
+        let split_group = group_len > target_len
+            && max_end.saturating_sub(min_start)
+                >= PARALLEL_SLICE_SHARD_MIN_SPAN;
 
-    let mut chunks = vec![Vec::new(); threads];
-    let mut loads = vec![0usize; threads];
-    for mut group in grouped {
+        if split_group {
+            for shard in requests[cursor..group_end].chunks(target_len) {
+                units.push(shard.to_vec());
+            }
+        } else {
+            units.push(requests[cursor..group_end].to_vec());
+        }
+        cursor = group_end;
+    }
+
+    let mut chunks = vec![Vec::new(); thread_count];
+    let mut target = 0usize;
+    for mut unit in units {
+        if target + 1 < thread_count
+            && !chunks[target].is_empty()
+            && chunks[target].len().saturating_add(unit.len()) > target_len
+        {
+            target += 1;
+        }
+        chunks[target].append(&mut unit);
+    }
+    chunks
+}
+
+fn rebalance_record_group_slice_chunks(
+    chunks: Vec<Vec<RecordGroupSliceCandidateQuery>>,
+    threads: usize,
+) -> Vec<Vec<RecordGroupSliceCandidateQuery>>
+{
+    let total = chunks.iter().map(Vec::len).sum::<usize>();
+    if total == 0 {
+        return Vec::new();
+    }
+    let thread_count = threads.max(1).min(total);
+    let target_len = total.div_ceil(thread_count);
+    let mut output = vec![Vec::new(); thread_count];
+    let mut split_units = Vec::new();
+
+    for (source_idx, chunk) in chunks.into_iter().enumerate() {
+        let mut by_ordinal: HashMap<u32, Vec<RecordGroupSliceCandidateQuery>> =
+            HashMap::new();
+        for query in chunk {
+            by_ordinal.entry(query.ordinal).or_default().push(query);
+        }
+
+        for mut group in by_ordinal.into_values() {
+            group.sort_unstable_by_key(|query| {
+                (query.start, query.end, query.output_index)
+            });
+            let min_start = group.first().map(|query| query.start).unwrap_or(0);
+            let max_end = group
+                .iter()
+                .map(|query| query.end.max(query.start))
+                .max()
+                .unwrap_or(min_start);
+            let split_group = group.len() > target_len
+                && max_end.saturating_sub(min_start)
+                    >= PARALLEL_SLICE_SHARD_MIN_SPAN;
+            if split_group {
+                while group.len() > target_len {
+                    let tail = group.split_off(target_len);
+                    split_units.push(group);
+                    group = tail;
+                }
+                if !group.is_empty() {
+                    split_units.push(group);
+                }
+            } else {
+                output[source_idx % thread_count].append(&mut group);
+            }
+        }
+    }
+
+    split_units.sort_unstable_by_key(|unit| Reverse(unit.len()));
+    let mut loads = output.iter().map(Vec::len).collect::<Vec<_>>();
+    for mut unit in split_units {
         let target = loads
             .iter()
             .enumerate()
             .min_by_key(|(_, load)| **load)
             .map(|(idx, _)| idx)
             .unwrap_or(0);
-        loads[target] += group.len();
-        chunks[target].append(&mut group);
+        loads[target] = loads[target].saturating_add(unit.len());
+        output[target].append(&mut unit);
     }
 
-    chunks
+    output.retain(|chunk| !chunk.is_empty());
+    output
+}
+
+fn resolve_legacy_ordinals(
+    filename: &str,
+    ids: &[&str],
+    async_mode: bool,
+) -> Result<Vec<Option<u32>>, String>
+{
+    let mut unique_ids = Vec::<&str>::new();
+    let mut unique_by_id = HashMap::<&str, usize>::new();
+    let mut request_mappings = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let unique_index = if let Some(&unique_index) = unique_by_id.get(id) {
+            unique_index
+        } else {
+            let unique_index = unique_ids.len();
+            unique_ids.push(id);
+            unique_by_id.insert(id, unique_index);
+            unique_index
+        };
+        request_mappings.push(unique_index);
+    }
+
+    let file = std::fs::File::open(filename)
+        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
+
+    #[cfg(unix)]
+    advise_file(
+        &file,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
+        filename,
+    );
+
+    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
+        format!("Unable to duplicate file descriptor for {filename}: {why}")
+    })?);
+    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
+    if sfasta.record_groups.is_some() {
+        return Err(
+            "legacy ID coordinator opened a record-group file".to_string()
+        );
+    }
+    let unique_ordinals = if async_mode {
+        let page_map = sfasta.id_index_pages().ok_or_else(|| {
+            "ID index pages unavailable for async mode".to_string()
+        })?;
+        let mut index_pages = HashMap::with_capacity(page_map.len());
+        page_map.into_iter().for_each(|(page_id, offset, len)| {
+            index_pages.insert(page_id, (offset, len));
+        });
+
+        let mut fetch_page = {
+            let file = file.try_clone().map_err(|why| {
+                format!(
+                    "Unable to duplicate file descriptor for async lookup: {why}"
+                )
+            })?;
+            let file = Arc::new(Mutex::new(file));
+
+            move |page_id| {
+                let file = Arc::clone(&file);
+                let page = index_pages.get(&page_id).copied();
+                async move {
+                    let Some((byte_offset, byte_len)) = page else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Unknown index page",
+                        ));
+                    };
+                    let mut file = file
+                        .lock()
+                        .map_err(|_| io::Error::other("file lock poisoned"))?;
+                    let mut buffer = vec![0u8; byte_len];
+                    file.seek(SeekFrom::Start(byte_offset))?;
+                    file.read_exact(&mut buffer)?;
+                    Ok(buffer)
+                }
+            }
+        };
+        futures::executor::block_on(
+            sfasta.lookup_ordinals_async(&unique_ids, &mut fetch_page),
+        )
+        .map_err(|why| why.to_string())?
+    } else {
+        sfasta
+            .lookup_ordinals(&unique_ids)
+            .map_err(|why| why.to_string())?
+    };
+
+    Ok(request_mappings
+        .into_iter()
+        .map(|unique_index| unique_ordinals[unique_index])
+        .collect())
 }
 
 fn sfasta_id_slice_worker(
@@ -4357,18 +6650,35 @@ fn sfasta_id_slice_worker(
         .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &file,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
+        &filename,
+    );
 
     let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
         format!("Unable to duplicate file descriptor for {filename}: {why}")
     })?);
     let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
+
+    if sfasta.record_groups.is_some() {
+        let slice_requests = requests
+            .iter()
+            .map(|(_, (id, start, end))| SequenceSliceRequest {
+                id: id.as_str(),
+                start: *start,
+                end: *end,
+            })
+            .collect::<Vec<_>>();
+        let sequences = sfasta
+            .get_sequence_slices_by_ids(&slice_requests)
+            .map_err(|why| why.to_string())?;
+        return Ok(requests
+            .into_iter()
+            .zip(sequences)
+            .map(|((idx, _), sequence)| (idx, sequence))
+            .collect());
+    }
 
     let ids = requests
         .iter()
@@ -4424,25 +6734,27 @@ fn sfasta_id_slice_worker(
             .map_err(|why| why.to_string())?
     };
 
-    let mut sequences = Vec::with_capacity(requests.len());
-    for ((_, (_, start, end)), maybe_ordinal) in requests.iter().zip(ordinals) {
-        match maybe_ordinal {
-            Some(ordinal) => {
-                let Some(seqloc) = sfasta
-                    .get_seqloc(ordinal as usize)
-                    .map_err(|why| why.to_string())?
-                else {
-                    sequences.push(None);
-                    continue;
-                };
-                sequences.push(
-                    sfasta
-                        .sequence_slice_bytes_from_seqloc(&seqloc, *start, *end)
-                        .map_err(|why| why.to_string())?,
-                );
-            }
-            None => sequences.push(None),
-        }
+    let mut slice_requests = Vec::new();
+    let mut mappings = Vec::new();
+    for (query_idx, ((_, (_, start, end)), maybe_ordinal)) in
+        requests.iter().zip(ordinals).enumerate()
+    {
+        let Some(ordinal) = maybe_ordinal else {
+            continue;
+        };
+        mappings.push(query_idx);
+        slice_requests.push(OrdinalSequenceSliceRequest {
+            ordinal,
+            start: *start,
+            end: *end,
+        });
+    }
+    let windows = sfasta
+        .get_sequence_slices_by_ordinals(&slice_requests)
+        .map_err(|why| why.to_string())?;
+    let mut sequences = vec![None; requests.len()];
+    for (query_idx, window) in mappings.into_iter().zip(windows) {
+        sequences[query_idx] = window;
     }
 
     Ok(requests
@@ -4450,43 +6762,6 @@ fn sfasta_id_slice_worker(
         .zip(sequences)
         .map(|((idx, _), sequence)| (idx, sequence))
         .collect())
-}
-
-fn sfasta_ordinal_kmer_group_worker(
-    filename: String,
-    requests: Vec<(usize, OrdinalKmerGroupRequest)>,
-) -> IndexedKmerGroupResult
-{
-    if requests.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
-        &file,
-        0,
-        0,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|why| format!("Fadvise failed for {filename}: {why}"))?;
-
-    let in_buf = std::io::BufReader::new(file);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-
-    let mut out = Vec::with_capacity(requests.len());
-    for (idx, request) in requests {
-        let kmers = sfasta
-            .get_kmers_by_ordinals_grouped(std::slice::from_ref(&request))
-            .map_err(|why| why.to_string())?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        out.push((idx, kmers));
-    }
-    Ok(out)
 }
 
 /// Iteration mode for [`Sequences`].
@@ -4616,7 +6891,9 @@ impl<'sfa> Iterator for Sequences<'sfa>
 
     fn next(&mut self) -> Option<Self::Item>
     {
-        if self.sfasta.index.is_none() || self.cur_idx >= self.sfasta.len() {
+        if (self.sfasta.index.is_none() && self.sfasta.record_groups.is_none())
+            || self.cur_idx >= self.sfasta.len()
+        {
             return None;
         }
 
@@ -4637,6 +6914,30 @@ impl<'sfa> Iterator for Sequences<'sfa>
             let idx = self.remaining_index.as_mut().unwrap().pop()?;
 
             self.cur_idx = idx;
+        }
+
+        if self.sfasta.record_groups.is_some() {
+            let idx = self.cur_idx;
+            if self.mode == SeqMode::Linear {
+                self.cur_idx += 1;
+            }
+
+            let mut buf =
+                &mut *self.sfasta.buf.as_ref().unwrap().write().unwrap();
+            return self
+                .sfasta
+                .record_groups
+                .as_mut()
+                .unwrap()
+                .sequence_by_ordinal_projected(
+                    &mut buf,
+                    idx as u32,
+                    self.with_ids,
+                    self.with_header,
+                    self.with_sequences,
+                    self.with_scores,
+                )
+                .expect("Unable to fetch record-group sequence");
         }
 
         // NOTE: currently advancing by index for linear/ordered modes.
@@ -4660,7 +6961,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
 
         let header = seqloc.get_headers();
 
-        let header = if !header.is_empty() {
+        let header = if self.with_header && !header.is_empty() {
             Some(
                 self.sfasta
                     .get_header(header)
@@ -4674,7 +6975,7 @@ impl<'sfa> Iterator for Sequences<'sfa>
         let sequences = seqloc.sequence_locs(self.sfasta.get_block_size());
         let maskingloc = seqloc.get_masking();
 
-        let sequence = if !sequences.is_empty() {
+        let sequence = if self.with_sequences && !sequences.is_empty() {
             Some(
                 self.sfasta
                     .get_sequence(&sequences, maskingloc)
@@ -4809,7 +7110,11 @@ where
 mod tests
 {
     use super::*;
-    use crate::conversion::Converter;
+    use crate::{
+        conversion::Converter,
+        index::compression::CompressionTransform,
+        record_group::{RecordGroupRecord, RecordGroupWriter},
+    };
     use futures::executor::block_on;
     use std::{
         env, fs,
@@ -4829,6 +7134,893 @@ mod tests
             .join(format!("{prefix}-{now}-{}.sfasta", std::process::id()));
         fs::write(&path, bytes).expect("Unable to persist temporary sfasta");
         path
+    }
+
+    fn build_session_fastq_fixture(
+        id_prefix: &str,
+        count: usize,
+        seed: usize,
+    ) -> (Vec<u8>, Vec<String>)
+    {
+        let alphabet = b"ACGTNRY";
+        let mut source = Vec::new();
+        let mut ids = Vec::with_capacity(count);
+        for ordinal in 0..count {
+            let id = format!("{id_prefix}-{ordinal:03}");
+            let sequence_len = 80 + (ordinal * 7 + seed) % 41;
+            let sequence = (0..sequence_len)
+                .map(|position| {
+                    alphabet[(position * 3 + ordinal + seed) % alphabet.len()]
+                })
+                .collect::<Vec<_>>();
+            let quality = (0..sequence_len)
+                .map(|position| b'!' + ((position + ordinal + seed) % 40) as u8)
+                .collect::<Vec<_>>();
+            source.push(b'@');
+            source.extend_from_slice(id.as_bytes());
+            source.extend_from_slice(b" synthetic fixture\n");
+            source.extend_from_slice(&sequence);
+            source.extend_from_slice(b"\n+\n");
+            source.extend_from_slice(&quality);
+            source.push(b'\n');
+            ids.push(id);
+        }
+
+        let mut profile = CompressionProfile::preset_default();
+        profile.record_groups.group_target_bytes = 512;
+        profile.record_groups.sequence_chunk_bytes = 31;
+        profile.record_groups.quality_chunk_bytes = 29;
+        profile.record_groups.random_access_layout =
+            RecordGroupRandomAccessLayout::ByteChunks;
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_index()
+            .with_compression_profile(profile);
+        let encoded = converter
+            .convert(
+                &mut BufReader::new(Cursor::new(source)),
+                Box::new(Cursor::new(Vec::new())),
+            )
+            .into_inner();
+        (encoded, ids)
+    }
+
+    #[test]
+    fn read_session_backends_match_repeated_random_access_batches()
+    {
+        let (encoded, ids) = build_session_fastq_fixture("session", 96, 11);
+        let path = persist_temp_sfasta(&encoded, "sfasta-read-session-parity");
+
+        // A coprime stride produces a deliberately non-physical request
+        // order.
+        let mut queries = (0..ids.len())
+            .map(|index| ids[(index * 37) % ids.len()].clone())
+            .collect::<Vec<_>>();
+        queries.insert(7, "missing-session-record".to_string());
+        queries.insert(29, ids[17].clone());
+        queries.push(ids[17].clone());
+        queries.push("missing-session-record".to_string());
+        assert!(queries.len() >= PARALLEL_ID_MIN_BATCH);
+        let borrowed_ids =
+            queries.iter().map(String::as_str).collect::<Vec<_>>();
+        let id_slices = queries
+            .iter()
+            .enumerate()
+            .map(|(index, id)| SequenceSliceRequest {
+                id,
+                start: (index % 23) as u32,
+                end: (index % 23 + 43) as u32,
+            })
+            .collect::<Vec<_>>();
+        let mut ordinal_slices = (0..96u32)
+            .rev()
+            .map(|ordinal| OrdinalSequenceSliceRequest {
+                ordinal,
+                start: ordinal % 19,
+                end: ordinal % 19 + 47,
+            })
+            .collect::<Vec<_>>();
+        ordinal_slices.push(OrdinalSequenceSliceRequest {
+            ordinal: 17,
+            start: 9,
+            end: 42,
+        });
+        ordinal_slices.push(OrdinalSequenceSliceRequest {
+            ordinal: u32::MAX,
+            start: 0,
+            end: 12,
+        });
+
+        let mut baseline =
+            SfastaParser::open_from_buffer(Cursor::new(encoded.clone()))
+                .expect("open session baseline");
+        let expected_bytes = baseline
+            .get_sequence_bytes_by_ids(&borrowed_ids)
+            .expect("baseline ID bytes");
+        let expected_sequences = baseline
+            .get_sequence_by_ids(&borrowed_ids)
+            .expect("baseline full records");
+        let expected_id_slices = baseline
+            .get_sequence_slices_by_ids(&id_slices)
+            .expect("baseline ID windows");
+        let expected_ordinal_slices = baseline
+            .get_sequence_slices_by_ordinals(&ordinal_slices)
+            .expect("baseline ordinal windows");
+
+        let shared_pread = PreadReader::open(&path).expect("shared pread");
+        assert!(
+            SfastaReadSession::try_from_pread_reader(shared_pread.clone())
+                .expect("detect record groups through pread")
+                .is_some()
+        );
+        let parsed_pread = SfastaParser::open_from_buffer(shared_pread.clone())
+            .expect("parse shared pread once");
+        let shared_pread_session =
+            SfastaReadSession::try_from_pread_reader_and_sfasta(
+                shared_pread.clone(),
+                &parsed_pread,
+            )
+            .expect("build zero-I/O pread session");
+        assert!(
+            parsed_pread
+                .record_groups
+                .as_ref()
+                .unwrap()
+                .shares_static_metadata_with(
+                    &shared_pread_session.coordinator,
+                )
+        );
+        let shared_mmap = MmapReader::open(&path).expect("shared mmap");
+        assert!(
+            SfastaReadSession::try_from_mmap_reader(shared_mmap.clone())
+                .expect("detect record groups through mmap")
+                .is_some()
+        );
+        let parsed_mmap = SfastaParser::open_from_buffer(shared_mmap.clone())
+            .expect("parse shared mmap once");
+        let shared_mmap_session =
+            SfastaReadSession::try_from_mmap_reader_and_sfasta(
+                shared_mmap.clone(),
+                &parsed_mmap,
+            )
+            .expect("build zero-I/O mmap session");
+        assert!(
+            parsed_mmap
+                .record_groups
+                .as_ref()
+                .unwrap()
+                .shares_static_metadata_with(&shared_mmap_session.coordinator,)
+        );
+
+        let mut sessions = vec![
+            ("pread-shared-metadata", shared_pread_session),
+            ("mmap-shared-metadata", shared_mmap_session),
+            (
+                "pread",
+                SfastaReadSession::open_pread(&path).expect("pread session"),
+            ),
+            (
+                "mmap",
+                SfastaReadSession::open_mmap(&path).expect("mmap session"),
+            ),
+            (
+                "mmap-random",
+                SfastaReadSession::open_mmap_random(&path)
+                    .expect("random mmap session"),
+            ),
+        ];
+        for (backend, session) in &mut sessions {
+            assert_eq!(session.len(), ids.len(), "{backend} length");
+            assert!(!session.is_empty(), "{backend} unexpectedly empty");
+            assert!(session.has_quality_scores(), "{backend} qualities");
+            assert!(
+                session.fresh_worker_shares_metadata(),
+                "{backend} worker metadata Arc"
+            );
+            session.set_decoded_lane_cache_max_bytes(12_345);
+            assert_eq!(
+                session.decoded_lane_cache_max_bytes(),
+                12_345,
+                "{backend} cache limit"
+            );
+
+            for pass in 0..2 {
+                assert_eq!(
+                    session
+                        .get_sequence_bytes_by_ids_parallel(&queries, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ID bytes pass {pass}: {why}"
+                        )),
+                    expected_bytes,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_by_ids_parallel(&queries, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} records pass {pass}: {why}"
+                        )),
+                    expected_sequences,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_slices_by_ids_parallel(&id_slices, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ID windows pass {pass}: {why}"
+                        )),
+                    expected_id_slices,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_slices_by_ordinals_parallel(
+                            &ordinal_slices,
+                            4,
+                        )
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ordinal windows pass {pass}: {why}"
+                        )),
+                    expected_ordinal_slices,
+                );
+            }
+        }
+
+        drop(sessions);
+        drop(shared_mmap);
+        drop(shared_pread);
+        fs::remove_file(path).expect("remove session parity fixture");
+    }
+
+    #[test]
+    fn read_session_bounds_duplicate_archive_id_candidate_amplification()
+    {
+        const UNIQUE_IDS: usize = PARALLEL_ID_MIN_BATCH;
+        const COPIES_PER_ID: usize =
+            PARALLEL_ID_CANDIDATE_AMPLIFICATION_LIMIT + 2;
+        let mut source = Vec::new();
+        let ids = (0..UNIQUE_IDS)
+            .map(|index| format!("duplicate-{index:03}"))
+            .collect::<Vec<_>>();
+        for copy in 0..COPIES_PER_ID {
+            for (index, id) in ids.iter().enumerate() {
+                let sequence = (0..96)
+                    .map(|position| b"ACGT"[(position + index + copy) % 4])
+                    .collect::<Vec<_>>();
+                source.push(b'>');
+                source.extend_from_slice(id.as_bytes());
+                source.extend_from_slice(b" duplicate archive ID\n");
+                source.extend_from_slice(&sequence);
+                source.push(b'\n');
+            }
+        }
+
+        let mut profile = CompressionProfile::preset_default();
+        profile.record_groups.group_target_bytes = 512;
+        profile.record_groups.sequence_chunk_bytes = 64;
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_index()
+            .with_compression_profile(profile);
+        let encoded = converter
+            .convert(
+                &mut BufReader::new(Cursor::new(source)),
+                Box::new(Cursor::new(Vec::new())),
+            )
+            .into_inner();
+        let path = persist_temp_sfasta(
+            &encoded,
+            "sfasta-session-duplicate-archive-ids",
+        );
+        let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut baseline = SfastaParser::open_from_buffer(Cursor::new(encoded))
+            .expect("open duplicate-ID baseline");
+        let expected = baseline
+            .get_sequence_by_ids(&borrowed)
+            .expect("read duplicate-ID baseline");
+        let slice_requests = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| SequenceSliceRequest {
+                id,
+                start: (index % 11) as u32,
+                end: (index % 11 + 37) as u32,
+            })
+            .collect::<Vec<_>>();
+        let expected_slices = baseline
+            .get_sequence_slices_by_ids(&slice_requests)
+            .expect("read duplicate-ID baseline slices");
+
+        let mut session =
+            SfastaReadSession::open_pread(&path).expect("open ID session");
+        assert_eq!(
+            session
+                .get_sequence_by_ids_parallel(&ids, 4)
+                .expect("parallel duplicate-ID records"),
+            expected,
+        );
+        assert_eq!(
+            session
+                .get_sequence_slices_by_ids_parallel(&slice_requests, 4)
+                .expect("parallel duplicate-ID slices"),
+            expected_slices,
+        );
+
+        fs::remove_file(path).expect("remove duplicate-ID fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_session_workers_keep_the_open_file_across_path_replacement()
+    {
+        let (old_encoded, old_ids) =
+            build_session_fastq_fixture("old-session", 96, 3);
+        let (new_encoded, new_ids) =
+            build_session_fastq_fixture("new-session", 96, 29);
+        let path = persist_temp_sfasta(
+            &old_encoded,
+            "sfasta-read-session-atomic-replacement",
+        );
+        let replacement = persist_temp_sfasta(
+            &new_encoded,
+            "sfasta-read-session-atomic-replacement-new",
+        );
+
+        let queries = old_ids[..48]
+            .iter()
+            .chain(new_ids[..48].iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(queries.len() >= PARALLEL_ID_MIN_BATCH);
+        let borrowed = queries.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut old_baseline =
+            SfastaParser::open_from_buffer(Cursor::new(old_encoded))
+                .expect("old replacement baseline");
+        let expected_old = old_baseline
+            .get_sequence_bytes_by_ids(&borrowed)
+            .expect("old replacement results");
+        let mut new_baseline =
+            SfastaParser::open_from_buffer(Cursor::new(new_encoded))
+                .expect("new replacement baseline");
+        let expected_new = new_baseline
+            .get_sequence_bytes_by_ids(&borrowed)
+            .expect("new replacement results");
+        assert_ne!(expected_old, expected_new);
+
+        let mut old_sessions = vec![
+            (
+                "pread",
+                SfastaReadSession::open_pread(&path).expect("old pread"),
+            ),
+            (
+                "mmap",
+                SfastaReadSession::open_mmap(&path).expect("old mmap"),
+            ),
+            (
+                "mmap-random",
+                SfastaReadSession::open_mmap_random(&path)
+                    .expect("old random mmap"),
+            ),
+        ];
+
+        fs::rename(&replacement, &path)
+            .expect("atomically replace session pathname");
+
+        for (backend, session) in &mut old_sessions {
+            assert_eq!(
+                session
+                    .get_sequence_bytes_by_ids_parallel(&queries, 4)
+                    .unwrap_or_else(|why| panic!(
+                        "old {backend} session after rename: {why}"
+                    )),
+                expected_old,
+            );
+        }
+        let mut new_session =
+            SfastaReadSession::open_pread(&path).expect("replacement pread");
+        assert_eq!(
+            new_session
+                .get_sequence_bytes_by_ids_parallel(&queries, 4)
+                .expect("replacement results"),
+            expected_new,
+        );
+
+        drop(new_session);
+        drop(old_sessions);
+        fs::remove_file(path).expect("remove replacement fixture");
+    }
+
+    #[test]
+    fn inspect_record_group_lane_accounting_reconciles_with_file_size()
+    {
+        let source = b"@read-0 sample=a\nACGTACGTACGT\n+\nIIIIIIIIIIII\n\
+@read-1 sample=b\nAACCGGTTAACCGGT\n+\nJJJJJJJJJJJJJJJ\n\
+@read-2 sample=a\nTGCATGCATG\n+\nHHHHHHHHHH\n\
+@read-3 sample=b\nGATTACAGATTACAGAT\n+\nFFFFFFFFFFFFFFFFF\n";
+        let mut input = BufReader::new(Cursor::new(source));
+        let mut profile = CompressionProfile::preset_default();
+        profile.record_groups.group_target_bytes = 55;
+        profile.record_groups.sequence_chunk_bytes = 4;
+        profile.record_groups.quality_chunk_bytes = 4;
+        profile.record_groups.random_access_layout =
+            RecordGroupRandomAccessLayout::ByteChunks;
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_index()
+            .with_compression_profile(profile);
+        let encoded = converter
+            .convert(&mut input, Box::new(Cursor::new(Vec::new())))
+            .into_inner();
+        let path = persist_temp_sfasta(
+            &encoded,
+            "sfasta-record-group-size-accounting",
+        );
+        let stats = inspect_sfasta_file(&path).expect("inspect synthetic file");
+        let exact_stats = inspect_sfasta_file_exact(&path)
+            .expect("exactly inspect synthetic file");
+        let _ = fs::remove_file(&path);
+        let store = stats
+            .record_groups
+            .as_ref()
+            .expect("record-group accounting");
+        let exact_store = exact_stats
+            .record_groups
+            .as_ref()
+            .expect("exact record-group accounting");
+        assert_eq!(store.accounted_bytes, exact_store.accounted_bytes);
+        assert_eq!(store.group_payload_bytes, exact_store.group_payload_bytes);
+        assert_eq!(
+            store.sequence_payload_bytes,
+            exact_store.sequence_payload_bytes
+        );
+        assert_eq!(store.hash_entry_bytes, exact_store.hash_entry_bytes);
+
+        let payload_components = [
+            store.group_header_bytes,
+            store.ids_bytes,
+            store.headers_bytes,
+            store.record_metadata_bytes,
+            store.sequence_metadata_bytes,
+            store.sequence_chunk_metadata_bytes,
+            store.sequence_payload_bytes,
+            store.quality_chunk_metadata_bytes,
+            store.quality_payload_bytes,
+        ]
+        .into_iter()
+        .sum::<u64>();
+        let section_components = [
+            store.section_header_bytes,
+            store.dictionary_bytes,
+            store.group_payload_bytes,
+            store.group_table_bytes,
+            store.hash_header_bytes,
+            store.hash_bucket_bytes,
+            store.hash_entry_bytes,
+            store.accounting_footer_bytes,
+        ]
+        .into_iter()
+        .sum::<u64>();
+
+        assert!(store.groups > 1);
+        assert!(store.sequence_chunk_metadata_bytes > 0);
+        assert!(store.sequence_payload_bytes > 0);
+        assert!(store.quality_chunk_metadata_bytes > 0);
+        assert!(store.quality_payload_bytes > 0);
+        assert!(store.hash_entry_bytes > 0);
+        assert_eq!(payload_components, store.group_payload_bytes);
+        assert_eq!(section_components, store.accounted_bytes);
+        assert_eq!(store.accounted_bytes, store.total_bytes);
+        assert_eq!(store.residual_bytes, 0);
+        assert_eq!(stats.accounted_bytes, stats.file_bytes);
+        assert_eq!(stats.residual_bytes, 0);
+        assert_eq!(stats.file_bytes, encoded.len() as u64);
+    }
+
+    #[test]
+    fn profile_inspection_reads_only_the_fixed_prefix()
+    {
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(b"sfasta");
+        prefix.extend_from_slice(&SFASTA_FORMAT_VERSION.to_le_bytes());
+        prefix.push(CompressionProfileKind::ArchiveDna.to_u8());
+        // A full parser would reject this truncated buffer. Prefix
+        // inspection must not need the directory or record-group table.
+        assert_eq!(
+            SfastaParser::inspect_compression_profile_from_reader(Cursor::new(
+                prefix
+            ),)
+            .unwrap(),
+            CompressionProfileKind::ArchiveDna,
+        );
+    }
+
+    #[test]
+    fn profile_inspection_accepts_explicit_custom_and_rejects_unknown_ids()
+    {
+        let prefix = |profile_id| {
+            let mut prefix = Vec::new();
+            prefix.extend_from_slice(b"sfasta");
+            prefix.extend_from_slice(&SFASTA_FORMAT_VERSION.to_le_bytes());
+            prefix.push(profile_id);
+            prefix
+        };
+
+        assert_eq!(
+            SfastaParser::inspect_compression_profile_from_reader(Cursor::new(
+                prefix(255)
+            ))
+            .unwrap(),
+            CompressionProfileKind::Custom,
+        );
+
+        let error = SfastaParser::inspect_compression_profile_from_reader(
+            Cursor::new(prefix(9)),
+        )
+        .expect_err("unassigned future profile IDs must not decode as custom");
+        assert!(
+            error.contains("Unknown SFASTA compression profile ID: 9"),
+            "unexpected error: {error}"
+        );
+
+        let mut full_sized_unknown = vec![0u8; 128];
+        full_sized_unknown[..15].copy_from_slice(&prefix(9));
+        let error =
+            SfastaParser::open_from_buffer(Cursor::new(full_sized_unknown))
+                .err()
+                .expect("the full parser must reject an unassigned profile ID");
+        assert!(
+            error.contains("Unknown SFASTA compression profile ID: 9"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn explicit_custom_profile_keeps_legacy_block_layout_parseable()
+    {
+        const PROFILE_ID_OFFSET: usize = 6 + std::mem::size_of::<u64>();
+        let mut encoded =
+            include_bytes!("../../test_data/test_sequence_conversion.sfasta")
+                .to_vec();
+        encoded[PROFILE_ID_OFFSET] = CompressionProfileKind::Custom.to_u8();
+
+        let sfasta =
+            SfastaParser::open_from_buffer(Cursor::new(encoded)).unwrap();
+        assert_eq!(sfasta.compression_profile, CompressionProfileKind::Custom);
+        assert!(sfasta.record_groups.is_none());
+        assert!(sfasta.compression_profile.is_supported());
+    }
+
+    #[test]
+    fn profile_inspection_rejects_bad_magic_and_version()
+    {
+        let mut bad_magic = Vec::new();
+        bad_magic.extend_from_slice(b"sfastx");
+        bad_magic.extend_from_slice(&SFASTA_FORMAT_VERSION.to_le_bytes());
+        bad_magic.push(CompressionProfileKind::Default.to_u8());
+        assert!(
+            SfastaParser::inspect_compression_profile_from_reader(Cursor::new(
+                bad_magic
+            ),)
+            .is_err()
+        );
+
+        let mut bad_version = Vec::new();
+        bad_version.extend_from_slice(b"sfasta");
+        bad_version
+            .extend_from_slice(&(SFASTA_FORMAT_VERSION + 1).to_le_bytes());
+        bad_version.push(CompressionProfileKind::Default.to_u8());
+        assert!(
+            SfastaParser::inspect_compression_profile_from_reader(Cursor::new(
+                bad_version
+            ),)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn semantic_packing_covers_all_small_tail_alignments()
+    {
+        let alphabet = b"AaCcGgTtUNRysX-";
+        for window_len in 0..=33u32 {
+            let rows = 5usize;
+            let bytes = (0..rows * window_len as usize)
+                .map(|index| alphabet[index % alphabet.len()])
+                .collect::<Vec<_>>();
+            let reverse = [false, true, false, true, false];
+            let expected = encode_dna5_rows(
+                bytes.clone(),
+                rows,
+                window_len,
+                Some(&reverse),
+            );
+            let (packed, ambiguity, packed_stride, ambiguity_stride) =
+                encode_packed_dna_rows(bytes, rows, window_len, Some(&reverse))
+                    .expect("pack semantic DNA");
+            assert_eq!(packed.len(), rows * packed_stride as usize);
+            assert_eq!(ambiguity.len(), rows * ambiguity_stride as usize);
+
+            let row_len = window_len as usize;
+            for row in 0..rows {
+                for position in 0..row_len {
+                    let packed_row = row * packed_stride as usize;
+                    let ambiguity_row = row * ambiguity_stride as usize;
+                    let ambiguous = ambiguity[ambiguity_row + position / 8]
+                        & (1 << (7 - position % 8))
+                        != 0;
+                    let code = (packed[packed_row + position / 4]
+                        >> (6 - (position % 4) * 2))
+                        & 3;
+                    assert_eq!(
+                        if ambiguous { 4 } else { code },
+                        expected[row * row_len + position],
+                        "width={window_len} row={row} position={position}"
+                    );
+                }
+                if row_len % 4 != 0 {
+                    let unused = (4 - row_len % 4) * 2;
+                    let last = packed[(row + 1) * packed_stride as usize - 1];
+                    assert_eq!(last & ((1 << unused) - 1), 0);
+                }
+                if row_len % 8 != 0 {
+                    let unused = 8 - row_len % 8;
+                    let last =
+                        ambiguity[(row + 1) * ambiguity_stride as usize - 1];
+                    assert_eq!(last & ((1 << unused) - 1), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mmap_and_pread_openers_match_buffered_random_access()
+    {
+        let source = b">alpha first\nACGTACGTACGT\n>beta second\nTTGGCCAATT\n";
+        let mut input = BufReader::new(Cursor::new(source));
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_index();
+        let encoded = converter
+            .convert(&mut input, Box::new(Cursor::new(Vec::new())))
+            .into_inner();
+        let path =
+            persist_temp_sfasta(&encoded, "sfasta-reader-backend-parity");
+
+        let requests = [
+            OrdinalSequenceSliceRequest {
+                ordinal: 0,
+                start: 1,
+                end: 8,
+            },
+            OrdinalSequenceSliceRequest {
+                ordinal: 1,
+                start: 2,
+                end: 9,
+            },
+            OrdinalSequenceSliceRequest {
+                ordinal: 99,
+                start: 0,
+                end: 4,
+            },
+        ];
+        let ids = ["alpha", "missing", "beta"];
+
+        let mut buffered = SfastaParser::open(&path).expect("buffered open");
+        let expected_windows = buffered
+            .get_sequence_slices_by_ordinals(&requests)
+            .expect("buffered windows");
+        let expected_sequences = buffered
+            .get_sequence_bytes_by_ids(&ids)
+            .expect("buffered ID reads");
+
+        let mut mapped = SfastaParser::open_mmap(&path).expect("mmap open");
+        assert_eq!(
+            mapped
+                .get_sequence_slices_by_ordinals(&requests)
+                .expect("mmap windows"),
+            expected_windows,
+        );
+        assert_eq!(
+            mapped
+                .get_sequence_bytes_by_ids(&ids)
+                .expect("mmap ID reads"),
+            expected_sequences,
+        );
+
+        let mut random_mapped =
+            SfastaParser::open_mmap_random(&path).expect("random mmap open");
+        assert_eq!(
+            random_mapped
+                .get_sequence_slices_by_ordinals(&requests)
+                .expect("random mmap windows"),
+            expected_windows,
+        );
+        assert_eq!(
+            random_mapped
+                .get_sequence_bytes_by_ids(&ids)
+                .expect("random mmap ID reads"),
+            expected_sequences,
+        );
+
+        let mut pread = SfastaParser::open_pread(&path).expect("pread open");
+        assert_eq!(
+            pread
+                .get_sequence_slices_by_ordinals(&requests)
+                .expect("pread windows"),
+            expected_windows,
+        );
+        assert_eq!(
+            pread
+                .get_sequence_bytes_by_ids(&ids)
+                .expect("pread ID reads"),
+            expected_sequences,
+        );
+
+        #[cfg(any(unix, windows))]
+        {
+            // Fresh parsers can cheaply share one persistent mapping while
+            // their cursors and parser caches remain independent.
+            let persistent_mapping =
+                crate::io::MmapReader::open(&path).expect("persistent mmap");
+            let mut mapped_a =
+                SfastaParser::open_from_buffer(persistent_mapping.clone())
+                    .expect("first parser from persistent mmap");
+            let mut mapped_b =
+                SfastaParser::open_from_buffer(persistent_mapping.clone())
+                    .expect("second parser from persistent mmap");
+            assert_eq!(
+                mapped_a
+                    .get_sequence_slices_by_ordinals(&requests)
+                    .expect("first shared-map windows"),
+                expected_windows,
+            );
+            assert_eq!(
+                mapped_b
+                    .get_sequence_bytes_by_ids(&ids)
+                    .expect("second shared-map ID reads"),
+                expected_sequences,
+            );
+        }
+
+        drop(pread);
+        drop(random_mapped);
+        drop(mapped);
+        drop(buffered);
+        fs::remove_file(path).expect("remove reader parity file");
+    }
+
+    #[test]
+    fn exact_candidate_merge_prefers_lowest_matching_ordinal()
+    {
+        let merged = merge_exact_candidate_results(vec![
+            (0, 9, Some("later")),
+            (1, 3, None),
+            (0, 2, None),
+            (2, 8, Some("only")),
+            (0, 5, Some("first")),
+            (2, 12, Some("ignored")),
+        ]);
+
+        assert_eq!(merged, vec![(0, Some("first")), (2, Some("only"))]);
+    }
+
+    #[test]
+    fn broad_single_ordinal_windows_are_sharded_across_workers()
+    {
+        let requests = (0..100usize)
+            .map(|query_idx| {
+                let start = (query_idx as u32) * 64 * 1024;
+                (
+                    query_idx,
+                    OrdinalSequenceSliceRequest {
+                        ordinal: 7,
+                        start,
+                        end: start + 1000,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let chunks = partition_ordinal_slice_requests(requests, 4);
+
+        assert_eq!(chunks.iter().filter(|chunk| !chunk.is_empty()).count(), 4);
+        let mut output_indices = chunks
+            .into_iter()
+            .flatten()
+            .map(|(query_idx, _)| query_idx)
+            .collect::<Vec<_>>();
+        output_indices.sort_unstable();
+        assert_eq!(output_indices, (0..100usize).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn localized_single_ordinal_windows_stay_on_one_worker()
+    {
+        let requests = (0..100usize)
+            .map(|query_idx| {
+                (
+                    query_idx,
+                    OrdinalSequenceSliceRequest {
+                        ordinal: 7,
+                        start: query_idx as u32,
+                        end: query_idx as u32 + 1000,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let chunks = partition_ordinal_slice_requests(requests, 4);
+
+        assert_eq!(chunks.iter().filter(|chunk| !chunk.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn ordinal_window_workers_receive_contiguous_ordinal_ranges()
+    {
+        let requests = (0..100usize)
+            .map(|query_idx| {
+                (
+                    query_idx,
+                    OrdinalSequenceSliceRequest {
+                        ordinal: query_idx as u32,
+                        start: 0,
+                        end: 1000,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let chunks = partition_ordinal_slice_requests(requests, 4);
+
+        let ranges = chunks
+            .iter()
+            .filter(|chunk| !chunk.is_empty())
+            .map(|chunk| {
+                let first = chunk.first().unwrap().1.ordinal;
+                let last = chunk.last().unwrap().1.ordinal;
+                assert!(
+                    chunk
+                        .windows(2)
+                        .all(|pair| pair[0].1.ordinal <= pair[1].1.ordinal)
+                );
+                (first, last)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges.len(), 4);
+        assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+    }
+
+    #[test]
+    fn broad_id_candidate_windows_are_rebalanced_by_coordinate()
+    {
+        let queries = (0..100usize)
+            .map(|query_idx| {
+                let start = (query_idx as u32) * 64 * 1024;
+                RecordGroupSliceCandidateQuery {
+                    output_index: query_idx,
+                    id: "chromosome".to_string(),
+                    ordinal: 3,
+                    start,
+                    end: start + 1000,
+                }
+            })
+            .collect::<Vec<_>>();
+        let chunks = rebalance_record_group_slice_chunks(vec![queries], 4);
+
+        assert_eq!(chunks.len(), 4);
+        let mut output_indices = chunks
+            .into_iter()
+            .flatten()
+            .map(|query| query.output_index)
+            .collect::<Vec<_>>();
+        output_indices.sort_unstable();
+        assert_eq!(output_indices, (0..100usize).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn legacy_window_ranges_clamp_before_block_lookup()
+    {
+        assert_eq!(clamp_window_to_sequence_len(437, 0, u32::MAX), (0, 437));
+        assert_eq!(
+            clamp_window_to_sequence_len(437, 1000, u32::MAX),
+            (437, 437)
+        );
+        assert_eq!(clamp_window_to_sequence_len(437, 10, 2), (10, 10));
     }
 
     #[test]
@@ -5269,6 +8461,93 @@ mod tests
     }
 
     #[test]
+    fn record_group_parallel_workers_share_directory_and_match_sync_bytes()
+    {
+        let mut source = Vec::new();
+        let mut ids = Vec::new();
+        for ordinal in 0..96usize {
+            let id = format!("record-{ordinal:03}");
+            let sequence = (0..96 + ordinal % 23)
+                .map(|index| b"ACGTN"[(index + ordinal) % 5])
+                .collect::<Vec<_>>();
+            source.extend_from_slice(b">");
+            source.extend_from_slice(id.as_bytes());
+            source.extend_from_slice(b" synthetic\n");
+            source.extend_from_slice(&sequence);
+            source.push(b'\n');
+            ids.push(id);
+        }
+
+        let mut profile = CompressionProfile::preset_default();
+        profile.record_groups.group_target_bytes = 512;
+        profile.record_groups.sequence_chunk_bytes = 64;
+        let mut converter = Converter::default();
+        converter
+            .with_threads(1)
+            .with_index()
+            .with_compression_profile(profile);
+        let encoded = converter
+            .convert(
+                &mut BufReader::new(Cursor::new(source)),
+                Box::new(Cursor::new(Vec::new())),
+            )
+            .into_inner();
+        let path = persist_temp_sfasta(
+            &encoded,
+            "sfasta-shared-record-group-directory",
+        );
+
+        let mut queries = ids.clone();
+        queries.push("missing-record".to_string());
+        queries.extend(ids[..8].iter().cloned());
+        assert!(queries.len() >= PARALLEL_ID_MIN_BATCH);
+
+        let plan = record_group_id_chunks(
+            &path.to_string_lossy(),
+            &queries.iter().cloned().enumerate().collect::<Vec<_>>(),
+            4,
+        )
+        .expect("plan record-group parallel work")
+        .expect("record-group plan");
+        let worker = plan.store.fresh_worker();
+        assert!(plan.store.shares_static_metadata_with(&worker));
+
+        let mut sync =
+            SfastaParser::open_from_buffer(Cursor::new(encoded.clone()))
+                .expect("open synchronous fixture");
+        let borrowed = queries.iter().map(String::as_str).collect::<Vec<_>>();
+        let expected = sync
+            .get_sequence_bytes_by_ids(&borrowed)
+            .expect("synchronous ID bytes");
+        let parallel = SfastaParser::get_sequence_bytes_by_ids_parallel(
+            &path, &queries, 4, false,
+        )
+        .expect("parallel ID bytes");
+        assert_eq!(parallel, expected);
+
+        let ordinal_requests = (0..96u32)
+            .map(|ordinal| OrdinalSequenceSliceRequest {
+                ordinal,
+                start: ordinal % 11,
+                end: ordinal % 11 + 37,
+            })
+            .collect::<Vec<_>>();
+        let expected_windows = sync
+            .get_sequence_slices_by_ordinals(&ordinal_requests)
+            .expect("synchronous ordinal windows");
+        let parallel_windows =
+            SfastaParser::get_sequence_slices_by_ordinals_parallel(
+                &path,
+                &ordinal_requests,
+                4,
+            )
+            .expect("parallel ordinal windows");
+        assert_eq!(parallel_windows, expected_windows);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     pub fn test_parse_multiple_blocks()
     {
         let _ = env_logger::builder().is_test(true).try_init();
@@ -5506,6 +8785,131 @@ mod tests
         let mut input = Cursor::new(vec![0]);
         let err = read_metadata(&mut input).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn compact_length_sampler_matches_expanded_seeded_sampling()
+    {
+        let mut compact = CompactOrdinalLengths::new();
+        compact
+            .push_fixed(0, 3, 8)
+            .expect("append fixed eligible run");
+        compact
+            .push_explicit(vec![(3, 5), (5, 11)])
+            .expect("append variable eligible records");
+        compact
+            .push_fixed(7, 2, 9)
+            .expect("append second fixed eligible run");
+        let expanded = (0..compact.len())
+            .map(|index| {
+                let (ordinal, len) =
+                    compact.get(index).expect("eligible record");
+                OrdinalLength { ordinal, len }
+            })
+            .collect::<Vec<_>>();
+
+        let expanded_sample =
+            sample_windows_from_eligible_lengths(&expanded, 512, 4, 91)
+                .expect("sample expanded pool");
+        let compact_sample =
+            sample_windows_from_compact_eligible_lengths(&compact, 512, 4, 91)
+                .expect("sample compact pool");
+
+        assert_eq!(compact_sample, expanded_sample);
+    }
+
+    #[test]
+    fn indexed_length_sampler_matches_expanded_seeded_sampling()
+    {
+        const RECORDS: u32 = 65_537;
+        let uncompressed = CompressionConfig::new().with_compression_type(
+            crate::libcompression::CompressionType::NONE,
+        );
+        let mut profile = RecordGroupCompressionProfile::balanced()
+            .with_all_codecs(uncompressed);
+        profile.group_target_bytes = usize::MAX;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile,
+            CompressionTransform::None,
+        )
+        .with_hash_index(false);
+        let mut lengths = Vec::with_capacity(RECORDS as usize);
+        let mut encoded = Cursor::new(Vec::new());
+        for ordinal in 0..RECORDS {
+            let len = 3 + ordinal.wrapping_mul(37) % 97;
+            lengths.push(len);
+            writer
+                .push(
+                    &mut encoded,
+                    RecordGroupRecord {
+                        sequence: vec![b'A'; len as usize],
+                        ..RecordGroupRecord::default()
+                    },
+                )
+                .expect("write indexed length fixture");
+        }
+        let section_offset = writer
+            .finish(&mut encoded)
+            .expect("finish indexed length fixture");
+        let encoded = encoded.into_inner();
+        let mut metadata_reader = Cursor::new(encoded.clone());
+        let store =
+            RecordGroupStore::from_reader(&mut metadata_reader, section_offset)
+                .expect("open indexed length fixture");
+        assert!(store.has_ordinal_length_index());
+
+        let mut sfasta = Sfasta {
+            buf: Some(RwLock::new(Box::new(BufReader::new(Cursor::new(
+                encoded,
+            ))))),
+            record_groups: Some(store),
+            ..Sfasta::default()
+        };
+        let requested = [RECORDS - 1, 0, 1024, 1023, RECORDS];
+        let expected_lens = requested
+            .iter()
+            .map(|&ordinal| {
+                lengths.get(ordinal as usize).map(|&len| len as usize)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sfasta
+                .sequence_lens_by_ordinals(&requested)
+                .expect("batch indexed lengths"),
+            expected_lens,
+        );
+
+        for required_len in [0, 3, 17, 73, 99, 100] {
+            let eligible = lengths
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, len)| *len >= required_len)
+                .map(|(ordinal, len)| OrdinalLength {
+                    ordinal: ordinal as u32,
+                    len,
+                })
+                .collect::<Vec<_>>();
+            for seed in [0, 1, 91, u64::MAX] {
+                let expected = sample_windows_from_eligible_lengths(
+                    &eligible, 257, 3, seed,
+                )
+                .expect("sample expanded length pool");
+                let actual = sfasta
+                    .sample_windows_by_length(257, 3, required_len, seed)
+                    .expect("sample indexed length pool");
+                assert_eq!(actual, expected);
+            }
+        }
+        assert!(
+            sfasta
+                .sample_windows_by_length(0, 7, 5, 11)
+                .unwrap()
+                .is_empty()
+        );
+        sfasta
+            .validate_ordinal_length_index()
+            .expect("validate indexed lengths");
     }
 
     #[test]

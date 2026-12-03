@@ -3,6 +3,8 @@
 //! to not write directly to files but to buffers, to allow for more
 //! flexible implementations as needed.
 
+pub mod random_access;
 pub mod worker;
 
+pub use random_access::*;
 pub use worker::*;

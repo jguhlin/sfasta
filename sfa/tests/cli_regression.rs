@@ -105,6 +105,45 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     });
     assert_eq!(viewed, viewed_parallel);
 
+    let listed = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("list").arg(output.as_os_str());
+        cmd
+    });
+    let expected_list = fs::read_to_string(&input)
+        .expect("read FASTA input")
+        .lines()
+        .filter_map(|line| line.strip_prefix('>'))
+        .map(|header| {
+            header
+                .split_ascii_whitespace()
+                .next()
+                .expect("FASTA header ID")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(listed, expected_list);
+
+    #[cfg(target_os = "linux")]
+    {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let result = Command::new(sfa_bin())
+            .arg("list")
+            .arg(output.as_os_str())
+            .stdout(std::process::Stdio::from(full))
+            .output()
+            .expect("run list with full stdout");
+        assert!(!result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stderr).expect("utf8 stderr"),
+            "Unable to flush list output: No space left on device (os error 28)\n"
+        );
+    }
+
     let faidx = run_ok({
         let mut cmd = Command::new(sfa_bin());
         cmd.arg("faidx")
@@ -128,6 +167,59 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     assert!(faidx_no_wrap.starts_with(">test1"));
     assert!(!faidx_no_wrap.contains("ACTGNNATCGNANANAN\nACT"));
 
+    for backend in ["buffered", "pread", "mmap", "mmap-random"] {
+        let backend_output = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("faidx")
+                .arg("--no-wrap")
+                .arg("--io-backend")
+                .arg(backend)
+                .arg(output.as_os_str())
+                .arg("test1");
+            cmd
+        });
+        assert_eq!(backend_output, faidx_no_wrap, "backend={backend}");
+    }
+
+    // Cross the streamed query-batch boundary so the persistent
+    // positional session is reused instead of reparsing/reopening the
+    // archive for the second batch.
+    let ids_file = dir.join("repeated-ids.txt");
+    fs::write(&ids_file, "test1\n".repeat(4_101))
+        .expect("write repeated ID file");
+    let streamed_auto = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("2")
+            .arg("--ids-file")
+            .arg(ids_file.as_os_str())
+            .arg(output.as_os_str());
+        cmd
+    });
+    let streamed_pread = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("2")
+            .arg("--io-backend")
+            .arg("pread")
+            .arg("--ids-file")
+            .arg(ids_file.as_os_str())
+            .arg(output.as_os_str());
+        cmd
+    });
+    assert_eq!(streamed_auto, streamed_pread);
+    assert_eq!(
+        streamed_auto
+            .lines()
+            .filter(|line| line.starts_with(">test1"))
+            .count(),
+        4_101,
+    );
+
     let stats = run_ok({
         let mut cmd = Command::new(sfa_bin());
         cmd.arg("stats").arg(output.as_os_str());
@@ -136,6 +228,204 @@ fn cli_convert_view_faidx_and_stats_roundtrip()
     assert!(stats.contains("version: 1"));
     assert!(stats.contains("compression profile:"));
     assert!(stats.contains("Accounted bytes"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_convert_explicit_output_atomically_replaces_destination()
+{
+    let dir = temp_dir("sfasta-cli-explicit-output");
+    let staging_dir = dir.join("staging");
+    fs::create_dir_all(&staging_dir).expect("create staging dir");
+    let fixture =
+        workspace_root().join("libsfasta/test_data/test_convert.fasta");
+    let input = dir.join("input.fasta");
+    let output = dir.join("chosen-output.sfa-data");
+    fs::copy(&fixture, &input).expect("copy fixture");
+    fs::write(&output, b"existing destination").expect("write sentinel");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("-o")
+            .arg(output.as_os_str())
+            .arg("--temp-dir")
+            .arg(staging_dir.as_os_str())
+            .arg(input.as_os_str());
+        cmd
+    });
+
+    assert_ne!(
+        fs::read(&output).expect("read converted output"),
+        b"existing destination"
+    );
+    assert!(
+        !input.with_extension("sfasta").exists(),
+        "explicit output must not also create the default path"
+    );
+    assert_eq!(
+        fs::read_dir(&staging_dir)
+            .expect("read staging dir")
+            .count(),
+        0,
+        "successful commit must not leave staging files"
+    );
+
+    let viewed = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view").arg(output.as_os_str());
+        cmd
+    });
+    assert!(viewed.starts_with(">test1 Extra data for the header!"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_sequence_only_retains_ordinal_linear_view()
+{
+    let dir = temp_dir("sfasta-cli-sequence-only");
+    let input = dir.join("training.fasta");
+    let output = dir.join("training.ordinal.sfasta");
+    fs::write(
+        &input,
+        b">alpha descriptive metadata\nACGTACGT\n>beta more metadata\nTTGGCCAA\n",
+    )
+    .expect("write input");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--sequence-only")
+            .arg("--output")
+            .arg(output.as_os_str())
+            .arg(input.as_os_str());
+        cmd
+    });
+
+    let viewed = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view").arg("--no-wrap").arg(output.as_os_str());
+        cmd
+    });
+    assert_eq!(viewed, ">\nACGTACGT\n>\nTTGGCCAA\n");
+
+    let listed = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("list").arg(output.as_os_str());
+        cmd
+    });
+    assert_eq!(listed, "\n\n");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_early_failure_preserves_destination_and_leaves_no_temporary_file()
+{
+    let dir = temp_dir("sfasta-cli-atomic-early-failure");
+    let input = dir.join("missing.fasta");
+    let output = dir.join("existing.sfasta");
+    let staging_dir = dir.join("staging");
+    fs::create_dir_all(&staging_dir).expect("create staging dir");
+    fs::write(&output, b"existing destination").expect("write sentinel");
+
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--output")
+            .arg(output.as_os_str())
+            .arg("--temp-dir")
+            .arg(staging_dir.as_os_str())
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Unable to get filesize"));
+    assert_eq!(
+        fs::read(&output).expect("read sentinel"),
+        b"existing destination"
+    );
+    assert_eq!(
+        fs::read_dir(&staging_dir)
+            .expect("read staging dir")
+            .count(),
+        0
+    );
+
+    let same_path = dir.join("same-path.fasta");
+    let same_path_bytes = b">sequence\nACGT\n";
+    fs::write(&same_path, same_path_bytes).expect("write same-path input");
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--output")
+            .arg(same_path.as_os_str())
+            .arg("--temp-dir")
+            .arg(staging_dir.as_os_str())
+            .arg(same_path.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Input and output paths must be different"));
+    assert_eq!(fs::read(&same_path).expect("read input"), same_path_bytes);
+    assert_eq!(
+        fs::read_dir(&staging_dir)
+            .expect("read staging dir")
+            .count(),
+        0
+    );
+
+    let zero_thread_output = dir.join("zero-thread.sfasta");
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("0")
+            .arg("--output")
+            .arg(zero_thread_output.as_os_str())
+            .arg(&same_path);
+        cmd
+    });
+    assert!(stderr.contains("--threads must be at least 1"));
+    assert!(!zero_thread_output.exists());
+
+    let malformed_input = dir.join("malformed.fastq");
+    let malformed_output = dir.join("malformed.sfasta");
+    fs::write(
+        &malformed_input,
+        b"@valid\nACGT\n+\nIIII\n@truncated\nACGT\n+\nII\n",
+    )
+    .expect("write malformed FASTQ");
+    fs::write(&malformed_output, b"keep this destination")
+        .expect("write malformed-output sentinel");
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("2")
+            .arg("--output")
+            .arg(malformed_output.as_os_str())
+            .arg("--temp-dir")
+            .arg(staging_dir.as_os_str())
+            .arg(malformed_input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Unable to convert"));
+    assert!(stderr.contains("unable to parse FASTA/Q record"));
+    assert_eq!(
+        fs::read(&malformed_output).expect("read malformed-output sentinel"),
+        b"keep this destination"
+    );
+    assert_eq!(
+        fs::read_dir(&staging_dir)
+            .expect("read staging dir after failed conversion")
+            .count(),
+        0
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -151,6 +441,7 @@ fn cli_record_group_preset_flags_convert()
         "--rg-compact",
         "--rg-balanced",
         "--rg-random",
+        "--rg-adaptive",
         "--rg-fast-random",
     ] {
         let stem = preset.trim_start_matches("--").replace('-', "_");
@@ -181,6 +472,15 @@ fn cli_record_group_preset_flags_convert()
             cmd
         });
         assert!(stats.contains("record_groups"));
+        if preset == "--rg-adaptive" {
+            let exact_stats = run_ok({
+                let mut cmd = Command::new(sfa_bin());
+                cmd.arg("stats").arg("--exact").arg(output.as_os_str());
+                cmd
+            });
+            assert_eq!(stats, exact_stats);
+            assert!(stats.contains("accounting"));
+        }
     }
 
     let _ = fs::remove_dir_all(dir);
@@ -206,6 +506,100 @@ fn cli_record_group_preset_flags_are_mutually_exclusive()
         cmd
     });
     assert!(stderr.contains("Choose at most one"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_profile_and_codec_conflicts_do_not_touch_output()
+{
+    let dir = temp_dir("sfasta-cli-profile-conflicts");
+    let fixture =
+        workspace_root().join("libsfasta/test_data/test_convert.fasta");
+    let input = dir.join("conflict.fasta");
+    let output = dir.join("conflict.sfasta");
+    fs::copy(&fixture, &input).expect("copy fixture");
+    fs::write(&output, b"keep existing output").expect("write sentinel");
+
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--fast")
+            .arg("--small")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Choose at most one base compression profile"));
+    assert_eq!(
+        fs::read(&output).expect("read sentinel"),
+        b"keep existing output"
+    );
+
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--zstd")
+            .arg("--xz")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("Choose at most one manual compression codec"));
+    assert_eq!(
+        fs::read(&output).expect("read sentinel"),
+        b"keep existing output"
+    );
+
+    let stderr = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--level")
+            .arg("5")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(stderr.contains("--level requires exactly one"));
+    assert_eq!(
+        fs::read(&output).expect("read sentinel"),
+        b"keep existing output"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_record_group_layout_composes_with_base_profile()
+{
+    let dir = temp_dir("sfasta-cli-profile-layout");
+    let fixture =
+        workspace_root().join("libsfasta/test_data/test_convert.fasta");
+    let input = dir.join("archive_dna_random.fasta");
+    let output = dir.join("archive_dna_random.sfasta");
+    fs::copy(&fixture, &input).expect("copy fixture");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--archive-dna")
+            .arg("--rg-random")
+            .arg(input.as_os_str());
+        cmd
+    });
+
+    let stats = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("stats").arg(output.as_os_str());
+        cmd
+    });
+    assert!(stats.contains("compression profile: archive-dna"));
+
+    let viewed = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view").arg(output.as_os_str());
+        cmd
+    });
+    assert!(viewed.starts_with(">test1 Extra data for the header!"));
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -248,6 +642,185 @@ fn cli_fastq_view_roundtrip()
         cmd
     });
     assert_eq!(fastq, fastq_parallel);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_record_group_fastq_faidx_parallel_matches_serial_at_threshold()
+{
+    const QUERY_ORDINALS: [usize; 16] =
+        [0, 64, 7, 95, 31, 72, 1, 80, 45, 65, 12, 94, 55, 68, 3, 90];
+
+    let dir = temp_dir("sfasta-cli-fastq-faidx-parallel");
+    let input = dir.join("reads.fastq");
+    let output = dir.join("reads.sfasta");
+    let sequence = "ACGT".repeat(1024);
+    let qualities = "I".repeat(sequence.len());
+    let mut fastq = String::with_capacity(96 * 8250);
+    for ordinal in 0..96 {
+        fastq.push_str(&format!(
+            "@read_{ordinal:05} metadata_{ordinal:05}\n{sequence}\n+\n{qualities}\n"
+        ));
+    }
+    fs::write(&input, fastq).expect("write generated FASTQ");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--rg-balanced")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(output.exists(), "converted sfasta missing");
+
+    let query_ids = (0..65)
+        .map(|query_idx| {
+            format!(
+                "read_{:05}",
+                QUERY_ORDINALS[query_idx % QUERY_ORDINALS.len()]
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let serial = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("1")
+            .arg(output.as_os_str())
+            .args(&query_ids);
+        cmd
+    });
+    let parallel = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("4")
+            .arg(output.as_os_str())
+            .args(&query_ids);
+        cmd
+    });
+
+    assert_eq!(parallel, serial);
+    assert!(serial.starts_with(">read_00000 metadata_00000\n"));
+    assert_eq!(
+        serial.lines().filter(|line| line.starts_with('>')).count(),
+        query_ids.len()
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_parallel_view_preserves_order_across_bounded_jobs()
+{
+    let dir = temp_dir("sfasta-cli-parallel-view-jobs");
+    let input = dir.join("many_records.fasta");
+    let output = dir.join("many_records.sfasta");
+    let sequence = "ACGT".repeat(64);
+    let mut fasta = String::with_capacity(9000 * 300);
+    for ordinal in 0..9000 {
+        fasta.push_str(&format!(
+            ">record_{ordinal:05} header_{ordinal:05}\n{sequence}\n"
+        ));
+    }
+    fs::write(&input, fasta).expect("write generated FASTA");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--rg-balanced")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(output.exists(), "converted sfasta missing");
+
+    let serial = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--line-length")
+            .arg("37")
+            .arg("--threads")
+            .arg("1")
+            .arg(output.as_os_str());
+        cmd
+    });
+    let parallel = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--line-length")
+            .arg("37")
+            .arg("--threads")
+            .arg("3")
+            .arg(output.as_os_str());
+        cmd
+    });
+
+    assert_eq!(serial, parallel);
+    assert!(parallel.starts_with(">record_00000 header_00000\n"));
+    assert!(parallel.contains(">record_08192 header_08192\n"));
+    assert!(parallel.contains(">record_08999 header_08999\n"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_parallel_fastq_view_preserves_order_across_bounded_jobs()
+{
+    let dir = temp_dir("sfasta-cli-parallel-fastq-jobs");
+    let input = dir.join("many_reads.fastq");
+    let output = dir.join("many_reads.sfasta");
+    let sequence = "ACGT".repeat(32);
+    let qualities = "I".repeat(sequence.len());
+    let mut fastq = String::with_capacity(8300 * 300);
+    for ordinal in 0..8300 {
+        fastq.push_str(&format!(
+            "@read_{ordinal:05} metadata_{ordinal:05}\n{sequence}\n+\n{qualities}\n"
+        ));
+    }
+    fs::write(&input, fastq).expect("write generated FASTQ");
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--threads")
+            .arg("1")
+            .arg("--rg-balanced")
+            .arg(input.as_os_str());
+        cmd
+    });
+    assert!(output.exists(), "converted sfasta missing");
+
+    let serial = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--threads")
+            .arg("1")
+            .arg(output.as_os_str());
+        cmd
+    });
+    let parallel = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--threads")
+            .arg("3")
+            .arg(output.as_os_str());
+        cmd
+    });
+
+    assert_eq!(serial, parallel);
+    assert!(parallel.starts_with("@read_00000 metadata_00000\n"));
+    assert!(parallel.contains("@read_08192 metadata_08192\n"));
+    assert!(parallel.contains("@read_08299 metadata_08299\n"));
 
     let _ = fs::remove_dir_all(dir);
 }

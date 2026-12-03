@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "openzl")]
 use std::ffi::CStr;
 use std::{
+    borrow::Cow,
     io::{self, Read, Write},
     sync::{
         Arc,
@@ -15,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use lz4_flex::block::{compress_prepend_size, decompress_size_prepended};
+use lz4_flex::block::{
+    compress_prepend_size, decompress_into as lz4_decompress_into,
+    decompress_size_prepended, uncompressed_size as lz4_uncompressed_size,
+};
 
 use liblzma::read::{XzDecoder, XzEncoder};
 
@@ -30,6 +34,14 @@ struct ZstdCompressorState
     compressor: zstd::bulk::Compressor<'static>,
 }
 
+struct ZstdDecompressorState
+{
+    dict: Option<Vec<u8>>,
+    decompressor: zstd::bulk::Decompressor<'static>,
+    #[cfg(test)]
+    dictionary_loads: usize,
+}
+
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<ZstdCompressorState> = RefCell::new(
         ZstdCompressorState {
@@ -38,9 +50,81 @@ thread_local! {
             compressor: zstd_encoder(3, &None),
         }
     );
-    static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(zstd_decompressor(None));
+    static ZSTD_DECOMPRESSOR: RefCell<ZstdDecompressorState> = RefCell::new(
+        ZstdDecompressorState {
+            dict: None,
+            decompressor: zstd_decompressor(None),
+            #[cfg(test)]
+            dictionary_loads: 0,
+        }
+    );
 
     // NOTE: add local pool entries for additional codec backends as needed.
+}
+
+fn with_zstd_decompressor<T>(
+    dictionary: Option<&[u8]>,
+    operation: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> io::Result<T>,
+) -> io::Result<T>
+{
+    ZSTD_DECOMPRESSOR.with_borrow_mut(|state| {
+        if state.dict.as_deref() != dictionary {
+            state
+                .decompressor
+                .set_dictionary(dictionary.unwrap_or_default())?;
+            state.dict = dictionary.map(<[u8]>::to_vec);
+            #[cfg(test)]
+            {
+                state.dictionary_loads =
+                    state.dictionary_loads.saturating_add(1);
+            }
+        }
+        operation(&mut state.decompressor)
+    })
+}
+
+fn read_decompressor_into<R: Read>(
+    mut decoder: R,
+    output: &mut Vec<u8>,
+    maximum_output_len: Option<usize>,
+    codec_name: &str,
+) -> io::Result<()>
+{
+    output.clear();
+    if let Some(maximum) = maximum_output_len {
+        let read_limit = maximum.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompression output limit overflow",
+            )
+        })?;
+        if let Err(error) = decoder
+            .by_ref()
+            .take(u64::try_from(read_limit).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompression output limit does not fit u64",
+                )
+            })?)
+            .read_to_end(output)
+        {
+            output.clear();
+            return Err(error);
+        }
+        if output.len() > maximum {
+            output.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{codec_name} output exceeds its expected bound"),
+            ));
+        }
+    } else {
+        if let Err(error) = decoder.read_to_end(output) {
+            output.clear();
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
@@ -105,6 +189,10 @@ pub enum CompressionTransform
     /// Pack A/C/G/T densely and store sparse ambiguous bases
     /// separately.
     Pack2BitMasked,
+    /// Pack A/C/G/U densely and store `T`, lowercase, and ambiguous
+    /// bases separately. This is the RNA counterpart of
+    /// [`Self::Pack2BitMasked`].
+    Pack2BitMaskedRna,
     /// Pack A/C/G/T densely and store sparse `N` positions
     /// separately.
     Pack2BitNpos,
@@ -123,6 +211,7 @@ impl CompressionTransform
             CompressionTransform::Pack3Bit => 2,
             CompressionTransform::Pack2BitMasked => 3,
             CompressionTransform::Pack2BitNpos => 4,
+            CompressionTransform::Pack2BitMaskedRna => 5,
         }
     }
 
@@ -135,6 +224,7 @@ impl CompressionTransform
             2 => Self::Pack3Bit,
             3 => Self::Pack2BitMasked,
             4 => Self::Pack2BitNpos,
+            5 => Self::Pack2BitMaskedRna,
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -144,14 +234,24 @@ impl CompressionTransform
         })
     }
 
-    fn apply(&self, input: &[u8]) -> Result<Vec<u8>, std::io::Error>
+    fn apply<'a>(
+        &self,
+        input: &'a [u8],
+    ) -> Result<Cow<'a, [u8]>, std::io::Error>
     {
         match self {
-            Self::None => Ok(input.to_vec()),
-            Self::Pack2Bit => pack_nucleotides_2bit(input),
-            Self::Pack2BitMasked => pack_nucleotides_2bit_masked(input),
-            Self::Pack2BitNpos => pack_nucleotides_2bit_npos(input),
-            Self::Pack3Bit => pack_nucleotides_3bit(input),
+            Self::None => Ok(Cow::Borrowed(input)),
+            Self::Pack2Bit => pack_nucleotides_2bit(input).map(Cow::Owned),
+            Self::Pack2BitMasked => {
+                pack_nucleotides_2bit_masked(input).map(Cow::Owned)
+            }
+            Self::Pack2BitMaskedRna => {
+                pack_nucleotides_2bit_masked_rna(input).map(Cow::Owned)
+            }
+            Self::Pack2BitNpos => {
+                pack_nucleotides_2bit_npos(input).map(Cow::Owned)
+            }
+            Self::Pack3Bit => pack_nucleotides_3bit(input).map(Cow::Owned),
         }
     }
 
@@ -161,8 +261,19 @@ impl CompressionTransform
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => unpack_nucleotides_2bit(input),
             Self::Pack2BitMasked => unpack_nucleotides_2bit_masked(input),
+            Self::Pack2BitMaskedRna => {
+                unpack_nucleotides_2bit_masked_rna(input)
+            }
             Self::Pack2BitNpos => unpack_nucleotides_2bit_npos(input),
             Self::Pack3Bit => unpack_nucleotides_3bit(input),
+        }
+    }
+
+    fn reverse_owned(&self, input: Vec<u8>) -> Result<Vec<u8>, std::io::Error>
+    {
+        match self {
+            Self::None => Ok(input),
+            _ => self.reverse(&input),
         }
     }
 }
@@ -214,15 +325,14 @@ impl CompressionType
 
 fn pack_nucleotide_2bit(value: u8) -> std::io::Result<u8>
 {
-    match value.to_ascii_uppercase() {
+    match value {
         b'A' => Ok(0),
         b'C' => Ok(1),
         b'G' => Ok(2),
         b'T' => Ok(3),
-        b'U' => Ok(3),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "2-bit pack requires A/C/G/T/U input",
+            "2-bit pack requires uppercase A/C/G/T input",
         )),
     }
 }
@@ -253,40 +363,49 @@ const fn build_pack2_masked_code_table() -> [u8; 256]
     table
 }
 
-const fn build_pack2_masked_upper_table() -> [u8; 256]
-{
-    let mut table = [0u8; 256];
-    let mut idx = 0usize;
-    while idx < 256 {
-        table[idx] = ascii_upper_byte(idx as u8);
-        idx += 1;
-    }
-    table
-}
-
 const fn build_pack2_masked_escape_table() -> [bool; 256]
 {
     let mut table = [true; 256];
     let mut idx = 0usize;
     while idx < 256 {
-        let upper = ascii_upper_byte(idx as u8);
-        table[idx] = !matches!(upper, b'A' | b'C' | b'G' | b'T' | b'U');
+        table[idx] = !matches!(idx as u8, b'A' | b'C' | b'G' | b'T');
         idx += 1;
     }
     table
 }
 
-const fn build_unpack2_quad_table() -> [[u8; 4]; 256]
+const fn build_pack2_masked_rna_escape_table() -> [bool; 256]
+{
+    let mut table = [true; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        table[idx] = !matches!(idx as u8, b'A' | b'C' | b'G' | b'U');
+        idx += 1;
+    }
+    table
+}
+
+const fn unpack_nucleotide_2bit_with_fourth(value: u8, fourth: u8) -> u8
+{
+    match value {
+        0 => b'A',
+        1 => b'C',
+        2 => b'G',
+        _ => fourth,
+    }
+}
+
+const fn build_unpack2_quad_table(fourth: u8) -> [[u8; 4]; 256]
 {
     let mut table = [[b'A'; 4]; 256];
     let mut idx = 0usize;
     while idx < 256 {
         let byte = idx as u8;
         table[idx] = [
-            unpack_nucleotide_2bit((byte >> 6) & 0x03),
-            unpack_nucleotide_2bit((byte >> 4) & 0x03),
-            unpack_nucleotide_2bit((byte >> 2) & 0x03),
-            unpack_nucleotide_2bit(byte & 0x03),
+            unpack_nucleotide_2bit_with_fourth((byte >> 6) & 0x03, fourth),
+            unpack_nucleotide_2bit_with_fourth((byte >> 4) & 0x03, fourth),
+            unpack_nucleotide_2bit_with_fourth((byte >> 2) & 0x03, fourth),
+            unpack_nucleotide_2bit_with_fourth(byte & 0x03, fourth),
         ];
         idx += 1;
     }
@@ -294,10 +413,12 @@ const fn build_unpack2_quad_table() -> [[u8; 4]; 256]
 }
 
 const PACK2_MASKED_CODE_TABLE: [u8; 256] = build_pack2_masked_code_table();
-const PACK2_MASKED_UPPER_TABLE: [u8; 256] = build_pack2_masked_upper_table();
 const PACK2_MASKED_ESCAPE_TABLE: [bool; 256] =
     build_pack2_masked_escape_table();
-const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table();
+const PACK2_MASKED_RNA_ESCAPE_TABLE: [bool; 256] =
+    build_pack2_masked_rna_escape_table();
+const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'T');
+const UNPACK2_RNA_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'U');
 
 const fn unpack_nucleotide_2bit(value: u8) -> u8
 {
@@ -311,16 +432,16 @@ const fn unpack_nucleotide_2bit(value: u8) -> u8
 
 fn pack_nucleotide_3bit(value: u8) -> std::io::Result<u8>
 {
-    match value.to_ascii_uppercase() {
+    match value {
         b'A' => Ok(0),
         b'C' => Ok(1),
         b'G' => Ok(2),
         b'T' => Ok(3),
-        b'U' => Ok(3),
         b'N' => Ok(4),
+        b'U' => Ok(5),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "3-bit pack requires A/C/G/T/N/U input",
+            "3-bit pack requires uppercase A/C/G/T/N/U input",
         )),
     }
 }
@@ -332,6 +453,8 @@ fn unpack_nucleotide_3bit(value: u8) -> u8
         1 => b'C',
         2 => b'G',
         3 => b'T',
+        4 => b'N',
+        5 => b'U',
         _ => b'N',
     }
 }
@@ -473,6 +596,56 @@ fn pack_nucleotides_2bit_masked(input: &[u8])
     Ok(output)
 }
 
+fn pack_nucleotides_2bit_masked_rna(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    let mut output =
+        Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
+    output.extend_from_slice(
+        &(u32::try_from(input.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input too long for RNA masked 2-bit packing",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut escapes = Vec::new();
+    output.reserve(input.len().div_ceil(4));
+    pack_nucleotides_2bit_masked_scalar_with_tables(
+        input,
+        0,
+        &mut output,
+        &mut escapes,
+        &PACK2_MASKED_CODE_TABLE,
+        &PACK2_MASKED_RNA_ESCAPE_TABLE,
+    )?;
+
+    output.extend_from_slice(
+        &(u32::try_from(escapes.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "too many RNA masked 2-bit escapes",
+            )
+        })?)
+        .to_le_bytes(),
+    );
+
+    let mut prev_index = 0u32;
+    for (idx, base) in escapes {
+        encode_varint_u64(
+            u64::from(idx.saturating_sub(prev_index)),
+            &mut output,
+        );
+        output.push(base);
+        prev_index = idx;
+    }
+
+    Ok(output)
+}
+
 fn pack_nucleotides_2bit_masked_fast(
     input: &[u8],
     packed: &mut Vec<u8>,
@@ -568,12 +741,31 @@ fn pack_nucleotides_2bit_masked_scalar(
     escapes: &mut Vec<(u32, u8)>,
 ) -> Result<(), std::io::Error>
 {
+    pack_nucleotides_2bit_masked_scalar_with_tables(
+        input,
+        base_index,
+        packed,
+        escapes,
+        &PACK2_MASKED_CODE_TABLE,
+        &PACK2_MASKED_ESCAPE_TABLE,
+    )
+}
+
+fn pack_nucleotides_2bit_masked_scalar_with_tables(
+    input: &[u8],
+    base_index: usize,
+    packed: &mut Vec<u8>,
+    escapes: &mut Vec<(u32, u8)>,
+    code_table: &[u8; 256],
+    escape_table: &[bool; 256],
+) -> Result<(), std::io::Error>
+{
     for (group_idx, group) in input.chunks(4).enumerate() {
         let mut byte = 0u8;
         for (lane, &value) in group.iter().enumerate() {
             let index = value as usize;
-            byte |= PACK2_MASKED_CODE_TABLE[index] << (6 - (lane as u8 * 2));
-            if PACK2_MASKED_ESCAPE_TABLE[index] {
+            byte |= code_table[index] << (6 - (lane as u8 * 2));
+            if escape_table[index] {
                 let absolute_index = base_index
                     .checked_add(group_idx * 4 + lane)
                     .ok_or_else(|| {
@@ -589,7 +781,7 @@ fn pack_nucleotides_2bit_masked_scalar(
                             "masked 2-bit escape index overflow",
                         )
                     })?,
-                    PACK2_MASKED_UPPER_TABLE[index],
+                    value,
                 ));
             }
         }
@@ -601,6 +793,21 @@ fn pack_nucleotides_2bit_masked_scalar(
 
 fn unpack_nucleotides_2bit_masked(
     input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    unpack_nucleotides_2bit_masked_with_table(input, &UNPACK2_QUAD_TABLE)
+}
+
+fn unpack_nucleotides_2bit_masked_rna(
+    input: &[u8],
+) -> Result<Vec<u8>, std::io::Error>
+{
+    unpack_nucleotides_2bit_masked_with_table(input, &UNPACK2_RNA_QUAD_TABLE)
+}
+
+fn unpack_nucleotides_2bit_masked_with_table(
+    input: &[u8],
+    unpack_table: &[[u8; 4]; 256],
 ) -> Result<Vec<u8>, std::io::Error>
 {
     if input.len() < (std::mem::size_of::<u32>() * 2) {
@@ -639,7 +846,10 @@ fn unpack_nucleotides_2bit_masked(
         ));
     }
 
-    let mut output = unpack_nucleotides_2bit_masked_fast(&input[..packed_end])?;
+    let mut output = unpack_nucleotides_2bit_masked_fast_with_table(
+        &input[..packed_end],
+        unpack_table,
+    )?;
     cursor = packed_end;
 
     let escape_count = usize::try_from(u32::from_le_bytes([
@@ -701,6 +911,14 @@ fn unpack_nucleotides_2bit_masked_fast(
     input: &[u8],
 ) -> Result<Vec<u8>, std::io::Error>
 {
+    unpack_nucleotides_2bit_masked_fast_with_table(input, &UNPACK2_QUAD_TABLE)
+}
+
+fn unpack_nucleotides_2bit_masked_fast_with_table(
+    input: &[u8],
+    unpack_table: &[[u8; 4]; 256],
+) -> Result<Vec<u8>, std::io::Error>
+{
     if input.len() < std::mem::size_of::<u32>() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -727,12 +945,11 @@ fn unpack_nucleotides_2bit_masked_fast(
             let (chunks, remainder) = pulp::as_arrays::<32, _>(packed);
             for chunk in chunks {
                 for &byte in chunk {
-                    output
-                        .extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+                    output.extend_from_slice(&unpack_table[byte as usize]);
                 }
             }
             for &byte in remainder {
-                output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+                output.extend_from_slice(&unpack_table[byte as usize]);
             }
         });
     }
@@ -740,7 +957,7 @@ fn unpack_nucleotides_2bit_masked_fast(
     #[cfg(any(not(feature = "simd"), target_arch = "wasm32"))]
     {
         for &byte in packed {
-            output.extend_from_slice(&UNPACK2_QUAD_TABLE[byte as usize]);
+            output.extend_from_slice(&unpack_table[byte as usize]);
         }
     }
 
@@ -767,8 +984,7 @@ fn pack_nucleotides_2bit_npos(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
     for (group_idx, group) in input.chunks(4).enumerate() {
         let mut byte = 0u8;
         for (lane, &value) in group.iter().enumerate() {
-            let upper = ascii_upper_byte(value);
-            let code = match upper {
+            let code = match value {
                 b'A' => 0,
                 b'C' => 1,
                 b'G' => 2,
@@ -802,7 +1018,7 @@ fn pack_nucleotides_2bit_npos(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "N-position 2-bit pack requires A/C/G/T/N input",
+                        "N-position 2-bit pack requires uppercase A/C/G/T/N input",
                     ));
                 }
             };
@@ -1017,6 +1233,489 @@ fn unpack_nucleotides_3bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
     Ok(output)
 }
 
+fn read_transform_decoded_len(
+    input: &[u8],
+    transform_name: &str,
+) -> io::Result<usize>
+{
+    let prefix = input.get(..4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{transform_name} stream missing length prefix"),
+        )
+    })?;
+    let prefix: [u8; 4] = prefix.try_into().unwrap();
+    usize::try_from(u32::from_le_bytes(prefix)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{transform_name} decoded length does not fit usize"),
+        )
+    })
+}
+
+fn validate_transform_range(
+    actual_decoded_len: usize,
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    transform_name: &str,
+) -> io::Result<usize>
+{
+    if actual_decoded_len != expected_decoded_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{transform_name} decoded length mismatch"),
+        ));
+    }
+    let decoded_end =
+        decoded_start.checked_add(decoded_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "decoded range overflow",
+            )
+        })?;
+    if decoded_end > actual_decoded_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "decoded range exceeds the transformed block",
+        ));
+    }
+    Ok(decoded_end)
+}
+
+fn packed_payload_end(
+    decoded_len: usize,
+    bits_per_base: usize,
+    transform_name: &str,
+) -> io::Result<usize>
+{
+    decoded_len
+        .checked_mul(bits_per_base)
+        .map(|bits| bits.div_ceil(8))
+        .and_then(|packed_len| packed_len.checked_add(4))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{transform_name} packed length overflow"),
+            )
+        })
+}
+
+fn unpack_nucleotides_2bit_range_into(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    let total = read_transform_decoded_len(input, "2-bit")?;
+    let decoded_end = validate_transform_range(
+        total,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        "2-bit",
+    )?;
+    let packed_end = packed_payload_end(total, 2, "2-bit")?;
+    if input.len() != packed_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "2-bit packed stream length mismatch",
+        ));
+    }
+
+    output.clear();
+    output.reserve(decoded_len);
+    let packed = &input[4..packed_end];
+    unpack_nucleotides_2bit_base_range_into(
+        packed,
+        decoded_start,
+        decoded_end,
+        output,
+    );
+    Ok(())
+}
+
+#[inline]
+fn push_unpacked_2bit_base_with_table(
+    packed: &[u8],
+    position: usize,
+    output: &mut Vec<u8>,
+    unpack_table: &[[u8; 4]; 256],
+)
+{
+    let byte = packed[position / 4];
+    output.push(unpack_table[byte as usize][position % 4]);
+}
+
+fn unpack_nucleotides_2bit_base_range_into(
+    packed: &[u8],
+    decoded_start: usize,
+    decoded_end: usize,
+    output: &mut Vec<u8>,
+)
+{
+    unpack_nucleotides_2bit_base_range_into_with_table(
+        packed,
+        decoded_start,
+        decoded_end,
+        output,
+        &UNPACK2_QUAD_TABLE,
+    );
+}
+
+fn unpack_nucleotides_2bit_base_range_into_with_table(
+    packed: &[u8],
+    decoded_start: usize,
+    decoded_end: usize,
+    output: &mut Vec<u8>,
+    unpack_table: &[[u8; 4]; 256],
+)
+{
+    output.clear();
+    output.reserve(decoded_end.saturating_sub(decoded_start));
+    let mut position = decoded_start;
+    while position < decoded_end && !position.is_multiple_of(4) {
+        push_unpacked_2bit_base_with_table(
+            packed,
+            position,
+            output,
+            unpack_table,
+        );
+        position += 1;
+    }
+    while position.saturating_add(4) <= decoded_end {
+        output.extend_from_slice(&unpack_table[packed[position / 4] as usize]);
+        position += 4;
+    }
+    while position < decoded_end {
+        push_unpacked_2bit_base_with_table(
+            packed,
+            position,
+            output,
+            unpack_table,
+        );
+        position += 1;
+    }
+}
+
+#[cfg(test)]
+fn unpack_nucleotides_2bit_base_range_into_scalar(
+    packed: &[u8],
+    decoded_start: usize,
+    decoded_end: usize,
+    output: &mut Vec<u8>,
+)
+{
+    output.clear();
+    output.reserve(decoded_end.saturating_sub(decoded_start));
+    for position in decoded_start..decoded_end {
+        let byte = packed[position / 4];
+        let shift = 6 - ((position % 4) * 2);
+        output.push(unpack_nucleotide_2bit((byte >> shift) & 0x03));
+    }
+}
+
+fn unpack_nucleotides_2bit_masked_range_into(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    unpack_nucleotides_2bit_masked_range_into_with_table(
+        input,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        output,
+        &UNPACK2_QUAD_TABLE,
+        "masked 2-bit",
+    )
+}
+
+fn unpack_nucleotides_2bit_masked_rna_range_into(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    unpack_nucleotides_2bit_masked_range_into_with_table(
+        input,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        output,
+        &UNPACK2_RNA_QUAD_TABLE,
+        "RNA masked 2-bit",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_nucleotides_2bit_masked_range_into_with_table(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+    unpack_table: &[[u8; 4]; 256],
+    transform_name: &str,
+) -> io::Result<()>
+{
+    let total = read_transform_decoded_len(input, transform_name)?;
+    let decoded_end = validate_transform_range(
+        total,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        transform_name,
+    )?;
+    let packed_end = packed_payload_end(total, 2, transform_name)?;
+    let escape_count_end = packed_end.checked_add(4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "masked 2-bit escape-count offset overflow",
+        )
+    })?;
+    if escape_count_end > input.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "masked 2-bit stream truncated",
+        ));
+    }
+    unpack_nucleotides_2bit_base_range_into_with_table(
+        &input[4..packed_end],
+        decoded_start,
+        decoded_end,
+        output,
+        unpack_table,
+    );
+
+    let escape_count = usize::try_from(u32::from_le_bytes(
+        input[packed_end..escape_count_end].try_into().unwrap(),
+    ))
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "masked 2-bit escape count does not fit usize",
+        )
+    })?;
+    let mut cursor = escape_count_end;
+    let mut absolute_index = 0u32;
+    let mut previous_index = None;
+    for _ in 0..escape_count {
+        let delta = u32::try_from(decode_varint_u64(input, &mut cursor)?)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "masked 2-bit escape delta overflow",
+                )
+            })?;
+        absolute_index =
+            absolute_index.checked_add(delta).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "masked 2-bit escape index overflow",
+                )
+            })?;
+        if previous_index.is_some_and(|previous| absolute_index <= previous) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "masked 2-bit escape indexes are not strictly increasing",
+            ));
+        }
+        let absolute_index_usize =
+            usize::try_from(absolute_index).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "masked 2-bit escape index does not fit usize",
+                )
+            })?;
+        if absolute_index_usize >= total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "masked 2-bit escape index out of bounds",
+            ));
+        }
+        let escaped = *input.get(cursor).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "masked 2-bit escape base truncated",
+            )
+        })?;
+        cursor += 1;
+        if (decoded_start..decoded_end).contains(&absolute_index_usize) {
+            output[absolute_index_usize - decoded_start] = escaped;
+        }
+        previous_index = Some(absolute_index);
+    }
+    if cursor != input.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "masked 2-bit stream has trailing bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn unpack_nucleotides_2bit_npos_range_into(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    let total = read_transform_decoded_len(input, "N-position 2-bit")?;
+    let decoded_end = validate_transform_range(
+        total,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        "N-position 2-bit",
+    )?;
+    let packed_end = packed_payload_end(total, 2, "N-position 2-bit")?;
+    let count_end = packed_end.checked_add(4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "N-position count offset overflow",
+        )
+    })?;
+    if count_end > input.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "N-position 2-bit stream truncated",
+        ));
+    }
+    unpack_nucleotides_2bit_base_range_into(
+        &input[4..packed_end],
+        decoded_start,
+        decoded_end,
+        output,
+    );
+
+    let n_count = usize::try_from(u32::from_le_bytes(
+        input[packed_end..count_end].try_into().unwrap(),
+    ))
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "N-position count does not fit usize",
+        )
+    })?;
+    let mut cursor = count_end;
+    let mut absolute_index = 0u32;
+    let mut previous_index = None;
+    for _ in 0..n_count {
+        let delta = u32::try_from(decode_varint_u64(input, &mut cursor)?)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "N-position delta overflow",
+                )
+            })?;
+        absolute_index =
+            absolute_index.checked_add(delta).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "N-position index overflow",
+                )
+            })?;
+        if previous_index.is_some_and(|previous| absolute_index <= previous) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "N-position indexes are not strictly increasing",
+            ));
+        }
+        let absolute_index_usize =
+            usize::try_from(absolute_index).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "N-position index does not fit usize",
+                )
+            })?;
+        if absolute_index_usize >= total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "N-position index out of bounds",
+            ));
+        }
+        if (decoded_start..decoded_end).contains(&absolute_index_usize) {
+            output[absolute_index_usize - decoded_start] = b'N';
+        }
+        previous_index = Some(absolute_index);
+    }
+    if cursor != input.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "N-position 2-bit stream has trailing bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn unpack_nucleotides_3bit_range_into(
+    input: &[u8],
+    expected_decoded_len: usize,
+    decoded_start: usize,
+    decoded_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    let total = read_transform_decoded_len(input, "3-bit")?;
+    let decoded_end = validate_transform_range(
+        total,
+        expected_decoded_len,
+        decoded_start,
+        decoded_len,
+        "3-bit",
+    )?;
+    let packed_end = packed_payload_end(total, 3, "3-bit")?;
+    if input.len() != packed_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "3-bit packed stream length mismatch",
+        ));
+    }
+
+    output.clear();
+    output.reserve(decoded_len);
+    let packed = &input[4..packed_end];
+    for position in decoded_start..decoded_end {
+        let bit_offset = position.checked_mul(3).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "3-bit position overflow",
+            )
+        })?;
+        let byte_index = bit_offset / 8;
+        let bit_in_byte = bit_offset % 8;
+        let word = u16::from(packed[byte_index]) << 8
+            | u16::from(packed.get(byte_index + 1).copied().unwrap_or(0));
+        let code = ((word >> (13 - bit_in_byte)) & 0x07) as u8;
+        let base = match code {
+            0 => b'A',
+            1 => b'C',
+            2 => b'G',
+            3 => b'T',
+            4 => b'N',
+            5 => b'U',
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "3-bit packed stream contains an invalid base code",
+                ));
+            }
+        };
+        output.push(base);
+    }
+    Ok(())
+}
+
 #[inline]
 fn encode_varint_u64(mut value: u64, out: &mut Vec<u8>)
 {
@@ -1105,6 +1804,34 @@ fn openzl_report_error(
             format!("OpenZL compression error {code}: {name}: {context}"),
         )
     }
+}
+
+#[cfg(feature = "openzl")]
+fn openzl_decompressed_size(bytes: &[u8]) -> io::Result<usize>
+{
+    let report = unsafe {
+        openzl_sys::ZL_getDecompressedSize(
+            bytes.as_ptr().cast::<std::ffi::c_void>(),
+            bytes.len(),
+        )
+    };
+    if openzl_sys::report_is_error(report) {
+        let code = openzl_sys::report_code(report);
+        let name = unsafe {
+            CStr::from_ptr(openzl_sys::openzl_error_code_to_string(code))
+        }
+        .to_string_lossy();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OpenZL decompression size error {code}: {name}"),
+        ));
+    }
+    usize::try_from(openzl_sys::report_value(report)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OpenZL decompressed size does not fit usize",
+        )
+    })
 }
 
 #[cfg(feature = "openzl")]
@@ -1236,38 +1963,75 @@ fn compress_rle(input: &[u8]) -> Vec<u8>
 fn decompress_rle(input: &[u8]) -> std::io::Result<Vec<u8>>
 {
     let mut output = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < input.len() {
-        let header = input[pos];
-        pos += 1;
-        let len = (header as usize & 0x7f) + 1;
-
-        if header & 0x80 == 0 {
-            if pos + len > input.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "truncated RLE literal block",
-                ));
-            }
-
-            output.extend_from_slice(&input[pos..pos + len]);
-            pos += len;
-        } else {
-            if pos >= input.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "truncated RLE run block",
-                ));
-            }
-
-            let byte = input[pos];
-            pos += 1;
-            output.extend(std::iter::repeat_n(byte, len));
-        }
-    }
-
+    decompress_rle_into(input, &mut output, None)?;
     Ok(output)
+}
+
+fn decompress_rle_into(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    maximum_output_len: Option<usize>,
+) -> io::Result<()>
+{
+    output.clear();
+    let result = (|| {
+        let mut pos = 0usize;
+        while pos < input.len() {
+            let header = input[pos];
+            pos += 1;
+            let len = (header as usize & 0x7f) + 1;
+            let output_end =
+                output.len().checked_add(len).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RLE output overflow",
+                    )
+                })?;
+            if maximum_output_len.is_some_and(|maximum| output_end > maximum) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RLE output exceeds its expected bound",
+                ));
+            }
+            output.try_reserve(len).map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("unable to reserve RLE output: {reason}"),
+                )
+            })?;
+
+            if header & 0x80 == 0 {
+                let literal_end = pos.checked_add(len).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RLE literal offset overflow",
+                    )
+                })?;
+                if literal_end > input.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated RLE literal block",
+                    ));
+                }
+                output.extend_from_slice(&input[pos..literal_end]);
+                pos = literal_end;
+            } else {
+                let byte = *input.get(pos).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated RLE run block",
+                    )
+                })?;
+                pos += 1;
+                output.extend(std::iter::repeat_n(byte, len));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        output.clear();
+    }
+    result
 }
 
 fn compress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
@@ -1306,42 +2070,84 @@ fn compress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
 
 fn decompress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
 {
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut cursor = 0usize;
     let mut out = Vec::new();
+    decompress_delta_u32_into(input, &mut out, None)?;
+    Ok(out)
+}
 
-    let first = decode_varint_u64(input, &mut cursor)?;
-    if first > u32::MAX as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "DeltaU32 first value exceeds u32",
-        ));
+fn decompress_delta_u32_into(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    maximum_output_len: Option<usize>,
+) -> io::Result<()>
+{
+    output.clear();
+    if input.is_empty() {
+        return Ok(());
     }
-    let mut previous = first as i64;
-    out.extend_from_slice(&(first as u32).to_le_bytes());
 
-    while cursor < input.len() {
-        let delta = zigzag_decode_u64(decode_varint_u64(input, &mut cursor)?);
-        let current = previous.checked_add(delta).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "DeltaU32 overflow while reconstructing stream",
-            )
-        })?;
-        if !(0..=u32::MAX as i64).contains(&current) {
+    let result = (|| {
+        let mut cursor = 0usize;
+
+        let first = decode_varint_u64(input, &mut cursor)?;
+        if first > u32::MAX as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "DeltaU32 value out of range",
+                "DeltaU32 first value exceeds u32",
             ));
         }
-        previous = current;
-        out.extend_from_slice(&(current as u32).to_le_bytes());
-    }
+        append_delta_u32_value(output, first as u32, maximum_output_len)?;
+        let mut previous = first as i64;
 
-    Ok(out)
+        while cursor < input.len() {
+            let delta =
+                zigzag_decode_u64(decode_varint_u64(input, &mut cursor)?);
+            let current = previous.checked_add(delta).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "DeltaU32 overflow while reconstructing stream",
+                )
+            })?;
+            if !(0..=u32::MAX as i64).contains(&current) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "DeltaU32 value out of range",
+                ));
+            }
+            previous = current;
+            append_delta_u32_value(output, current as u32, maximum_output_len)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        output.clear();
+    }
+    result
+}
+
+fn append_delta_u32_value(
+    output: &mut Vec<u8>,
+    value: u32,
+    maximum_output_len: Option<usize>,
+) -> io::Result<()>
+{
+    let output_end = output.len().checked_add(4).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "DeltaU32 output overflow")
+    })?;
+    if maximum_output_len.is_some_and(|maximum| output_end > maximum) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DeltaU32 output exceeds its expected bound",
+        ));
+    }
+    output.try_reserve(4).map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("unable to reserve DeltaU32 output: {reason}"),
+        )
+    })?;
+    output.extend_from_slice(&value.to_le_bytes());
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1483,14 +2289,16 @@ impl CompressionConfig
                     state.compressor =
                         zstd_encoder(level, &self.compression_dict);
                 }
-                state.compressor.compress(&transformed)
+                state.compressor.compress(transformed.as_ref())
             }),
-            CompressionType::LZ4 => Ok(compress_prepend_size(&transformed)),
+            CompressionType::LZ4 => {
+                Ok(compress_prepend_size(transformed.as_ref()))
+            }
             CompressionType::NONE => {
                 log::debug!(
                     "Compress called for none, which involes copying bytes. Prefer not to use it!"
                 );
-                Ok(transformed.to_vec())
+                Ok(transformed.into_owned())
             }
             CompressionType::BROTLI => {
                 let mut output = Vec::with_capacity(transformed.len());
@@ -1501,7 +2309,7 @@ impl CompressionConfig
                     22,
                 );
                 compressor
-                    .write_all(&transformed)
+                    .write_all(transformed.as_ref())
                     .expect("Unable to compress with Brotli");
                 compressor.flush().expect("Unable to flush Brotli");
                 drop(compressor);
@@ -1510,7 +2318,7 @@ impl CompressionConfig
             CompressionType::XZ => {
                 let mut output = Vec::with_capacity(transformed.len());
                 let mut compressor = XzEncoder::new(
-                    std::io::Cursor::new(&transformed),
+                    std::io::Cursor::new(transformed.as_ref()),
                     self.compression_level as u32,
                 );
                 compressor
@@ -1523,7 +2331,7 @@ impl CompressionConfig
                 let mut compressor =
                     snap::write::FrameEncoder::new(&mut output);
                 compressor
-                    .write_all(&transformed)
+                    .write_all(transformed.as_ref())
                     .expect("Unable to compress with Snappy");
                 compressor.into_inner().unwrap();
                 Ok(output)
@@ -1535,7 +2343,7 @@ impl CompressionConfig
                     flate2::Compression::new(self.compression_level as u32),
                 );
                 compressor
-                    .write_all(&transformed)
+                    .write_all(transformed.as_ref())
                     .expect("Unable to compress with GZIP");
                 compressor.finish().unwrap();
                 Ok(output)
@@ -1546,7 +2354,7 @@ impl CompressionConfig
                     &mut output,
                     bzip2::Compression::new(self.compression_level as u32),
                 );
-                compressor.write_all(&transformed).map_err(|err| {
+                compressor.write_all(transformed.as_ref()).map_err(|err| {
                     io::Error::new(io::ErrorKind::InvalidData, err.to_string())
                 })?;
                 compressor.finish().map_err(|err| {
@@ -1556,15 +2364,18 @@ impl CompressionConfig
             }
             #[cfg(feature = "openzl")]
             CompressionType::OpenZL => compress_with_openzl_level(
-                &transformed,
+                transformed.as_ref(),
                 self.compression_level as i32,
             ),
             #[cfg(not(feature = "openzl"))]
-            CompressionType::OpenZL => {
-                panic!("openzl compression requires the `openzl` feature");
+            CompressionType::OpenZL => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "OpenZL compression requires the `openzl` feature",
+            )),
+            CompressionType::RLE => Ok(compress_rle(transformed.as_ref())),
+            CompressionType::DeltaU32 => {
+                compress_delta_u32(transformed.as_ref())
             }
-            CompressionType::RLE => Ok(compress_rle(&transformed)),
-            CompressionType::DeltaU32 => compress_delta_u32(&transformed),
         }
     }
 
@@ -1572,19 +2383,14 @@ impl CompressionConfig
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
         let decompressed = match self.compression_type {
-            CompressionType::ZSTD => {
-                if let Some(dict) = &self.compression_dict {
-                    zstd_decompressor(Some(dict))
-                        .decompress(bytes, MAX_DECOMPRESS_SIZE)
-                } else {
-                    ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
-                        zstd_decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
-                    })
-                }
-            }
-            CompressionType::LZ4 => {
-                Ok(decompress_size_prepended(bytes).unwrap())
-            }
+            CompressionType::ZSTD => with_zstd_decompressor(
+                self.compression_dict.as_deref(),
+                |decompressor| {
+                    decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
+                },
+            ),
+            CompressionType::LZ4 => decompress_size_prepended(bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
             CompressionType::NONE => {
                 log::debug!(
                     "Decompress called for none, which involes copying bytes. Prefer not to use it!"
@@ -1595,33 +2401,25 @@ impl CompressionConfig
                 let mut output = Vec::with_capacity(bytes.len());
                 let mut decompressor =
                     brotli::Decompressor::new(bytes, bytes.len());
-                decompressor
-                    .read_to_end(&mut output)
-                    .expect("Unable to decompress with Brotli");
+                decompressor.read_to_end(&mut output)?;
                 Ok(output)
             }
             CompressionType::XZ => {
                 let mut output = Vec::with_capacity(bytes.len());
                 let mut decompressor = XzDecoder::new(bytes);
-                decompressor
-                    .read_to_end(&mut output)
-                    .expect("Unable to decompress with XZ");
+                decompressor.read_to_end(&mut output)?;
                 Ok(output)
             }
             CompressionType::SNAPPY => {
                 let mut output = Vec::with_capacity(bytes.len());
                 let mut decompressor = snap::read::FrameDecoder::new(bytes);
-                decompressor
-                    .read_to_end(&mut output)
-                    .expect("Unable to decompress with Snappy");
+                decompressor.read_to_end(&mut output)?;
                 Ok(output)
             }
             CompressionType::GZIP => {
                 let mut output = Vec::with_capacity(bytes.len());
                 let mut decompressor = flate2::read::GzDecoder::new(bytes);
-                decompressor
-                    .read_to_end(&mut output)
-                    .expect("Unable to decompress with GZIP");
+                decompressor.read_to_end(&mut output)?;
                 Ok(output)
             }
             CompressionType::BZIP2 => {
@@ -1641,14 +2439,443 @@ impl CompressionConfig
                     )
                 }),
             #[cfg(not(feature = "openzl"))]
-            CompressionType::OpenZL => {
-                panic!("openzl compression requires the `openzl` feature");
-            }
+            CompressionType::OpenZL => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "OpenZL decompression requires the `openzl` feature",
+            )),
             CompressionType::RLE => decompress_rle(bytes),
             CompressionType::DeltaU32 => decompress_delta_u32(bytes),
         }?;
 
-        self.pre_compression_transform.reverse(&decompressed)
+        self.pre_compression_transform.reverse_owned(decompressed)
+    }
+
+    fn decompress_codec_into(
+        &self,
+        bytes: &[u8],
+        output: &mut Vec<u8>,
+        maximum_output_len: Option<usize>,
+    ) -> Result<(), std::io::Error>
+    {
+        match self.compression_type {
+            CompressionType::ZSTD => {
+                output.clear();
+                if let Some(maximum) = maximum_output_len {
+                    if output.capacity() > maximum {
+                        *output = Vec::with_capacity(maximum);
+                    } else if output.capacity() < maximum {
+                        output.try_reserve_exact(maximum).map_err(|reason| {
+                            io::Error::new(
+                                io::ErrorKind::OutOfMemory,
+                                format!(
+                                    "unable to reserve bounded Zstd output: {reason}"
+                                ),
+                            )
+                        })?;
+                    }
+                }
+                with_zstd_decompressor(
+                    self.compression_dict.as_deref(),
+                    |decompressor| {
+                        decompressor
+                            .decompress_to_buffer(bytes, output)
+                            .map(|_| ())
+                    },
+                )?;
+            }
+            CompressionType::NONE => {
+                if maximum_output_len
+                    .is_some_and(|maximum| bytes.len() > maximum)
+                {
+                    output.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "uncompressed output exceeds its expected bound",
+                    ));
+                }
+                output.clear();
+                output.extend_from_slice(bytes);
+            }
+            CompressionType::LZ4 => {
+                let (uncompressed_size, payload) = lz4_uncompressed_size(bytes)
+                    .map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid LZ4 size prefix: {err}"),
+                        )
+                    })?;
+                if uncompressed_size > MAX_DECOMPRESS_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LZ4 block exceeds the decompression safety limit",
+                    ));
+                }
+                if maximum_output_len
+                    .is_some_and(|maximum| uncompressed_size > maximum)
+                {
+                    output.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LZ4 output exceeds its expected bound",
+                    ));
+                }
+
+                output.clear();
+                output.resize(uncompressed_size, 0);
+                let decoded_len =
+                    match lz4_decompress_into(payload, output.as_mut_slice()) {
+                        Ok(decoded_len) => decoded_len,
+                        Err(err) => {
+                            output.clear();
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unable to decompress LZ4 block: {err}"
+                                ),
+                            ));
+                        }
+                    };
+                if decoded_len != uncompressed_size {
+                    output.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LZ4 decoded length does not match its size prefix",
+                    ));
+                }
+            }
+            CompressionType::BROTLI => {
+                read_decompressor_into(
+                    brotli::Decompressor::new(bytes, bytes.len()),
+                    output,
+                    maximum_output_len,
+                    "Brotli",
+                )?;
+            }
+            CompressionType::XZ => {
+                read_decompressor_into(
+                    XzDecoder::new(bytes),
+                    output,
+                    maximum_output_len,
+                    "XZ",
+                )?;
+            }
+            CompressionType::SNAPPY => {
+                read_decompressor_into(
+                    snap::read::FrameDecoder::new(bytes),
+                    output,
+                    maximum_output_len,
+                    "Snappy",
+                )?;
+            }
+            CompressionType::GZIP => {
+                read_decompressor_into(
+                    flate2::read::GzDecoder::new(bytes),
+                    output,
+                    maximum_output_len,
+                    "Gzip",
+                )?;
+            }
+            CompressionType::BZIP2 => {
+                read_decompressor_into(
+                    bzip2::read::BzDecoder::new(bytes),
+                    output,
+                    maximum_output_len,
+                    "Bzip2",
+                )?;
+            }
+            #[cfg(feature = "openzl")]
+            CompressionType::OpenZL => {
+                if let Some(maximum) = maximum_output_len
+                    && openzl_decompressed_size(bytes)? > maximum
+                {
+                    output.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "OpenZL output exceeds its expected bound",
+                    ));
+                }
+                *output =
+                    rust_openzl::decompress_serial(bytes).map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            err.to_string(),
+                        )
+                    })?;
+            }
+            #[cfg(not(feature = "openzl"))]
+            CompressionType::OpenZL => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "OpenZL decompression requires the `openzl` feature",
+                ));
+            }
+            CompressionType::RLE => {
+                decompress_rle_into(bytes, output, maximum_output_len)?;
+            }
+            CompressionType::DeltaU32 => {
+                decompress_delta_u32_into(bytes, output, maximum_output_len)?;
+            }
+        }
+
+        if maximum_output_len.is_some_and(|maximum| output.len() > maximum) {
+            output.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed output exceeds its expected bound",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn maximum_pre_transform_len(
+        &self,
+        expected_decoded_len: usize,
+    ) -> io::Result<usize>
+    {
+        let maximum = match self.pre_compression_transform {
+            CompressionTransform::None => Some(expected_decoded_len),
+            CompressionTransform::Pack2Bit => {
+                expected_decoded_len.div_ceil(4).checked_add(4)
+            }
+            CompressionTransform::Pack3Bit => expected_decoded_len
+                .checked_mul(3)
+                .map(|bits| bits.div_ceil(8))
+                .and_then(|len| len.checked_add(4)),
+            CompressionTransform::Pack2BitMasked
+            | CompressionTransform::Pack2BitMaskedRna => expected_decoded_len
+                .checked_mul(2)
+                .and_then(|escapes| {
+                    escapes.checked_add(expected_decoded_len.div_ceil(4))
+                })
+                .and_then(|len| len.checked_add(8)),
+            CompressionTransform::Pack2BitNpos => expected_decoded_len
+                .checked_add(expected_decoded_len.div_ceil(4))
+                .and_then(|len| len.checked_add(8)),
+        }
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pre-transform block length overflow",
+            )
+        })?;
+        if maximum > MAX_DECOMPRESS_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pre-transform block exceeds the decompression safety limit",
+            ));
+        }
+        Ok(maximum)
+    }
+
+    /// Decodes a codec frame but leaves its reversible nucleotide
+    /// transform packed. The expected final decoded length bounds
+    /// allocation and is validated exactly for untransformed
+    /// blocks.
+    pub(crate) fn decompress_pre_transform_into(
+        &self,
+        bytes: &[u8],
+        expected_decoded_len: usize,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        let maximum = self.maximum_pre_transform_len(expected_decoded_len)?;
+        let initial_capacity = match self.compression_type {
+            CompressionType::ZSTD => maximum,
+            CompressionType::LZ4 => {
+                let (lz4_len, _) =
+                    lz4_uncompressed_size(bytes).map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid LZ4 size prefix: {err}"),
+                        )
+                    })?;
+                if lz4_len > maximum {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LZ4 pre-transform block exceeds its expected bound",
+                    ));
+                }
+                lz4_len
+            }
+            CompressionType::NONE => {
+                if bytes.len() > maximum {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "uncompressed pre-transform block exceeds its expected bound",
+                    ));
+                }
+                bytes.len()
+            }
+            _ => 0,
+        };
+
+        output.clear();
+        if output.capacity() < initial_capacity {
+            output
+                .try_reserve_exact(initial_capacity)
+                .map_err(|reason| {
+                    io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!(
+                            "unable to reserve pre-transform buffer: {reason}"
+                        ),
+                    )
+                })?;
+        }
+        self.decompress_codec_into(bytes, output, Some(maximum))?;
+        if output.len() > maximum {
+            output.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pre-transform block exceeds its expected bound",
+            ));
+        }
+        if self.pre_compression_transform == CompressionTransform::None
+            && output.len() != expected_decoded_len
+        {
+            output.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "untransformed block length mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decodes a complete block whose final length is known from the
+    /// surrounding format. Both the codec output and transformed
+    /// result are bounded by that declared length before allocation.
+    pub(crate) fn decompress_known_len_into(
+        &self,
+        bytes: &[u8],
+        expected_decoded_len: usize,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        self.decompress_pre_transform_into(
+            bytes,
+            expected_decoded_len,
+            output,
+        )?;
+        if self.pre_compression_transform == CompressionTransform::None {
+            return Ok(());
+        }
+
+        let transformed = std::mem::take(output);
+        if let Err(error) = self.reverse_range_into(
+            &transformed,
+            expected_decoded_len,
+            0,
+            expected_decoded_len,
+            output,
+        ) {
+            output.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reverses only one final decoded range from a previously
+    /// decompressed pre-transform block.
+    pub(crate) fn reverse_range_into(
+        &self,
+        transformed: &[u8],
+        expected_decoded_len: usize,
+        decoded_start: usize,
+        decoded_len: usize,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        match self.pre_compression_transform {
+            CompressionTransform::None => {
+                let decoded_end = validate_transform_range(
+                    transformed.len(),
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    "untransformed",
+                )?;
+                output.clear();
+                output.extend_from_slice(
+                    &transformed[decoded_start..decoded_end],
+                );
+                Ok(())
+            }
+            CompressionTransform::Pack2Bit => {
+                unpack_nucleotides_2bit_range_into(
+                    transformed,
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    output,
+                )
+            }
+            CompressionTransform::Pack2BitMasked => {
+                unpack_nucleotides_2bit_masked_range_into(
+                    transformed,
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    output,
+                )
+            }
+            CompressionTransform::Pack2BitMaskedRna => {
+                unpack_nucleotides_2bit_masked_rna_range_into(
+                    transformed,
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    output,
+                )
+            }
+            CompressionTransform::Pack2BitNpos => {
+                unpack_nucleotides_2bit_npos_range_into(
+                    transformed,
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    output,
+                )
+            }
+            CompressionTransform::Pack3Bit => {
+                unpack_nucleotides_3bit_range_into(
+                    transformed,
+                    expected_decoded_len,
+                    decoded_start,
+                    decoded_len,
+                    output,
+                )
+            }
+        }
+    }
+
+    /// Decodes one codec frame and materializes only the requested
+    /// final decoded range. `transformed_scratch` is retained
+    /// across calls.
+    #[cfg(test)]
+    pub(crate) fn decompress_range_into(
+        &self,
+        bytes: &[u8],
+        expected_decoded_len: usize,
+        decoded_start: usize,
+        decoded_len: usize,
+        transformed_scratch: &mut Vec<u8>,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        self.decompress_pre_transform_into(
+            bytes,
+            expected_decoded_len,
+            transformed_scratch,
+        )?;
+        self.reverse_range_into(
+            transformed_scratch,
+            expected_decoded_len,
+            decoded_start,
+            decoded_len,
+            output,
+        )
     }
 
     /// Decodes an encoded block into a caller-provided buffer.
@@ -1658,52 +2885,14 @@ impl CompressionConfig
         output: &mut Vec<u8>,
     ) -> Result<(), std::io::Error>
     {
-        match self.compression_type {
-            CompressionType::ZSTD => {
-                output.clear();
-                if let Some(dict) = &self.compression_dict {
-                    zstd_decompressor(Some(dict))
-                        .decompress_to_buffer(bytes, output)
-                        .map(|_| ())?;
-                } else {
-                    ZSTD_DECOMPRESSOR.with_borrow_mut(|zstd_decompressor| {
-                        zstd_decompressor
-                            .decompress_to_buffer(bytes, output)
-                            .map(|_| ())
-                    })?;
-                }
-                if !matches!(
-                    self.pre_compression_transform,
-                    CompressionTransform::None
-                ) {
-                    let reversed =
-                        self.pre_compression_transform.reverse(output)?;
-                    output.clear();
-                    output.extend_from_slice(&reversed);
-                }
-                Ok(())
-            }
-            CompressionType::NONE => {
-                output.clear();
-                output.extend_from_slice(bytes);
-                if !matches!(
-                    self.pre_compression_transform,
-                    CompressionTransform::None
-                ) {
-                    let reversed =
-                        self.pre_compression_transform.reverse(output)?;
-                    output.clear();
-                    output.extend_from_slice(&reversed);
-                }
-                Ok(())
-            }
-            _ => {
-                let decompressed = self.decompress(bytes)?;
-                output.clear();
-                output.extend_from_slice(&decompressed);
-                Ok(())
-            }
+        self.decompress_codec_into(bytes, output, None)?;
+
+        if !matches!(self.pre_compression_transform, CompressionTransform::None)
+        {
+            let reversed = self.pre_compression_transform.reverse(output)?;
+            *output = reversed;
         }
+        Ok(())
     }
 }
 
@@ -2146,15 +3335,18 @@ mod tests
 {
     use super::*;
 
-    fn normalize_transform_output(input: &[u8]) -> Vec<u8>
+    fn reset_zstd_decompressor_state()
     {
-        input
-            .iter()
-            .map(|b| match b.to_ascii_uppercase() {
-                b'U' => b'T',
-                other => other,
-            })
-            .collect()
+        ZSTD_DECOMPRESSOR.with_borrow_mut(|state| {
+            state.dict = None;
+            state.decompressor = zstd_decompressor(None);
+            state.dictionary_loads = 0;
+        });
+    }
+
+    fn zstd_dictionary_loads() -> usize
+    {
+        ZSTD_DECOMPRESSOR.with_borrow(|state| state.dictionary_loads)
     }
 
     #[test]
@@ -2282,6 +3474,7 @@ mod tests
             CompressionTransform::None,
             CompressionTransform::Pack2Bit,
             CompressionTransform::Pack2BitMasked,
+            CompressionTransform::Pack2BitMaskedRna,
             CompressionTransform::Pack2BitNpos,
             CompressionTransform::Pack3Bit,
         ];
@@ -2292,6 +3485,579 @@ mod tests
                 .expect("invalid transform code");
             assert_eq!(transform, roundtrip);
         }
+    }
+
+    #[test]
+    fn no_transform_reverse_owned_reuses_decoded_allocation()
+    {
+        let decoded = b"decoded block contents".to_vec();
+        let decoded_ptr = decoded.as_ptr();
+
+        let output = CompressionTransform::None
+            .reverse_owned(decoded)
+            .expect("no-transform reverse");
+
+        assert_eq!(output.as_ptr(), decoded_ptr);
+        assert_eq!(output, b"decoded block contents");
+    }
+
+    #[test]
+    fn lz4_decompress_into_reuses_caller_allocation()
+    {
+        let input = b"ACGTN0123456789".repeat(4096);
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::LZ4)
+            .with_compression_level(0);
+        let compressed = config.compress(&input).expect("compress LZ4");
+        let mut output = Vec::with_capacity(input.len());
+        let output_ptr = output.as_ptr();
+
+        config
+            .decompress_into(&compressed, &mut output)
+            .expect("decompress LZ4 into caller buffer");
+
+        assert_eq!(output.as_ptr(), output_ptr);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn zstd_dictionary_decompressor_is_reused_by_dictionary_content()
+    {
+        let dictionary_a = b"ACGTN reference dictionary alpha ".repeat(64);
+        let dictionary_b = b"protein dictionary beta MTEYKLVVVG ".repeat(64);
+        let payload_a =
+            b"ACGTN reference dictionary alpha sequence payload ".repeat(512);
+        let payload_b =
+            b"protein dictionary beta MTEYKLVVVG payload ".repeat(512);
+        let config_a = CompressionConfig::new()
+            .with_compression_level(3)
+            .with_compression_dict(Some(dictionary_a.clone()));
+        let same_content_a = CompressionConfig::new()
+            .with_compression_level(3)
+            .with_compression_dict(Some(dictionary_a));
+        let config_b = CompressionConfig::new()
+            .with_compression_level(3)
+            .with_compression_dict(Some(dictionary_b));
+        let no_dictionary = CompressionConfig::new().with_compression_level(3);
+        let compressed_a = config_a.compress(&payload_a).expect("compress A");
+        let compressed_b = config_b.compress(&payload_b).expect("compress B");
+        let compressed_plain =
+            no_dictionary.compress(&payload_a).expect("compress plain");
+
+        reset_zstd_decompressor_state();
+        assert_eq!(zstd_dictionary_loads(), 0);
+
+        assert_eq!(
+            config_a.decompress(&compressed_a).expect("decode A"),
+            payload_a
+        );
+        assert_eq!(zstd_dictionary_loads(), 1);
+
+        let mut output = Vec::with_capacity(payload_a.len());
+        same_content_a
+            .decompress_into(&compressed_a, &mut output)
+            .expect("decode same-content A");
+        assert_eq!(output, payload_a);
+        assert_eq!(zstd_dictionary_loads(), 1);
+
+        output.clear();
+        output.reserve(payload_b.len());
+        config_b
+            .decompress_into(&compressed_b, &mut output)
+            .expect("decode B");
+        assert_eq!(output, payload_b);
+        assert_eq!(zstd_dictionary_loads(), 2);
+
+        assert_eq!(
+            config_a
+                .decompress(&compressed_a)
+                .expect("switch back to A"),
+            payload_a
+        );
+        assert_eq!(zstd_dictionary_loads(), 3);
+
+        assert_eq!(
+            no_dictionary
+                .decompress(&compressed_plain)
+                .expect("decode without dictionary"),
+            payload_a
+        );
+        assert_eq!(zstd_dictionary_loads(), 4);
+        assert_eq!(
+            no_dictionary
+                .decompress(&compressed_plain)
+                .expect("reuse no-dictionary decoder"),
+            payload_a
+        );
+        assert_eq!(zstd_dictionary_loads(), 4);
+    }
+
+    #[test]
+    fn zstd_dictionary_decompressor_remains_usable_after_corrupt_input()
+    {
+        let dictionary = b"dictionary recovery ACGTN ".repeat(64);
+        let payload = b"dictionary recovery ACGTN payload ".repeat(256);
+        let config = CompressionConfig::new()
+            .with_compression_level(3)
+            .with_compression_dict(Some(dictionary));
+        let compressed = config.compress(&payload).expect("compress payload");
+        reset_zstd_decompressor_state();
+
+        assert_eq!(
+            config.decompress(&compressed).expect("initial decode"),
+            payload
+        );
+        assert_eq!(zstd_dictionary_loads(), 1);
+        assert!(config.decompress(&[0xff, 0x00, 0x7f]).is_err());
+        assert_eq!(zstd_dictionary_loads(), 1);
+        assert_eq!(
+            config.decompress(&compressed).expect("decode after error"),
+            payload
+        );
+        assert_eq!(zstd_dictionary_loads(), 1);
+    }
+
+    #[test]
+    fn lz4_decompress_into_supports_dna_transforms()
+    {
+        let input = b"ACGTNNRYMKSWBDHVacgtn".repeat(2048);
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::LZ4)
+            .with_compression_level(0)
+            .with_pre_compression_transform(
+                CompressionTransform::Pack2BitMasked,
+            );
+        let compressed = config.compress(&input).expect("compress LZ4 DNA");
+        let mut output = Vec::new();
+
+        config
+            .decompress_into(&compressed, &mut output)
+            .expect("decompress transformed LZ4");
+
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn lz4_decompress_into_rejects_corrupt_frames_without_panicking()
+    {
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::LZ4)
+            .with_compression_level(0);
+        let mut output = b"stale output".to_vec();
+
+        assert!(config.decompress_into(&[1, 2, 3], &mut output).is_err());
+        assert!(
+            config
+                .decompress_into(&u32::MAX.to_le_bytes(), &mut output)
+                .is_err()
+        );
+        assert!(
+            config
+                .decompress_into(&[4, 0, 0, 0, 0], &mut output)
+                .is_err()
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn streaming_codecs_decompress_into_reuse_caller_capacity()
+    {
+        let input =
+            b"ACGTN-quality-and-header-like-data-0123456789".repeat(512);
+        for compression_type in [
+            CompressionType::BROTLI,
+            CompressionType::XZ,
+            CompressionType::SNAPPY,
+            CompressionType::GZIP,
+            CompressionType::BZIP2,
+        ] {
+            let config = CompressionConfig::new()
+                .with_compression_type(compression_type)
+                .with_compression_level(
+                    compression_type.default_compression_level(),
+                );
+            let compressed = config.compress(&input).expect("compress block");
+            let mut output = Vec::with_capacity(input.len() + 1024);
+            let output_ptr = output.as_ptr();
+
+            config
+                .decompress_into(&compressed, &mut output)
+                .expect("decompress block into caller buffer");
+
+            assert_eq!(output.as_ptr(), output_ptr, "{compression_type:?}");
+            assert_eq!(output, input, "{compression_type:?}");
+        }
+    }
+
+    #[test]
+    fn known_length_streaming_decode_rejects_expansion_past_bound()
+    {
+        let payload = vec![b'A'; 256 * 1024];
+        let compression_types = vec![
+            CompressionType::BROTLI,
+            CompressionType::XZ,
+            CompressionType::SNAPPY,
+            CompressionType::GZIP,
+            CompressionType::BZIP2,
+            CompressionType::RLE,
+            CompressionType::DeltaU32,
+        ];
+        #[cfg(feature = "openzl")]
+        let compression_types = {
+            let mut compression_types = compression_types;
+            compression_types.push(CompressionType::OpenZL);
+            compression_types
+        };
+
+        for compression_type in compression_types {
+            let level = match compression_type {
+                CompressionType::BROTLI
+                | CompressionType::XZ
+                | CompressionType::GZIP
+                | CompressionType::BZIP2 => 1,
+                _ => compression_type.default_compression_level(),
+            };
+            let config = CompressionConfig::new()
+                .with_compression_type(compression_type)
+                .with_compression_level(level);
+            let compressed = config.compress(&payload).expect("compress bomb");
+            let mut output = Vec::new();
+
+            let error = config
+                .decompress_pre_transform_into(&compressed, 1024, &mut output)
+                .expect_err("known-length decode must reject expansion");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(output.is_empty(), "{compression_type:?}");
+            assert!(output.capacity() < payload.len(), "{compression_type:?}");
+
+            config
+                .decompress_into(&compressed, &mut output)
+                .expect("generic decode remains unbounded");
+            assert_eq!(output, payload, "{compression_type:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_streaming_decode_clears_partial_output_after_corruption()
+    {
+        struct PartialThenCorrupt
+        {
+            emitted_partial_output: bool,
+        }
+
+        impl Read for PartialThenCorrupt
+        {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+            {
+                if self.emitted_partial_output {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt compressed frame",
+                    ));
+                }
+
+                self.emitted_partial_output = true;
+                let partial = b"partially decoded bytes";
+                let copied = partial.len().min(buffer.len());
+                buffer[..copied].copy_from_slice(&partial[..copied]);
+                Ok(copied)
+            }
+        }
+
+        let mut output = b"stale caller output".to_vec();
+        let error = read_decompressor_into(
+            PartialThenCorrupt {
+                emitted_partial_output: false,
+            },
+            &mut output,
+            Some(1024),
+            "test codec",
+        )
+        .expect_err("corrupt decoder must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn bounded_streaming_decode_reuses_capacity_for_valid_blocks()
+    {
+        let payload = b"bounded streaming output payload ".repeat(256);
+        for compression_type in [
+            CompressionType::BROTLI,
+            CompressionType::XZ,
+            CompressionType::SNAPPY,
+            CompressionType::GZIP,
+            CompressionType::BZIP2,
+        ] {
+            let config = CompressionConfig::new()
+                .with_compression_type(compression_type)
+                .with_compression_level(match compression_type {
+                    CompressionType::BROTLI
+                    | CompressionType::XZ
+                    | CompressionType::GZIP
+                    | CompressionType::BZIP2 => 1,
+                    _ => compression_type.default_compression_level(),
+                });
+            let compressed = config.compress(&payload).expect("compress");
+            let mut output = Vec::with_capacity(payload.len() + 64);
+            let output_ptr = output.as_ptr();
+
+            config
+                .decompress_pre_transform_into(
+                    &compressed,
+                    payload.len(),
+                    &mut output,
+                )
+                .expect("bounded exact decode");
+
+            assert_eq!(output.as_ptr(), output_ptr, "{compression_type:?}");
+            assert_eq!(output, payload, "{compression_type:?}");
+        }
+    }
+
+    #[test]
+    fn transformed_range_decode_matches_full_decode()
+    {
+        let cases = [
+            (
+                CompressionTransform::None,
+                b"arbitrary sequence bytes including Uu and symbols".repeat(17),
+            ),
+            (CompressionTransform::Pack2Bit, b"ACGT".repeat(193)),
+            (
+                CompressionTransform::Pack2BitMasked,
+                b"ACGTUuacgtNRYMKSWBDHV".repeat(67),
+            ),
+            (
+                CompressionTransform::Pack2BitMaskedRna,
+                b"ACGUTtacguNRYMKSWBDHV".repeat(67),
+            ),
+            (
+                CompressionTransform::Pack2BitNpos,
+                b"ACGTNNACGTNACGT".repeat(73),
+            ),
+            (CompressionTransform::Pack3Bit, b"ACGTNU".repeat(131)),
+        ];
+
+        for (transform, input) in cases {
+            let config = CompressionConfig::new()
+                .with_compression_type(CompressionType::ZSTD)
+                .with_compression_level(1)
+                .with_pre_compression_transform(transform);
+            let compressed = config.compress(&input).expect("compress range");
+            let mut transformed = Vec::new();
+            config
+                .decompress_pre_transform_into(
+                    &compressed,
+                    input.len(),
+                    &mut transformed,
+                )
+                .expect("decompress pre-transform block");
+
+            let mut full_output = Vec::new();
+            config
+                .decompress_known_len_into(
+                    &compressed,
+                    input.len(),
+                    &mut full_output,
+                )
+                .expect("decompress complete known-length block");
+            assert_eq!(full_output, input, "{transform:?} full decode");
+
+            let ranges = [
+                (0, 0),
+                (0, 1),
+                (1, 31),
+                (input.len() / 3, 257),
+                (input.len() - 37, 37),
+                (input.len(), 0),
+            ];
+            for (start, len) in ranges {
+                let mut output = Vec::new();
+                config
+                    .reverse_range_into(
+                        &transformed,
+                        input.len(),
+                        start,
+                        len,
+                        &mut output,
+                    )
+                    .expect("reverse decoded range");
+                assert_eq!(
+                    output,
+                    input[start..start + len],
+                    "{transform:?} range {start}..{}",
+                    start + len
+                );
+            }
+
+            let mut one_shot_scratch = Vec::new();
+            let mut one_shot_output = Vec::new();
+            config
+                .decompress_range_into(
+                    &compressed,
+                    input.len(),
+                    19,
+                    101,
+                    &mut one_shot_scratch,
+                    &mut one_shot_output,
+                )
+                .expect("one-shot range decode");
+            assert_eq!(one_shot_output, input[19..120], "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn packed_dna_range_decode_materializes_only_the_requested_bases()
+    {
+        let input = b"ACGT".repeat(32 * 1024);
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::LZ4)
+            .with_compression_level(0)
+            .with_pre_compression_transform(CompressionTransform::Pack2Bit);
+        let compressed = config.compress(&input).expect("compress packed DNA");
+        let mut transformed = Vec::new();
+        let mut output = Vec::new();
+
+        config
+            .decompress_range_into(
+                &compressed,
+                input.len(),
+                65_123,
+                1_000,
+                &mut transformed,
+                &mut output,
+            )
+            .expect("decode 1kb packed-DNA window");
+
+        assert_eq!(output, input[65_123..66_123]);
+        assert_eq!(output.len(), 1_000);
+        assert_eq!(transformed.len(), 4 + input.len().div_ceil(4));
+        assert!(transformed.len() < input.len() / 3);
+    }
+
+    #[test]
+    fn two_bit_quad_range_decode_covers_every_edge_alignment()
+    {
+        let input = b"ACGTTGCAACGTGATTACACCGGTACGTACGTTGCACAGTACGTACCA";
+        let transformed = pack_nucleotides_2bit(input).expect("pack 2-bit");
+        let packed = &transformed[4..];
+        let mut quad_output = Vec::new();
+        let mut scalar_output = Vec::new();
+
+        for start in 0..=input.len() {
+            for end in start..=input.len() {
+                unpack_nucleotides_2bit_base_range_into(
+                    packed,
+                    start,
+                    end,
+                    &mut quad_output,
+                );
+                unpack_nucleotides_2bit_base_range_into_scalar(
+                    packed,
+                    start,
+                    end,
+                    &mut scalar_output,
+                );
+                assert_eq!(quad_output, input[start..end]);
+                assert_eq!(quad_output, scalar_output);
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_range_decode_rejects_corrupt_layouts()
+    {
+        let masked_config = CompressionConfig::new()
+            .with_compression_type(CompressionType::NONE)
+            .with_pre_compression_transform(
+                CompressionTransform::Pack2BitMasked,
+            );
+        let input = b"ACGTUuacgtNRYMKSWBDHV";
+        let mut masked = masked_config.compress(input).expect("pack masked");
+        masked.push(0);
+        assert!(
+            masked_config
+                .reverse_range_into(
+                    &masked,
+                    input.len(),
+                    0,
+                    input.len(),
+                    &mut Vec::new(),
+                )
+                .is_err()
+        );
+
+        let pack2_config = CompressionConfig::new()
+            .with_compression_type(CompressionType::NONE)
+            .with_pre_compression_transform(CompressionTransform::Pack2Bit);
+        let mut pack2 = pack2_config.compress(b"ACGT").expect("pack 2-bit");
+        pack2.push(0);
+        assert!(
+            pack2_config
+                .reverse_range_into(&pack2, 4, 0, 4, &mut Vec::new())
+                .is_err()
+        );
+
+        let pack3_config = CompressionConfig::new()
+            .with_compression_type(CompressionType::NONE)
+            .with_pre_compression_transform(CompressionTransform::Pack3Bit);
+        let mut pack3 = pack3_config.compress(b"AAA").expect("pack 3-bit");
+        pack3[4] = 0b1100_0000;
+        assert!(
+            pack3_config
+                .reverse_range_into(&pack3, 3, 0, 3, &mut Vec::new())
+                .is_err()
+        );
+
+        assert!(
+            pack2_config
+                .reverse_range_into(
+                    &pack2[..pack2.len() - 1],
+                    5,
+                    0,
+                    4,
+                    &mut Vec::new()
+                )
+                .is_err()
+        );
+        assert!(
+            pack2_config
+                .reverse_range_into(
+                    &pack2[..pack2.len() - 1],
+                    4,
+                    usize::MAX,
+                    2,
+                    &mut Vec::new(),
+                )
+                .is_err()
+        );
+    }
+
+    #[cfg(not(feature = "openzl"))]
+    #[test]
+    fn openzl_without_feature_returns_unsupported_errors()
+    {
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::OpenZL);
+        let mut output = Vec::new();
+
+        assert_eq!(
+            config.compress(b"payload").unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            config.decompress(b"payload").unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            config
+                .decompress_into(b"payload", &mut output)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 
     #[test]
@@ -2314,18 +4080,49 @@ mod tests
             parsed.pre_compression_transform,
             CompressionTransform::Pack2BitNpos
         );
+
+        let parsed: CompressionConfig = serde_yml::from_str(
+            "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_masked_rna\n",
+        )
+        .expect("RNA YAML parse");
+        assert_eq!(
+            parsed.pre_compression_transform,
+            CompressionTransform::Pack2BitMaskedRna
+        );
     }
 
     #[test]
     fn roundtrip_pack2bit_masked_with_ambiguity()
     {
-        let input = b"ACGTNNRYMKSWBDHVUacgtn".to_vec();
+        let input = b"ACGTUNRYMKSWBDHVacgtunrymkswbdhv".to_vec();
         let encoded =
             pack_nucleotides_2bit_masked(&input).expect("masked 2-bit encode");
         let decoded = unpack_nucleotides_2bit_masked(&encoded)
             .expect("masked 2-bit decode");
-        let expected = normalize_transform_output(&input);
-        assert_eq!(decoded, expected);
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn roundtrip_rna_masked_2bit_preserves_t_u_case_and_ambiguity()
+    {
+        let input = b"ACGUTNRYMKSWBDHVacgutnrymkswbdhv".to_vec();
+        let encoded = pack_nucleotides_2bit_masked_rna(&input)
+            .expect("RNA masked 2-bit encode");
+        let decoded = unpack_nucleotides_2bit_masked_rna(&encoded)
+            .expect("RNA masked 2-bit decode");
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn rna_masked_2bit_avoids_u_escape_overhead()
+    {
+        let input = b"ACGU".repeat(4096);
+        let dna = pack_nucleotides_2bit_masked(&input)
+            .expect("DNA masked transform accepts U as escapes");
+        let rna = pack_nucleotides_2bit_masked_rna(&input)
+            .expect("RNA masked transform");
+        assert!(rna.len() * 2 < dna.len());
+        assert_eq!(unpack_nucleotides_2bit_masked_rna(&rna).unwrap(), input);
     }
 
     #[test]
@@ -2341,8 +4138,26 @@ mod tests
         let roundtrip = config
             .decompress(&config.compress(&input).expect("compress"))
             .expect("decompress");
-        let expected = normalize_transform_output(&input);
-        assert_eq!(roundtrip, expected);
+        assert_eq!(roundtrip, input);
+    }
+
+    #[test]
+    fn pack2bit_rejects_rna_and_softmasked_input()
+    {
+        assert!(pack_nucleotides_2bit(b"ACGU").is_err());
+        assert!(pack_nucleotides_2bit(b"acgt").is_err());
+    }
+
+    #[test]
+    fn roundtrip_pack3bit_preserves_rna_u()
+    {
+        let input = b"ACGTNUNUT".to_vec();
+        let encoded =
+            pack_nucleotides_3bit(&input).expect("3-bit encode with RNA");
+        let decoded =
+            unpack_nucleotides_3bit(&encoded).expect("3-bit decode with RNA");
+        assert_eq!(decoded, input);
+        assert!(pack_nucleotides_3bit(b"acgt").is_err());
     }
 
     #[test]
@@ -2361,5 +4176,6 @@ mod tests
     {
         let input = b"AUGC".to_vec();
         assert!(pack_nucleotides_2bit_npos(&input).is_err());
+        assert!(pack_nucleotides_2bit_npos(b"acgtn").is_err());
     }
 }

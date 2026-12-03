@@ -16,6 +16,8 @@ extern crate indicatif;
 extern crate rand;
 extern crate rand_chacha;
 
+mod atomic_output;
+
 use std::{
     collections::VecDeque,
     env,
@@ -26,11 +28,31 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
+use crossbeam::channel::{bounded, Receiver, Sender};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use libsfasta::{conversion::PagedStoreGeometry, prelude::*};
+use atomic_output::AtomicOutput;
+use libsfasta::{prelude::*, record_group::RecordGroupStore};
 
 type CliResult<T = ()> = Result<T, String>;
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum RandomIoBackend
+{
+    /// Choose buffered I/O for tiny one-shot queries and positional
+    /// reads for parallel or streamed record-group queries.
+    #[default]
+    Auto,
+    /// Ordinary buffered reads; portable, but streamed batches do not
+    /// retain a shared record-group session.
+    Buffered,
+    /// Persistent positional reads over one opened file identity.
+    Pread,
+    /// Persistent read-only memory map with normal OS advice.
+    Mmap,
+    /// Persistent read-only memory map with random-access advice.
+    MmapRandom,
+}
 
 // const GIT_VERSION: &str = git_version!();
 
@@ -45,33 +67,50 @@ fn style_pb(pb: ProgressBar) -> ProgressBar
     pb
 }
 
+#[cfg(unix)]
+fn advise_file(
+    file: &File,
+    advice: nix::fcntl::PosixFadviseAdvice,
+    context: &str,
+)
+{
+    if let Err(reason) = nix::fcntl::posix_fadvise(file, 0, 0, advice) {
+        // This is an optimization hint, not a prerequisite for correct I/O.
+        // Network and userspace filesystems may legitimately reject it.
+        log::debug!(
+            "Unable to apply file-access advice to {context}; continuing without it: {reason}"
+        );
+    }
+}
+
 fn inspect_incompatible_sfasta_profile(
     input: &str,
     strict: bool,
 ) -> Result<(), String>
 {
-    let sfasta = match SfastaParser::open(input) {
-        Ok(sfasta) => sfasta,
-        Err(reason) => {
-            let msg = format!(
+    let compression_profile =
+        match SfastaParser::inspect_compression_profile(input) {
+            Ok(compression_profile) => compression_profile,
+            Err(reason) => {
+                let msg = format!(
                 "Unable to inspect compression profile for {input}: {reason}"
             );
-            if strict {
-                return Err(msg);
+                if strict {
+                    return Err(msg);
+                }
+                log::warn!("{msg}");
+                return Ok(());
             }
-            log::warn!("{msg}");
-            return Ok(());
-        }
-    };
+        };
 
-    if sfasta.compression_profile.is_supported() {
+    if compression_profile.is_supported() {
         return Ok(());
     }
 
-    let compatibility = sfasta.compression_profile.compatibility_matrix();
+    let compatibility = compression_profile.compatibility_matrix();
     let msg = format!(
         "Input file {input} uses a custom/unknown compression profile: {} ({})",
-        sfasta.compression_profile.short_name(),
+        compression_profile.short_name(),
         compatibility.description
     );
     let mut details = String::new();
@@ -98,7 +137,7 @@ fn inspect_incompatible_sfasta_profile(
 
     log::warn!(
         "Input file {input} uses a custom/unknown compression profile: {} ({})",
-        sfasta.compression_profile.short_name(),
+        compression_profile.short_name(),
         compatibility.description
     );
     if !compatibility.id_index_lookup_supported {
@@ -129,15 +168,8 @@ struct Cli
     command: Commands,
 }
 
-#[derive(Clone, Debug, ValueEnum)]
-enum PageGeometryMode
-{
-    Random,
-    Balanced,
-    Archive,
-}
-
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // Clap owns this one-shot command value.
 enum Commands
 {
     /// Adds files to myapp
@@ -174,8 +206,9 @@ enum Commands
         /// --ids-file or --stdin.
         ids: Vec<String>,
         #[clap(long = "async")]
-        /// Use async index page fetch path (recommended for random
-        /// workloads with many threads).
+        /// Use the legacy paged-index async path. Current
+        /// record-group files already use grouped parallel
+        /// reads.
         async_mode: bool,
         /// Read query IDs from a UTF-8 text file (one or more IDs per
         /// line).
@@ -186,6 +219,9 @@ enum Commands
         stdin: bool,
         #[clap(short, long, default_value_t = 1)]
         threads: usize,
+        /// Random-read backend for current record-group files.
+        #[clap(long, value_enum, default_value_t = RandomIoBackend::Auto)]
+        io_backend: RandomIoBackend,
         /// Wrap FASTA sequence output at this many bases per line.
         #[clap(long, default_value_t = 60)]
         line_length: usize,
@@ -200,6 +236,20 @@ enum Commands
     {
         input: String,
 
+        /// Output path (defaults to INPUT with a .sfasta extension)
+        #[clap(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Directory for the same-filesystem staging file used during
+        /// atomic output replacement
+        #[clap(long, value_name = "DIR")]
+        temp_dir: Option<PathBuf>,
+
+        /// Omit IDs and header suffixes; retain ordinal sequence
+        /// access
+        #[clap(long)]
+        sequence_only: bool,
+
         /// Number of compression threads (Total usage will be this +
         /// 2, typically)
         #[clap(short, long)]
@@ -210,55 +260,65 @@ enum Commands
         #[clap(long)]
         metadata: Option<String>,
 
+        /// Omit the ID hash index; ordinal and linear access remain
+        /// available.
         #[clap(short, long)]
         noindex: bool,
 
-        /// Fast compression profile
+        /// Fast Zstd profile with coarser record-group chunks
         #[clap(long)]
         fast: bool,
         /// DNA-oriented default profile using masked 2-bit packing
         #[clap(long)]
         default_dna: bool,
-        /// Fastest compression profile
+        /// Fastest Zstd profile using negative compression level and
+        /// coarse chunks
         #[clap(long)]
         fastest: bool,
-        /// Small compression profile
+        /// Size-oriented Zstd-9 profile with 1 MiB record groups
         #[clap(long)]
         small: bool,
-        /// Smallest compression profile
+        /// Size-first XZ-9 profile with 2 MiB record groups
         #[clap(long)]
         smallest: bool,
-        /// Archive-oriented XZ compression profile
+        /// Archive-oriented XZ-9 profile with whole-group payloads
         #[clap(long)]
         archive_xz: bool,
-        /// Archive-oriented DNA compression profile using masked
-        /// 2-bit packing
+        /// Archive-oriented DNA profile using whole-group payloads
+        /// and masked 2-bit packing
         #[clap(long)]
         archive_dna: bool,
-        /// Archive-oriented compression profile
+        /// Archive-oriented Zstd-22 profile with 4 MiB whole groups
         #[clap(long)]
         archive: bool,
 
-        /// Use a custom profile (in YAML format)
+        /// Use a custom base profile (YAML; mutually exclusive with
+        /// built-in profiles)
         #[clap(short, long)]
         profile: Option<String>,
 
-        /// Use compact record-group layout for best size and linear
-        /// output
+        /// Apply compact record-group geometry; preserve base-profile
+        /// lane codecs and transforms
         #[clap(long)]
         rg_compact: bool,
 
-        /// Use balanced record-group layout for default random/linear
-        /// tradeoff
+        /// Apply balanced record-group geometry; preserve
+        /// base-profile lane codecs and transforms
         #[clap(long)]
         rg_balanced: bool,
 
-        /// Use random-access record-group layout
+        /// Apply random-access record-group geometry; preserve
+        /// base-profile lane codecs and transforms
         #[clap(long)]
         rg_random: bool,
 
-        /// Use fast random-access record-group layout with larger
-        /// files
+        /// Apply adaptive random-access geometry: 48 KiB chunks
+        /// within long records and 64 KiB chunks across short records
+        #[clap(long)]
+        rg_adaptive: bool,
+
+        /// Apply fast-random record-group geometry; preserve
+        /// base-profile lane codecs and transforms
         #[clap(long)]
         rg_fast_random: bool,
 
@@ -271,95 +331,60 @@ enum Commands
         #[clap(long)]
         parse_buffer_kb: Option<usize>,
 
-        /// Minimum contiguous same-length run before fixed-layout
-        /// SeqLoc compaction is used. Set to 0 to disable.
-        #[clap(long, default_value_t = 32)]
-        fixed_layout_min_run: usize,
-
-        /// Named page-geometry policy for SeqLoc and ordinal-ID paged
-        /// stores. Explicit numeric page/restart flags
-        /// override this.
-        #[clap(long, value_enum)]
-        page_geometry: Option<PageGeometryMode>,
-
-        /// SeqLoc page target in records.
-        #[clap(long)]
-        seqlocs_page_target_records: Option<usize>,
-
-        /// SeqLoc restart interval in records.
-        #[clap(long)]
-        seqlocs_restart_interval: Option<usize>,
-
-        /// Ordinal ID page target in records.
-        #[clap(long)]
-        ordinal_id_page_target_records: Option<usize>,
-
-        /// Ordinal ID restart interval in records.
-        #[clap(long)]
-        ordinal_id_restart_interval: Option<usize>,
-
-        /// ID index B+ tree leaf order.
-        #[clap(long)]
-        id_index_order: Option<usize>,
-
-        /// ID index B+ tree internal branch factor.
-        #[clap(long)]
-        id_index_branch_factor: Option<usize>,
-
-        /// ID index front-coded restart interval.
-        #[clap(long)]
-        id_index_front_coded_restart: Option<usize>,
-
-        /// Zstandard compression for all. Prefer to use a profile
+        /// Override all lane codecs with Zstandard; preserve geometry
+        /// and transforms
         #[clap(long)]
         zstd: bool,
 
-        /// LZ4 compression for all
+        /// Override all lane codecs with LZ4; preserve geometry and
+        /// transforms
         #[clap(long)]
         lz4: bool,
 
-        /// XZ compression for all
+        /// Override all lane codecs with XZ; preserve geometry and
+        /// transforms
         #[clap(long)]
         xz: bool,
 
-        /// Brotli compression for all
+        /// Override all lane codecs with Brotli
         #[clap(long)]
         brotli: bool,
 
-        /// Snappy compression for all
+        /// Override all lane codecs with Snappy
         #[clap(long)]
         snappy: bool,
 
-        /// GZIP compression for all
+        /// Override all lane codecs with GZIP
         #[clap(long)]
         gzip: bool,
 
-        /// BZIP2 compression for all
+        /// Override all lane codecs with BZIP2
         #[clap(long)]
         bzip2: bool,
 
-        /// OpenZL compression for all
+        /// Override all lane codecs with OpenZL
         #[clap(long)]
         openzl: bool,
 
-        /// Disable compression
+        /// Override all lane codecs to disable compression
         #[clap(long)]
         nocompression: bool,
 
-        /// Compression level for all
+        /// Compression level for the selected manual codec
         #[clap(short, long)]
         level: Option<i8>,
 
-        /// Create a dictionary for the block stores?
+        /// Train a Zstd dictionary for the sequence lane.
         #[clap(long)]
         dict: bool,
 
-        /// Number of sample blocks to take for dictionary training
+        /// Maximum number of input records sampled for dictionary
+        /// training.
         #[clap(long)]
         #[clap(default_value_t = 100)]
         dict_samples: u64,
 
-        /// Dict size in kb
+        /// Dictionary size in KiB.
         #[clap(long)]
         #[clap(default_value_t = 110)]
         dict_size: u64,
@@ -370,7 +395,11 @@ enum Commands
     },
     Stats
     {
-        input: String
+        /// Rescan every record-group lane directory and verify the
+        /// persisted accounting summary
+        #[clap(long)]
+        exact: bool,
+        input: String,
     },
     Bp
     {
@@ -427,6 +456,7 @@ fn main()
             stdin,
             async_mode,
             threads,
+            io_backend,
             line_length,
             no_wrap,
             strict,
@@ -437,12 +467,16 @@ fn main()
             stdin,
             async_mode,
             threads,
+            io_backend,
             line_length,
             no_wrap,
             strict,
         ),
         Commands::Convert {
             input,
+            output,
+            temp_dir,
+            sequence_only,
             threads,
             noindex,
             fast,
@@ -457,6 +491,7 @@ fn main()
             rg_compact,
             rg_balanced,
             rg_random,
+            rg_adaptive,
             rg_fast_random,
             blocksize,
             zstd,
@@ -474,17 +509,11 @@ fn main()
             metadata,
             lz4,
             parse_buffer_kb,
-            fixed_layout_min_run,
-            page_geometry,
-            seqlocs_page_target_records,
-            seqlocs_restart_interval,
-            ordinal_id_page_target_records,
-            ordinal_id_restart_interval,
-            id_index_order,
-            id_index_branch_factor,
-            id_index_front_coded_restart,
         } => convert(
             &input,
+            output,
+            temp_dir,
+            sequence_only,
             threads as usize,
             noindex,
             fast,
@@ -499,6 +528,7 @@ fn main()
             rg_compact,
             rg_balanced,
             rg_random,
+            rg_adaptive,
             rg_fast_random,
             blocksize,
             zstd,
@@ -516,18 +546,9 @@ fn main()
             dict_size,
             metadata,
             parse_buffer_kb,
-            fixed_layout_min_run,
-            page_geometry,
-            seqlocs_page_target_records,
-            seqlocs_restart_interval,
-            ordinal_id_page_target_records,
-            ordinal_id_restart_interval,
-            id_index_order,
-            id_index_branch_factor,
-            id_index_front_coded_restart,
         ),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
-        Commands::Stats { input } => stats(&input),
+        Commands::Stats { input, exact } => stats(&input, exact),
         Commands::Bp { input: _ } => unsupported_subcommand("bp"),
         Commands::Index { input: _ } => unsupported_subcommand("index"),
         Commands::Split {
@@ -815,33 +836,18 @@ fn run_faidx_batch(
     threads: usize,
     async_mode: bool,
     line_length: usize,
+    session: Option<&mut SfastaReadSession>,
 ) -> Result<(usize, usize), String>
 {
-    let sfasta_filename = input.to_string();
     let mut missing = 0usize;
-    let sequences = {
-        let file = File::open(&sfasta_filename)
-            .map_err(|why| format!("Unable to open file: {why}"))?;
-        let mut sfasta =
-            SfastaParser::open_from_buffer(BufReader::new(file))
-                .map_err(|why| format!("Unable to open sfasta: {why}"))?;
-        if sfasta.record_groups.is_some() && sfasta.has_quality_scores() {
-            let borrowed =
-                query_ids.iter().map(String::as_str).collect::<Vec<_>>();
-            sfasta
-                .get_sequence_by_ids(&borrowed)
-                .map_err(|why| format!("Unable to execute faidx: {why}"))?
-        } else {
-            drop(sfasta);
-            SfastaParser::get_sequence_by_ids_parallel(
-                &sfasta_filename,
-                query_ids,
-                threads,
-                async_mode,
-            )
-            .map_err(|why| format!("Unable to execute faidx: {why}"))?
-        }
-    };
+    let sequences = if let Some(session) = session {
+        session.get_sequence_by_ids_parallel(query_ids, threads)
+    } else {
+        SfastaParser::get_sequence_by_ids_parallel(
+            input, query_ids, threads, async_mode,
+        )
+    }
+    .map_err(|why| format!("Unable to execute faidx: {why}"))?;
 
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
@@ -864,10 +870,14 @@ fn run_faidx_batch(
     Ok((found, missing))
 }
 
-fn stats(input: &str) -> CliResult
+fn stats(input: &str, exact: bool) -> CliResult
 {
-    let stats = inspect_sfasta_file(input)
-        .map_err(|reason| format!("Unable to inspect {input}: {reason}"))?;
+    let stats = if exact {
+        inspect_sfasta_file_exact(input)
+    } else {
+        inspect_sfasta_file(input)
+    }
+    .map_err(|reason| format!("Unable to inspect {input}: {reason}"))?;
 
     println!("file: {input}");
     println!("version: {}", stats.version);
@@ -1028,6 +1038,156 @@ fn stats(input: &str) -> CliResult
             stats.file_bytes,
             Some(&detail),
         );
+        print_line(
+            "  section_hdr",
+            store.section_header_bytes,
+            store.total_bytes,
+            None,
+        );
+        if store.dictionary_bytes > 0 {
+            print_line(
+                "  dictionaries",
+                store.dictionary_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
+        print_line(
+            "  payload",
+            store.group_payload_bytes,
+            store.total_bytes,
+            None,
+        );
+        print_line(
+            "    group_hdr",
+            store.group_header_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    id_lane",
+            store.ids_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    header_lane",
+            store.headers_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    record_meta",
+            store.record_metadata_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    seq_meta",
+            store.sequence_metadata_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    seq_chunk_tbl",
+            store.sequence_chunk_metadata_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        print_line(
+            "    seq_payload",
+            store.sequence_payload_bytes,
+            store.group_payload_bytes,
+            None,
+        );
+        if store.quality_chunk_metadata_bytes > 0
+            || store.quality_payload_bytes > 0
+        {
+            print_line(
+                "    qual_chunk_tbl",
+                store.quality_chunk_metadata_bytes,
+                store.group_payload_bytes,
+                None,
+            );
+            print_line(
+                "    qual_payload",
+                store.quality_payload_bytes,
+                store.group_payload_bytes,
+                None,
+            );
+        }
+        if store.ordinal_length_index_bytes > 0 {
+            let detail = format!(
+                "logical={} fixed_pages={} packed_pages={}",
+                store.ordinal_length_logical_bytes,
+                store.ordinal_length_fixed_pages,
+                store.ordinal_length_packed_pages,
+            );
+            print_line(
+                "  ordinal_lens",
+                store.ordinal_length_index_bytes,
+                store.total_bytes,
+                Some(&detail),
+            );
+            print_line(
+                "    payload",
+                store.ordinal_length_payload_bytes,
+                store.ordinal_length_index_bytes,
+                None,
+            );
+            print_line(
+                "    directory",
+                store.ordinal_length_directory_bytes,
+                store.ordinal_length_index_bytes,
+                None,
+            );
+            print_line(
+                "    footer",
+                store.ordinal_length_footer_bytes,
+                store.ordinal_length_index_bytes,
+                None,
+            );
+        }
+        print_line(
+            "  group_table",
+            store.group_table_bytes,
+            store.total_bytes,
+            None,
+        );
+        print_line(
+            "  hash_header",
+            store.hash_header_bytes,
+            store.total_bytes,
+            None,
+        );
+        print_line(
+            "  hash_buckets",
+            store.hash_bucket_bytes,
+            store.total_bytes,
+            None,
+        );
+        print_line(
+            "  hash_entries",
+            store.hash_entry_bytes,
+            store.total_bytes,
+            None,
+        );
+        if store.accounting_footer_bytes > 0 {
+            print_line(
+                "  accounting",
+                store.accounting_footer_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
+        if store.residual_bytes > 0 {
+            print_line(
+                "  residual",
+                store.residual_bytes,
+                store.total_bytes,
+                None,
+            );
+        }
     }
 
     print_line("accounted", stats.accounted_bytes, stats.file_bytes, None);
@@ -1130,6 +1290,47 @@ fn log_sfasta_stats_debug(path: &Path)
             index.page_count
         );
     }
+    if let Some(store) = &stats.record_groups {
+        log::debug!(
+            "  record_groups total={} accounted={} residual={} entries={} groups={} section_header={} dictionaries={} payload={} group_table={} hash_header={} hash_buckets={} hash_entries={}",
+            store.total_bytes,
+            store.accounted_bytes,
+            store.residual_bytes,
+            store.entries,
+            store.groups,
+            store.section_header_bytes,
+            store.dictionary_bytes,
+            store.group_payload_bytes,
+            store.group_table_bytes,
+            store.hash_header_bytes,
+            store.hash_bucket_bytes,
+            store.hash_entry_bytes,
+        );
+        log::debug!(
+            "    group_header={} ids={} headers={} record_metadata={} sequence_metadata={} sequence_chunk_metadata={} sequence_payload={} quality_chunk_metadata={} quality_payload={}",
+            store.group_header_bytes,
+            store.ids_bytes,
+            store.headers_bytes,
+            store.record_metadata_bytes,
+            store.sequence_metadata_bytes,
+            store.sequence_chunk_metadata_bytes,
+            store.sequence_payload_bytes,
+            store.quality_chunk_metadata_bytes,
+            store.quality_payload_bytes,
+        );
+        if store.ordinal_length_index_bytes > 0 {
+            log::debug!(
+                "    ordinal_lengths={} payload={} directory={} footer={} logical={} fixed_pages={} packed_pages={}",
+                store.ordinal_length_index_bytes,
+                store.ordinal_length_payload_bytes,
+                store.ordinal_length_directory_bytes,
+                store.ordinal_length_footer_bytes,
+                store.ordinal_length_logical_bytes,
+                store.ordinal_length_fixed_pages,
+                store.ordinal_length_packed_pages,
+            );
+        }
+    }
 }
 
 // NOTE: Subsequence support
@@ -1141,6 +1342,7 @@ fn faidx(
     stdin_ids: bool,
     async_mode: bool,
     threads: usize,
+    io_backend: RandomIoBackend,
     line_length: usize,
     no_wrap: bool,
     strict: bool,
@@ -1152,6 +1354,22 @@ fn faidx(
     if line_length == 0 {
         return Err("--line-length must be greater than 0".to_string());
     }
+
+    let auto_session = threads > 1
+        || ids_file.is_some()
+        || stdin_ids
+        || ids.len() >= DEFAULT_FAIDX_QUERY_BATCH_SIZE;
+    let mut session = match io_backend {
+        RandomIoBackend::Auto if auto_session => {
+            SfastaReadSession::try_open_pread(input)?
+        }
+        RandomIoBackend::Auto | RandomIoBackend::Buffered => None,
+        RandomIoBackend::Pread => SfastaReadSession::try_open_pread(input)?,
+        RandomIoBackend::Mmap => SfastaReadSession::try_open_mmap(input)?,
+        RandomIoBackend::MmapRandom => {
+            SfastaReadSession::try_open_mmap_random(input)?
+        }
+    };
 
     let mut total_queries = 0usize;
     let mut total_missing = 0usize;
@@ -1168,6 +1386,7 @@ fn faidx(
             threads,
             async_mode,
             line_length,
+            session.as_mut(),
         )?;
         total_missing = missing;
 
@@ -1188,6 +1407,7 @@ fn faidx(
             threads,
             async_mode,
             line_length,
+            session.as_mut(),
         )
         .map_err(|reason| format!("Unable to execute faidx: {reason}"))?;
         total_missing += missing;
@@ -1210,6 +1430,7 @@ fn faidx(
                 threads,
                 async_mode,
                 line_length,
+                session.as_mut(),
             )
             .map_err(|reason| {
                 format!("Unable to process query batch: {reason}")
@@ -1234,6 +1455,7 @@ fn faidx(
                 threads,
                 async_mode,
                 line_length,
+                session.as_mut(),
             )
             .map_err(|reason| {
                 format!("Unable to process query batch: {reason}")
@@ -1288,6 +1510,384 @@ fn format_faidx_record(
     out
 }
 
+const PARALLEL_VIEW_RECORDS_PER_JOB: usize = 8192;
+const PARALLEL_VIEW_OUTPUT_CHUNK_BYTES: usize = 1 << 20;
+const PARALLEL_VIEW_BUFFERED_CHUNKS_PER_JOB: usize = 4;
+
+#[derive(Clone, Copy)]
+enum ViewOutputFormat
+{
+    Fasta
+    {
+        line_length: usize,
+    },
+    Fastq,
+}
+
+enum ViewOutputPacket
+{
+    Data(Vec<u8>),
+    Done(Result<(), String>),
+}
+
+struct ViewJob
+{
+    start: usize,
+    end: usize,
+    output: Sender<ViewOutputPacket>,
+}
+
+struct ChunkedViewWriter
+{
+    output: Sender<ViewOutputPacket>,
+    pending: Vec<u8>,
+}
+
+impl ChunkedViewWriter
+{
+    fn new(output: Sender<ViewOutputPacket>) -> Self
+    {
+        Self {
+            output,
+            pending: Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
+        }
+    }
+
+    fn send(&self, chunk: Vec<u8>) -> std::io::Result<()>
+    {
+        self.output
+            .send(ViewOutputPacket::Data(chunk))
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "parallel view output receiver closed",
+                )
+            })
+    }
+
+    fn finish(mut self, result: Result<(), String>)
+    {
+        let result = match result {
+            Ok(()) => self.flush().map_err(|reason| {
+                format!("Unable to buffer view output: {reason}")
+            }),
+            Err(reason) => Err(reason),
+        };
+        let _ = self.output.send(ViewOutputPacket::Done(result));
+    }
+}
+
+impl Write for ChunkedViewWriter
+{
+    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize>
+    {
+        let input_len = buf.len();
+        if !self.pending.is_empty() {
+            let take = buf
+                .len()
+                .min(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&buf[..take]);
+            buf = &buf[take..];
+            if self.pending.len() == PARALLEL_VIEW_OUTPUT_CHUNK_BYTES {
+                let chunk = std::mem::replace(
+                    &mut self.pending,
+                    Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
+                );
+                self.send(chunk)?;
+            }
+        }
+
+        while buf.len() >= PARALLEL_VIEW_OUTPUT_CHUNK_BYTES {
+            self.send(buf[..PARALLEL_VIEW_OUTPUT_CHUNK_BYTES].to_vec())?;
+            buf = &buf[PARALLEL_VIEW_OUTPUT_CHUNK_BYTES..];
+        }
+        self.pending.extend_from_slice(buf);
+        Ok(input_len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()>
+    {
+        if !self.pending.is_empty() {
+            let chunk = std::mem::replace(
+                &mut self.pending,
+                Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
+            );
+            self.send(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+fn parallel_view_worker(
+    input: String,
+    jobs: Receiver<ViewJob>,
+    ready: Sender<Result<(), String>>,
+    format: ViewOutputFormat,
+    record_groups: Option<RecordGroupStore>,
+)
+{
+    enum ViewReader
+    {
+        Parsed(Sfasta<'static>),
+        RecordGroups
+        {
+            input: BufReader<File>,
+            store: RecordGroupStore,
+        },
+    }
+
+    let local = (|| -> Result<ViewReader, String> {
+        let file = File::open(&input)
+            .map_err(|reason| format!("Unable to open file: {reason}"))?;
+        #[cfg(unix)]
+        advise_file(
+            &file,
+            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
+            &input,
+        );
+
+        if let Some(store) = record_groups {
+            Ok(ViewReader::RecordGroups {
+                input: BufReader::new(file),
+                store,
+            })
+        } else {
+            SfastaParser::open_from_buffer(BufReader::new(file))
+                .map(ViewReader::Parsed)
+                .map_err(|reason| reason.to_string())
+        }
+    })();
+
+    let mut local = match local {
+        Ok(local) => {
+            let _ = ready.send(Ok(()));
+            local
+        }
+        Err(reason) => {
+            let _ = ready.send(Err(reason));
+            return;
+        }
+    };
+
+    for job in jobs {
+        let mut writer = ChunkedViewWriter::new(job.output);
+        let result = match (&mut local, format) {
+            (
+                ViewReader::Parsed(local),
+                ViewOutputFormat::Fasta { line_length },
+            ) => local
+                .write_fasta_range(&mut writer, job.start, job.end, line_length)
+                .map_err(|reason| reason.to_string()),
+            (ViewReader::Parsed(local), ViewOutputFormat::Fastq) => local
+                .write_fastq_range(&mut writer, job.start, job.end)
+                .map_err(|reason| reason.to_string()),
+            (
+                ViewReader::RecordGroups { input, store },
+                ViewOutputFormat::Fasta { line_length },
+            ) => store
+                .write_fasta_range(
+                    input,
+                    &mut writer,
+                    job.start,
+                    job.end,
+                    line_length,
+                )
+                .map_err(|reason| reason.to_string()),
+            (
+                ViewReader::RecordGroups { input, store },
+                ViewOutputFormat::Fastq,
+            ) => store
+                .write_fastq_range(input, &mut writer, job.start, job.end)
+                .map_err(|reason| reason.to_string()),
+        };
+        writer.finish(result);
+    }
+}
+
+fn stream_view_job<W>(
+    output: &Receiver<ViewOutputPacket>,
+    writer: &mut W,
+) -> Result<(), String>
+where
+    W: Write,
+{
+    loop {
+        match output.recv() {
+            Ok(ViewOutputPacket::Data(chunk)) => {
+                writer.write_all(&chunk).map_err(|reason| {
+                    format!("Unable to stream view output: {reason}")
+                })?;
+            }
+            Ok(ViewOutputPacket::Done(result)) => return result,
+            Err(_) => {
+                return Err(
+                    "Parallel view worker stopped before completing its job"
+                        .to_string(),
+                );
+            }
+        }
+    }
+}
+
+fn write_view_parallel<W>(
+    input: &str,
+    writer: &mut W,
+    ranges: Vec<(usize, usize)>,
+    threads: usize,
+    format: ViewOutputFormat,
+    record_groups: Option<&RecordGroupStore>,
+) -> Result<(), String>
+where
+    W: Write,
+{
+    if ranges.is_empty() {
+        return Ok(());
+    }
+
+    let threads = threads.max(1).min(ranges.len());
+    let (jobs_tx, jobs_rx) = bounded::<ViewJob>(threads);
+    let (ready_tx, ready_rx) = bounded::<Result<(), String>>(threads);
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let input = input.to_string();
+        let jobs = jobs_rx.clone();
+        let ready = ready_tx.clone();
+        let record_groups = record_groups.map(RecordGroupStore::fresh_worker);
+        handles.push(std::thread::spawn(move || {
+            parallel_view_worker(input, jobs, ready, format, record_groups);
+        }));
+    }
+    drop(jobs_rx);
+    drop(ready_tx);
+
+    let mut result = Ok(());
+    for _ in 0..threads {
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                result = Err(format!("Unable to start view worker: {reason}"));
+                break;
+            }
+            Err(_) => {
+                result = Err("View worker stopped during startup".to_string());
+                break;
+            }
+        }
+    }
+
+    let mut ranges = ranges.into_iter();
+    let mut pending = VecDeque::with_capacity(threads);
+    if result.is_ok() {
+        for _ in 0..threads {
+            let Some((start, end)) = ranges.next() else {
+                break;
+            };
+            let (output_tx, output_rx) =
+                bounded(PARALLEL_VIEW_BUFFERED_CHUNKS_PER_JOB);
+            if jobs_tx
+                .send(ViewJob {
+                    start,
+                    end,
+                    output: output_tx,
+                })
+                .is_err()
+            {
+                result = Err("All parallel view workers stopped".to_string());
+                break;
+            }
+            pending.push_back(output_rx);
+        }
+    }
+
+    while result.is_ok() {
+        let Some(output) = pending.pop_front() else {
+            break;
+        };
+        if let Err(reason) = stream_view_job(&output, writer) {
+            result = Err(reason);
+            break;
+        }
+
+        if let Some((start, end)) = ranges.next() {
+            let (output_tx, output_rx) =
+                bounded(PARALLEL_VIEW_BUFFERED_CHUNKS_PER_JOB);
+            if jobs_tx
+                .send(ViewJob {
+                    start,
+                    end,
+                    output: output_tx,
+                })
+                .is_err()
+            {
+                result = Err("All parallel view workers stopped".to_string());
+                break;
+            }
+            pending.push_back(output_rx);
+        }
+    }
+
+    drop(pending);
+    drop(jobs_tx);
+    for handle in handles {
+        if handle.join().is_err() && result.is_ok() {
+            result = Err("Parallel view worker panicked".to_string());
+        }
+    }
+    result
+}
+
+fn fixed_view_ordinal_ranges(total: usize) -> Vec<(usize, usize)>
+{
+    (0..total)
+        .step_by(PARALLEL_VIEW_RECORDS_PER_JOB)
+        .map(|start| {
+            (
+                start,
+                start
+                    .saturating_add(PARALLEL_VIEW_RECORDS_PER_JOB)
+                    .min(total),
+            )
+        })
+        .collect()
+}
+
+fn coalesce_view_group_ranges(
+    group_ranges: &[(usize, usize)],
+) -> Vec<(usize, usize)>
+{
+    let mut jobs = Vec::new();
+    let mut current: Option<(usize, usize, usize)> = None;
+    for &(start, end) in group_ranges {
+        if start >= end {
+            continue;
+        }
+
+        if let Some((job_start, job_end, records)) = current.take() {
+            if start != job_end {
+                jobs.push((job_start, job_end));
+                current = Some((start, end, end - start));
+            } else {
+                current =
+                    Some((job_start, end, records.saturating_add(end - start)));
+            }
+        } else {
+            current = Some((start, end, end - start));
+        }
+
+        if current.is_some_and(|(_, _, records)| {
+            records >= PARALLEL_VIEW_RECORDS_PER_JOB
+        }) {
+            let (job_start, job_end, _) = current.take().unwrap();
+            jobs.push((job_start, job_end));
+        }
+    }
+
+    if let Some((start, end, _)) = current {
+        jobs.push((start, end));
+    }
+    jobs
+}
+
 // NOTE: Line length is currently fixed in this path.
 fn view(
     input: &str,
@@ -1306,13 +1906,11 @@ fn view(
         .map_err(|reason| format!("Unable to open file: {reason}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &in_buf,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
-    )
-    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
+        sfasta_filename,
+    );
 
     let mut sfasta = SfastaParser::open_from_buffer(BufReader::new(in_buf))
         .map_err(|reason| format!("Unable to open sfasta: {reason}"))?;
@@ -1328,99 +1926,48 @@ fn view(
 
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
+    let total = sfasta.sequence_count();
+    let parallel_ranges = if threads > 1 {
+        if let Some(record_groups) = sfasta.record_groups.as_ref() {
+            coalesce_view_group_ranges(&record_groups.group_ordinal_ranges())
+        } else {
+            fixed_view_ordinal_ranges(total)
+        }
+    } else {
+        Vec::new()
+    };
+    let use_parallel = parallel_ranges.len() > 1;
+    let parallel_record_groups = if use_parallel {
+        sfasta.record_groups.take()
+    } else {
+        None
+    };
     if fastq {
-        if threads > 1 {
-            let total = sfasta.sequence_count();
-            let threads = threads.max(1).min(total.max(1));
-            let ranges = split_ranges(total, threads);
-            let mut handles = Vec::with_capacity(ranges.len());
-            for (start, end) in ranges {
-                let input = input.to_string();
-                handles.push(std::thread::spawn(
-                    move || -> Result<Vec<u8>, String> {
-                        let file = File::open(&input)
-                            .map_err(|e| format!("Unable to open file: {e}"))?;
-                        #[cfg(unix)]
-                        nix::fcntl::posix_fadvise(
-                            &file,
-                            0,
-                            0,
-                            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
-                        )
-                        .map_err(|e| format!("Fadvise Failed: {e}"))?;
-
-                        let mut local = SfastaParser::open_from_buffer(
-                            BufReader::new(file),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let mut buf = Vec::new();
-                        local
-                            .write_fastq_range(&mut buf, start, end)
-                            .map_err(|e| e.to_string())?;
-                        Ok(buf)
-                    },
-                ));
-            }
-
-            for handle in handles {
-                let chunk = handle
-                    .join()
-                    .map_err(|_| "FASTQ export worker panicked".to_string())?
-                    .map_err(|reason| {
-                        format!("FASTQ export worker failed: {reason}")
-                    })?;
-                stdout.write_all(&chunk).map_err(|reason| {
-                    format!("Unable to stream FASTQ output: {reason}")
-                })?;
-            }
+        if use_parallel {
+            drop(sfasta);
+            write_view_parallel(
+                input,
+                &mut stdout,
+                parallel_ranges,
+                threads,
+                ViewOutputFormat::Fastq,
+                parallel_record_groups.as_ref(),
+            )?;
         } else {
             sfasta.write_fastq(&mut stdout).map_err(|reason| {
                 format!("Unable to stream FASTQ output: {reason}")
             })?;
         }
-    } else if threads > 1 {
-        let total = sfasta.sequence_count();
-        let threads = threads.max(1).min(total.max(1));
-        let ranges = split_ranges(total, threads);
-        let mut handles = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            let input = input.to_string();
-            handles.push(std::thread::spawn(
-                move || -> Result<Vec<u8>, String> {
-                    let file = File::open(&input)
-                        .map_err(|e| format!("Unable to open file: {e}"))?;
-                    #[cfg(unix)]
-                    nix::fcntl::posix_fadvise(
-                        &file,
-                        0,
-                        0,
-                        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
-                    )
-                    .map_err(|e| format!("Fadvise Failed: {e}"))?;
-
-                    let mut local =
-                        SfastaParser::open_from_buffer(BufReader::new(file))
-                            .map_err(|e| e.to_string())?;
-                    let mut buf = Vec::new();
-                    local
-                        .write_fasta_range(&mut buf, start, end, line_length)
-                        .map_err(|e| e.to_string())?;
-                    Ok(buf)
-                },
-            ));
-        }
-
-        for handle in handles {
-            let chunk = handle
-                .join()
-                .map_err(|_| "FASTA export worker panicked".to_string())?
-                .map_err(|reason| {
-                    format!("FASTA export worker failed: {reason}")
-                })?;
-            stdout.write_all(&chunk).map_err(|reason| {
-                format!("Unable to stream FASTA output: {reason}")
-            })?;
-        }
+    } else if use_parallel {
+        drop(sfasta);
+        write_view_parallel(
+            input,
+            &mut stdout,
+            parallel_ranges,
+            threads,
+            ViewOutputFormat::Fasta { line_length },
+            parallel_record_groups.as_ref(),
+        )?;
     } else {
         sfasta
             .write_fasta(&mut stdout, line_length)
@@ -1435,24 +1982,6 @@ fn view(
     Ok(())
 }
 
-fn split_ranges(total: usize, parts: usize) -> Vec<(usize, usize)>
-{
-    let parts = parts.max(1);
-    let base = total / parts;
-    let extra = total % parts;
-    let mut start = 0usize;
-    let mut out = Vec::with_capacity(parts);
-    for i in 0..parts {
-        let len = base + usize::from(i < extra);
-        let end = start + len;
-        if start != end {
-            out.push((start, end));
-        }
-        start = end;
-    }
-    out
-}
-
 fn list(input: &str, strict: bool) -> CliResult
 {
     inspect_incompatible_sfasta_profile(input, strict)?;
@@ -1463,13 +1992,11 @@ fn list(input: &str, strict: bool) -> CliResult
         .map_err(|reason| format!("Unable to open file: {reason}"))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &in_buf,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-    )
-    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
+        sfasta_filename,
+    );
 
     let in_buf = BufReader::new(in_buf);
     let mut sfasta = SfastaParser::open_from_buffer(in_buf)
@@ -1479,12 +2006,19 @@ fn list(input: &str, strict: bool) -> CliResult
         return Err("File is empty or corrupt".to_string());
     }
 
+    let stdout = std::io::stdout();
+    let mut stdout = std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
     for i in 0..sfasta.len() {
         let id = sfasta
             .get_id_by_ordinal(i as u32)
             .map_err(|reason| format!("Unable to fetch ID: {reason}"))?;
-        println!("{}", id);
+        writeln!(stdout, "{id}").map_err(|reason| {
+            format!("Unable to write list output: {reason}")
+        })?;
     }
+    stdout
+        .flush()
+        .map_err(|reason| format!("Unable to flush list output: {reason}"))?;
 
     Ok(())
 }
@@ -1492,9 +2026,139 @@ fn list(input: &str, strict: bool) -> CliResult
 // NOTE: Set metadata
 // NOTE: Set masking option
 // NOTE: Set block sizes, index compression type, etc...
+fn select_single_option<T: Copy>(
+    options: &[(bool, T, &'static str)],
+    description: &str,
+) -> Result<Option<(T, &'static str)>, String>
+{
+    let selected = options
+        .iter()
+        .filter(|(enabled, _, _)| *enabled)
+        .map(|(_, value, name)| (*value, *name))
+        .collect::<Vec<_>>();
+    if selected.len() > 1 {
+        let names = selected
+            .iter()
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Choose at most one {description}; selected {names}"
+        ));
+    }
+    Ok(selected.into_iter().next())
+}
+
+fn built_in_compression_profile(
+    kind: CompressionProfileKind,
+) -> CompressionProfile
+{
+    match kind {
+        CompressionProfileKind::Default => CompressionProfile::preset_default(),
+        CompressionProfileKind::DefaultDna => CompressionProfile::default_dna(),
+        CompressionProfileKind::Fast => CompressionProfile::fast(),
+        CompressionProfileKind::Fastest => CompressionProfile::fastest(),
+        CompressionProfileKind::Small => CompressionProfile::small(),
+        CompressionProfileKind::Smallest => CompressionProfile::smallest(),
+        CompressionProfileKind::Archive => CompressionProfile::archive(),
+        CompressionProfileKind::ArchiveXz => CompressionProfile::archive_xz(),
+        CompressionProfileKind::ArchiveDna => CompressionProfile::archive_dna(),
+        CompressionProfileKind::Custom => {
+            unreachable!("custom profiles are loaded from YAML")
+        }
+    }
+}
+
+fn validate_conversion_destination(
+    input: &Path,
+    destination: &Path,
+    temp_dir: Option<&Path>,
+) -> CliResult
+{
+    if destination.as_os_str().is_empty() {
+        return Err("Output path must not be empty".to_string());
+    }
+    if destination.is_dir() {
+        return Err(format!(
+            "Output path is a directory: {}",
+            destination.display()
+        ));
+    }
+
+    let destination_dir = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let destination_dir_metadata =
+        fs::metadata(destination_dir).map_err(|reason| {
+            format!(
+                "Unable to access output directory {}: {reason}",
+                destination_dir.display()
+            )
+        })?;
+    if !destination_dir_metadata.is_dir() {
+        return Err(format!(
+            "Output parent is not a directory: {}",
+            destination_dir.display()
+        ));
+    }
+
+    if let Some(temp_dir) = temp_dir {
+        match fs::metadata(temp_dir) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "Temporary output path is not a directory: {}",
+                    temp_dir.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(reason) if reason.kind() == std::io::ErrorKind::NotFound => {}
+            Err(reason) => {
+                return Err(format!(
+                    "Unable to access temporary output directory {}: {reason}",
+                    temp_dir.display()
+                ));
+            }
+        }
+    }
+
+    let input_canonical = fs::canonicalize(input)
+        .map_err(|reason| format!("Unable to resolve input path: {reason}"))?;
+    match fs::canonicalize(destination) {
+        Ok(destination_canonical)
+            if destination_canonical == input_canonical =>
+        {
+            return Err("Input and output paths must be different".to_string());
+        }
+        Ok(_) => {}
+        Err(reason) if reason.kind() == std::io::ErrorKind::NotFound => {}
+        Err(reason) => {
+            return Err(format!("Unable to resolve output path: {reason}"));
+        }
+    }
+
+    #[cfg(unix)]
+    if let Ok(destination_metadata) = fs::metadata(destination) {
+        use std::os::unix::fs::MetadataExt;
+
+        let input_metadata = fs::metadata(input)
+            .map_err(|reason| format!("Unable to inspect input: {reason}"))?;
+        if input_metadata.dev() == destination_metadata.dev()
+            && input_metadata.ino() == destination_metadata.ino()
+        {
+            return Err("Input and output paths must be different".to_string());
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert(
     fasta_filename: &str,
+    output: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
+    sequence_only: bool,
     threads: usize,
     noindex: bool,
     fast: bool,
@@ -1509,6 +2173,7 @@ fn convert(
     rg_compact: bool,
     rg_balanced: bool,
     rg_random: bool,
+    rg_adaptive: bool,
     rg_fast_random: bool,
     blocksize: Option<u32>,
     zstd: bool,
@@ -1526,317 +2191,185 @@ fn convert(
     dict_size: u64,
     metadata: Option<String>,
     parse_buffer_kb: Option<usize>,
-    fixed_layout_min_run: usize,
-    page_geometry: Option<PageGeometryMode>,
-    seqlocs_page_target_records: Option<usize>,
-    seqlocs_restart_interval: Option<usize>,
-    ordinal_id_page_target_records: Option<usize>,
-    ordinal_id_restart_interval: Option<usize>,
-    id_index_order: Option<usize>,
-    id_index_branch_factor: Option<usize>,
-    id_index_front_coded_restart: Option<usize>,
 ) -> CliResult
 {
-    let fs_metadata = fs::metadata(fasta_filename)
-        .map_err(|reason| format!("Unable to get filesize: {reason}"))?;
-    let pb = ProgressBar::new(fs_metadata.len());
-    let pb = style_pb(pb);
+    if threads == 0 {
+        return Err("--threads must be at least 1".to_string());
+    }
 
-    let path = Path::new(fasta_filename);
-    let output_name = path.with_extension("sfasta");
-    let output = File::create(&output_name).map_err(|why| {
-        format!("Unable to create {}: {why}", output_name.display())
-    })?;
+    let base_profile = select_single_option(
+        &[
+            (fast, CompressionProfileKind::Fast, "--fast"),
+            (
+                default_dna,
+                CompressionProfileKind::DefaultDna,
+                "--default-dna",
+            ),
+            (fastest, CompressionProfileKind::Fastest, "--fastest"),
+            (small, CompressionProfileKind::Small, "--small"),
+            (smallest, CompressionProfileKind::Smallest, "--smallest"),
+            (archive, CompressionProfileKind::Archive, "--archive"),
+            (
+                archive_xz,
+                CompressionProfileKind::ArchiveXz,
+                "--archive-xz",
+            ),
+            (
+                archive_dna,
+                CompressionProfileKind::ArchiveDna,
+                "--archive-dna",
+            ),
+        ],
+        "base compression profile",
+    )?;
+    if profile.is_some() {
+        if let Some((_, name)) = base_profile {
+            return Err(format!(
+                "Choose at most one base compression profile; --profile cannot be combined with {name}"
+            ));
+        }
+    }
 
-    let (_, buf) = generic_open_file_pb(pb, fasta_filename)?;
+    let record_group_layout = select_single_option(
+        &[
+            (rg_compact, RecordGroupPreset::Compact, "--rg-compact"),
+            (rg_balanced, RecordGroupPreset::Balanced, "--rg-balanced"),
+            (rg_random, RecordGroupPreset::Random, "--rg-random"),
+            (rg_adaptive, RecordGroupPreset::Adaptive, "--rg-adaptive"),
+            (
+                rg_fast_random,
+                RecordGroupPreset::FastRandom,
+                "--rg-fast-random",
+            ),
+        ],
+        "record-group layout preset",
+    )?;
 
-    let mut converter = Converter::default();
-    converter.with_threads(threads);
-    converter.with_fixed_layout_min_run_len(fixed_layout_min_run);
-    log::info!("Using {} threads", threads);
-    log::info!(
-        "Using fixed-layout minimum run length {}",
-        fixed_layout_min_run
-    );
-
-    let record_group_preset_count =
-        [rg_compact, rg_balanced, rg_random, rg_fast_random]
-            .into_iter()
-            .filter(|selected| *selected)
-            .count();
-    if record_group_preset_count > 1 {
+    let manual_codec = select_single_option(
+        &[
+            (zstd, CompressionType::ZSTD, "--zstd"),
+            (lz4, CompressionType::LZ4, "--lz4"),
+            (xz, CompressionType::XZ, "--xz"),
+            (brotli, CompressionType::BROTLI, "--brotli"),
+            (snappy, CompressionType::SNAPPY, "--snappy"),
+            (gzip, CompressionType::GZIP, "--gzip"),
+            (bzip2, CompressionType::BZIP2, "--bzip2"),
+            (openzl, CompressionType::OpenZL, "--openzl"),
+            (nocompression, CompressionType::NONE, "--nocompression"),
+        ],
+        "manual compression codec",
+    )?;
+    if level.is_some() && manual_codec.is_none() {
         return Err(
-            "Choose at most one of --rg-compact, --rg-balanced, --rg-random, or --rg-fast-random"
+            "--level requires exactly one manual compression codec flag"
                 .to_string(),
         );
     }
 
-    if fast {
-        log::info!("Using fast compression profile");
-        let profile = CompressionProfile::fast();
-        converter.with_compression_profile(profile);
-    }
-    if default_dna {
-        log::info!("Using default-dna compression profile");
-        let profile = CompressionProfile::default_dna();
-        converter.with_compression_profile(profile);
-    }
-    if fastest {
-        log::info!("Using fastest compression profile");
-        let profile = CompressionProfile::fastest();
-        converter.with_compression_profile(profile);
-    }
-    if small {
-        log::info!("Using small compression profile");
-        let profile = CompressionProfile::small();
-        converter.with_compression_profile(profile);
-    }
-    if smallest {
-        log::info!("Using smallest compression profile");
-        let profile = CompressionProfile::smallest();
-        converter.with_compression_profile(profile);
-    }
-    if archive_xz {
-        log::info!("Using archive-xz compression profile");
-        let profile = CompressionProfile::archive_xz();
-        converter.with_compression_profile(profile);
-    }
-    if archive_dna {
-        log::info!("Using archive-dna compression profile");
-        let profile = CompressionProfile::archive_dna();
-        converter.with_compression_profile(profile);
-    }
-    if archive {
-        log::info!("Using archive compression profile");
-        let profile = CompressionProfile::archive();
-        converter.with_compression_profile(profile);
-    }
-
-    if rg_compact {
-        log::info!("Using compact record-group layout preset");
-        converter.with_record_group_preset(RecordGroupPreset::Compact);
-    }
-    if rg_balanced {
-        log::info!("Using balanced record-group layout preset");
-        converter.with_record_group_preset(RecordGroupPreset::Balanced);
-    }
-    if rg_random {
-        log::info!("Using random-access record-group layout preset");
-        converter.with_record_group_preset(RecordGroupPreset::Random);
-    }
-    if rg_fast_random {
-        log::info!("Using fast random-access record-group layout preset");
-        converter.with_record_group_preset(RecordGroupPreset::FastRandom);
-    }
-
-    if let Some(profile) = profile.as_ref() {
-        let profile = std::fs::read_to_string(profile).map_err(|reason| {
+    let mut compression_profile = if let Some(profile_path) = profile.as_ref() {
+        let yaml = std::fs::read_to_string(profile_path).map_err(|reason| {
             format!("Unable to read profile file: {reason}")
         })?;
-        let profile: CompressionProfile = serde_yml::from_str(&profile)
-            .map_err(|reason| format!("Unable to parse profile: {reason}"))?;
-        converter.with_compression_profile(profile);
+        serde_yml::from_str(&yaml)
+            .map_err(|reason| format!("Unable to parse profile: {reason}"))?
+    } else if let Some((kind, name)) = base_profile {
+        log::info!(
+            "Using {} compression profile",
+            name.trim_start_matches("--")
+        );
+        built_in_compression_profile(kind)
+    } else {
+        CompressionProfile::preset_default()
+    };
+
+    if let Some((layout, name)) = record_group_layout {
+        log::info!(
+            "Applying {} record-group geometry; preserving base-profile lane policies",
+            name.trim_start_matches("--rg-")
+        );
+        compression_profile.apply_record_group_layout(layout);
     }
 
-    if let Some(page_geometry) = page_geometry {
-        let geometry = match page_geometry {
-            PageGeometryMode::Random => PagedStoreGeometry::Random,
-            PageGeometryMode::Balanced => PagedStoreGeometry::Balanced,
-            PageGeometryMode::Archive => PagedStoreGeometry::Archive,
+    if let Some((codec, name)) = manual_codec {
+        let level = level.unwrap_or_else(|| codec.default_compression_level());
+        log::info!(
+            "Applying {name} level {level} to all stores; preserving profile geometry and reversible transforms"
+        );
+        compression_profile.override_codecs(codec, level);
+    }
+
+    let metadata =
+        if let Some(metadata_path) = metadata.as_ref() {
+            let yaml =
+                std::fs::read_to_string(metadata_path).map_err(|reason| {
+                    format!("Unable to read metadata file: {reason}")
+                })?;
+            Some(serde_yml::from_str(&yaml).map_err(|reason| {
+                format!("Unable to parse metadata: {reason}")
+            })?)
+        } else {
+            None
         };
-        converter.with_paged_store_geometry(geometry);
-    }
 
-    let (
-        mut id_index_order_final,
-        mut id_index_branch_factor_final,
-        mut id_index_front_coded_restart_final,
-    ) = converter.id_index_geometry();
-    if let Some(order) = id_index_order {
-        id_index_order_final = order.max(1);
+    if let Some(size) = blocksize {
+        if u64::from(size) * 1024 >= u64::from(u32::MAX) {
+            return Err("Block size too large".to_string());
+        }
     }
-    if let Some(branch_factor) = id_index_branch_factor {
-        id_index_branch_factor_final = branch_factor.max(2);
-    }
-    if let Some(front_coded_restart) = id_index_front_coded_restart {
-        id_index_front_coded_restart_final = front_coded_restart.max(1);
-    }
-    converter.with_id_index_geometry(
-        id_index_order_final,
-        id_index_branch_factor_final,
-        id_index_front_coded_restart_final,
-    );
+    let parse_buffer_bytes = parse_buffer_kb
+        .map(|size| size.checked_mul(1024).ok_or("Parse buffer size overflow"))
+        .transpose()?;
+    let dict_size_bytes = if dict {
+        Some(
+            dict_size
+                .checked_mul(1024)
+                .ok_or("Dictionary size overflow")?,
+        )
+    } else {
+        None
+    };
 
-    if let Some(page_target_records) = seqlocs_page_target_records {
-        let (_, default_restart_interval) = converter.seqloc_page_geometry();
-        let restart_interval =
-            seqlocs_restart_interval.unwrap_or(default_restart_interval);
-        converter
-            .with_seqloc_page_geometry(page_target_records, restart_interval);
-    } else if let Some(restart_interval) = seqlocs_restart_interval {
-        let (page_target_records, _) = converter.seqloc_page_geometry();
-        converter
-            .with_seqloc_page_geometry(page_target_records, restart_interval);
-    }
+    let input_path = Path::new(fasta_filename);
+    let output_name =
+        output.unwrap_or_else(|| input_path.with_extension("sfasta"));
 
-    if let Some(page_target_records) = ordinal_id_page_target_records {
-        let (_, default_restart_interval) =
-            converter.ordinal_id_page_geometry();
-        let restart_interval =
-            ordinal_id_restart_interval.unwrap_or(default_restart_interval);
-        converter.with_ordinal_id_page_geometry(
-            page_target_records,
-            restart_interval,
+    let fs_metadata = fs::metadata(fasta_filename)
+        .map_err(|reason| format!("Unable to get filesize: {reason}"))?;
+    validate_conversion_destination(
+        input_path,
+        &output_name,
+        temp_dir.as_deref(),
+    )?;
+    let pb = ProgressBar::new(fs_metadata.len());
+    let pb = style_pb(pb);
+
+    let (_, buf) = generic_open_file_pb(pb, fasta_filename)?;
+
+    let mut converter = Converter::default();
+    converter.with_compression_profile(compression_profile);
+    converter.with_threads(threads);
+    log::info!("Using {} threads", threads);
+    if sequence_only {
+        log::info!(
+            "Omitting identifiers; only ordinal sequence access is available"
         );
-    } else if let Some(restart_interval) = ordinal_id_restart_interval {
-        let (page_target_records, _) = converter.ordinal_id_page_geometry();
-        converter.with_ordinal_id_page_geometry(
-            page_target_records,
-            restart_interval,
-        );
+        converter.without_identifiers();
     }
 
-    let (seqloc_page_target_records, seqloc_restart_interval) =
-        converter.seqloc_page_geometry();
-    let (ordinal_id_page_target_records, ordinal_id_restart_interval) =
-        converter.ordinal_id_page_geometry();
-
-    log::info!(
-        "SeqLoc page geometry: target_records={} restart_interval={}",
-        seqloc_page_target_records,
-        seqloc_restart_interval
-    );
-    log::info!(
-        "Ordinal ID page geometry: target_records={} restart_interval={}",
-        ordinal_id_page_target_records,
-        ordinal_id_restart_interval
-    );
-    log::info!(
-        "ID index geometry: order={} branch_factor={} front_coded_restart={}",
-        id_index_order_final,
-        id_index_branch_factor_final,
-        id_index_front_coded_restart_final
-    );
-
-    if let Some(metadata) = metadata.as_ref() {
-        let metadata = std::fs::read_to_string(metadata).map_err(|reason| {
-            format!("Unable to read metadata file: {reason}")
-        })?;
-        let metadata: Metadata = serde_yml::from_str(&metadata)
-            .map_err(|reason| format!("Unable to parse metadata: {reason}"))?;
+    if let Some(metadata) = metadata {
         converter.with_metadata(metadata);
     }
 
-    let mut compression_type = CompressionType::default();
-
-    let mut compression_set = false;
-    if zstd {
-        compression_type = CompressionType::ZSTD;
-        compression_set = true;
-    }
-    if xz {
-        compression_type = CompressionType::XZ;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using XZ");
-        }
-        compression_set = true;
-    }
-    if brotli {
-        compression_type = CompressionType::BROTLI;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using Brotli");
-        }
-        compression_set = true;
-    }
-    if gzip {
-        println!("🤨");
-        compression_type = CompressionType::GZIP;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using Gzip");
-        }
-        compression_set = true;
-    }
-    if snappy {
-        compression_type = CompressionType::SNAPPY;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using Snappy");
-        }
-        compression_set = true;
-    }
-    if nocompression {
-        compression_type = CompressionType::NONE;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using None");
-        }
-        compression_set = true;
-    }
-    if bzip2 {
-        compression_type = CompressionType::BZIP2;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using Bzip2");
-        }
-        compression_set = true;
-    }
-    if openzl {
-        compression_type = CompressionType::OpenZL;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using OpenZL");
-        }
-        compression_set = true;
-    }
-    if lz4 {
-        compression_type = CompressionType::LZ4;
-        if compression_set {
-            log::warn!("Multiple compression types specified -- Using LZ4");
-        }
-        compression_set = true;
-    }
-
-    if compression_set {
-        let level = match level {
-            Some(x) => x,
-            None => compression_type.default_compression_level(),
-        };
-
-        converter.with_compression(compression_type, level);
-
-        // If any profiles were set, issue a warning that they were overridden
-        if fast
-            || fastest
-            || small
-            || smallest
-            || archive
-            || archive_xz
-            || archive_dna
-            || rg_compact
-            || rg_balanced
-            || rg_random
-            || rg_fast_random
-            || profile.is_some()
-        {
-            log::warn!(
-                "Compression profile overridden by manual compression settings"
-            );
-        }
-    }
-
     if let Some(size) = blocksize {
-        if size as usize * 1024 > u32::MAX as usize {
-            return Err("Block size too large".to_string());
-        }
         converter.with_block_size(size as usize);
     }
 
-    if let Some(parse_buffer_kb) = parse_buffer_kb {
-        converter.with_parse_reader_buffer_bytes(
-            parse_buffer_kb
-                .checked_mul(1024)
-                .ok_or("Parse buffer size overflow")?,
-        );
+    if let Some(parse_buffer_bytes) = parse_buffer_bytes {
+        converter.with_parse_reader_buffer_bytes(parse_buffer_bytes);
     }
 
-    if dict {
-        converter.with_dict(dict_samples, dict_size * 1024);
+    if let Some(dict_size_bytes) = dict_size_bytes {
+        converter.with_dict(dict_samples, dict_size_bytes);
     }
 
     if noindex {
@@ -1848,9 +2381,40 @@ fn convert(
 
     let mut in_buf = BufReader::new(buf);
 
-    let out_fh = Box::new(std::io::BufWriter::new(output));
-
-    let _out_fh = converter.convert(&mut in_buf, out_fh);
+    let (atomic_output, output_file) =
+        AtomicOutput::create(&output_name, temp_dir.as_deref()).map_err(
+            |reason| {
+                format!(
+                    "Unable to create conversion staging file for {}: {reason}",
+                    output_name.display()
+                )
+            },
+        )?;
+    let staging_path = atomic_output.temporary_path().to_path_buf();
+    let out_fh = Box::new(std::io::BufWriter::new(output_file));
+    let out_fh =
+        converter
+            .try_convert(&mut in_buf, out_fh)
+            .map_err(|reason| {
+                format!(
+                    "Unable to convert {} into staging file {}: {reason}",
+                    fasta_filename,
+                    staging_path.display()
+                )
+            })?;
+    let output_file = (*out_fh).into_inner().map_err(|reason| {
+        format!(
+            "Unable to flush conversion staging file {}: {}",
+            staging_path.display(),
+            reason.error()
+        )
+    })?;
+    atomic_output.commit(output_file).map_err(|reason| {
+        format!(
+            "Unable to commit converted output {}: {reason}",
+            output_name.display()
+        )
+    })?;
 
     log_sfasta_stats_debug(&output_name);
     Ok(())
@@ -1869,13 +2433,11 @@ pub fn generic_open_file_pb(
         .map_err(|why| format!("Couldn't open {}: {}", filename, why))?;
 
     #[cfg(unix)]
-    nix::fcntl::posix_fadvise(
+    advise_file(
         &file,
-        0,
-        0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
-    )
-    .map_err(|reason| format!("Fadvise failed: {reason}"))?;
+        filename,
+    );
 
     // let mut compressed: bool = false;
     let file = pb.wrap_read(file);

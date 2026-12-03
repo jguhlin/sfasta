@@ -10,10 +10,11 @@ use humansize::{DECIMAL, make_format};
 use needletail::parse_fastx_reader;
 
 use std::{
-    collections::BinaryHeap,
+    collections::{BTreeMap, BinaryHeap},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -23,7 +24,10 @@ use crate::{
     datatypes::*,
     formats::*,
     libcompression::*,
-    record_group::{RecordGroupRecord, RecordGroupWriter},
+    record_group::{
+        EncodedRecordGroup, PreparedRecordGroup, RecordGroupEncoder,
+        RecordGroupRecord, RecordGroupWriter,
+    },
 };
 use std::cmp::Reverse;
 
@@ -50,6 +54,7 @@ type ProcessOutput = (
 pub struct Converter
 {
     index: bool,
+    identifiers: bool,
     threads: usize,
     dict: bool,
     dict_samples: u64,
@@ -113,6 +118,8 @@ const LOC_BYTES_U64: u64 = 12;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS: usize = 2048;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES: usize = 4 * 1024 * 1024;
 const AUTO_STORE_CODEC_SAMPLE_BYTES: usize = 512 * 1024;
+const RECORD_GROUP_PIPELINE_DEPTH_PER_WORKER: usize = 2;
+const RECORD_GROUP_PARALLEL_MIN_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default, Clone)]
 struct StoreCodecSamples
@@ -176,6 +183,11 @@ struct SequenceTransformSample
     canonical_bases: usize,
     ambiguous_bases: usize,
     other_bases: usize,
+    npos_incompatible_bases: usize,
+    masked_escape_bases: usize,
+    rna_masked_escape_bases: usize,
+    thymine_bases: usize,
+    uracil_bases: usize,
 }
 
 impl SequenceTransformSample
@@ -185,10 +197,32 @@ impl SequenceTransformSample
         self.records = self.records.saturating_add(1);
         self.total_bases = self.total_bases.saturating_add(sequence.len());
         for base in sequence {
+            if !matches!(*base, b'A' | b'C' | b'G' | b'T') {
+                self.masked_escape_bases =
+                    self.masked_escape_bases.saturating_add(1);
+            }
+            if !matches!(*base, b'A' | b'C' | b'G' | b'U') {
+                self.rna_masked_escape_bases =
+                    self.rna_masked_escape_bases.saturating_add(1);
+            }
+            if !matches!(*base, b'A' | b'C' | b'G' | b'T' | b'N') {
+                self.npos_incompatible_bases =
+                    self.npos_incompatible_bases.saturating_add(1);
+            }
             match base.to_ascii_uppercase() {
-                b'A' | b'C' | b'G' | b'T' | b'U' => {
+                b'A' | b'C' | b'G' => {
                     self.canonical_bases =
                         self.canonical_bases.saturating_add(1);
+                }
+                b'T' => {
+                    self.canonical_bases =
+                        self.canonical_bases.saturating_add(1);
+                    self.thymine_bases = self.thymine_bases.saturating_add(1);
+                }
+                b'U' => {
+                    self.canonical_bases =
+                        self.canonical_bases.saturating_add(1);
+                    self.uracil_bases = self.uracil_bases.saturating_add(1);
                 }
                 b'N' => {
                     self.ambiguous_bases =
@@ -220,34 +254,96 @@ fn choose_auto_sequence_transform(
     let canonical_ratio = sample.canonical_bases as f64 / total;
     let ambiguous_ratio = sample.ambiguous_bases as f64 / total;
     let other_ratio = sample.other_bases as f64 / total;
+    let rna_dominant = sample.uracil_bases > sample.thymine_bases;
+    let masked_escape_bases = if rna_dominant {
+        sample.rna_masked_escape_bases
+    } else {
+        sample.masked_escape_bases
+    };
+    let masked_escape_ratio = masked_escape_bases as f64 / total;
+    let masked_transform = if rna_dominant {
+        CompressionTransform::Pack2BitMaskedRna
+    } else {
+        CompressionTransform::Pack2BitMasked
+    };
 
     if other_ratio > 0.005 {
         return CompressionTransform::None;
     }
 
-    if ambiguous_ratio > 0.0 && ambiguous_ratio <= 0.05 && other_ratio == 0.0 {
-        CompressionTransform::Pack2BitNpos
-    } else if canonical_ratio >= 0.85 && ambiguous_ratio <= 0.15 {
-        CompressionTransform::Pack2BitMasked
+    if ambiguous_ratio > 0.0
+        && ambiguous_ratio <= 0.05
+        && other_ratio == 0.0
+        && sample.npos_incompatible_bases == 0
+    {
+        // The sparse-N transform is not safe for a one-time prefix sample:
+        // a later lowercase or RNA base would make conversion fail. The
+        // masked transform is exact for every byte while retaining nearly
+        // identical density on canonical DNA with sparse Ns.
+        masked_transform
+    } else if canonical_ratio >= 0.85
+        && ambiguous_ratio <= 0.15
+        && masked_escape_ratio <= 0.35
+    {
+        masked_transform
     } else {
         CompressionTransform::None
     }
 }
 
+fn choose_record_group_sequence_transform(
+    profile: &CompressionProfile,
+    sample: SequenceTransformSample,
+) -> CompressionTransform
+{
+    let record_group_transform =
+        profile.record_groups.sequences.pre_compression_transform;
+    if record_group_transform != CompressionTransform::None {
+        return record_group_transform;
+    }
+
+    // The named DNA profiles predate the record-group section and express
+    // their sequence transform on the ordinary sequence lane. Honor that
+    // setting when the record-group-specific codec did not override it.
+    let data_transform = profile.data.sequence.pre_compression_transform;
+    if data_transform != CompressionTransform::None {
+        return data_transform;
+    }
+
+    choose_auto_sequence_transform(sample)
+}
+
 fn train_record_group_sequence_dictionary(
     records: &[RecordGroupRecord],
+    sample_records: usize,
     dict_size: usize,
+    transform: CompressionTransform,
 ) -> Option<Vec<u8>>
 {
-    if records.len() < 8 || dict_size == 0 {
+    if records.len() < 8 || sample_records < 8 || dict_size == 0 {
         return None;
     }
 
+    // Record-group chunks are transformed before Zstd sees them. Training
+    // on raw ASCII while compressing packed DNA produces a mismatched
+    // dictionary and can make both size and decode latency worse. Use
+    // the exact pre-compression representation as the training
+    // corpus.
+    let transformer = CompressionConfig::new()
+        .with_compression_type(CompressionType::NONE)
+        .with_pre_compression_transform(transform);
     let samples = records
         .iter()
         .filter(|record| !record.sequence.is_empty())
-        .map(|record| record.sequence.clone())
-        .collect::<Vec<_>>();
+        .take(sample_records)
+        .map(|record| transformer.compress(&record.sequence))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|err| {
+            log::warn!(
+                "Unable to transform record-group dictionary samples: {err}"
+            );
+        })
+        .ok()?;
     if samples.len() < 8 {
         return None;
     }
@@ -383,6 +479,7 @@ impl Default for Converter
         Converter {
             threads: 8,
             index: true,
+            identifiers: true,
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
@@ -802,6 +899,272 @@ impl IdIndexRunReader
     }
 }
 
+type RecordGroupEncodeResult = (u32, io::Result<EncodedRecordGroup>);
+
+struct RecordGroupConversionPipeline
+{
+    workers: usize,
+    encoder: Arc<RecordGroupEncoder>,
+    max_outstanding: usize,
+    max_retained_bytes: usize,
+    pool: Option<rayon::ThreadPool>,
+    sender: Option<flume::Sender<RecordGroupEncodeResult>>,
+    receiver: Option<flume::Receiver<RecordGroupEncodeResult>>,
+    staged: Vec<PreparedRecordGroup>,
+    staged_bytes: usize,
+    ready: BTreeMap<u32, io::Result<EncodedRecordGroup>>,
+    reservations: BTreeMap<u32, usize>,
+    next_commit: u32,
+    outstanding: usize,
+    retained_bytes: usize,
+}
+
+impl RecordGroupConversionPipeline
+{
+    fn new(
+        threads: usize,
+        group_target_bytes: usize,
+        encoder: RecordGroupEncoder,
+    ) -> Self
+    {
+        let workers = threads.max(1);
+        let max_outstanding = workers
+            .saturating_mul(RECORD_GROUP_PIPELINE_DEPTH_PER_WORKER)
+            .max(1);
+        let max_retained_bytes =
+            group_target_bytes.max(1).saturating_mul(max_outstanding);
+        Self {
+            workers,
+            encoder: Arc::new(encoder),
+            max_outstanding,
+            max_retained_bytes,
+            pool: None,
+            sender: None,
+            receiver: None,
+            staged: Vec::new(),
+            staged_bytes: 0,
+            ready: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            next_commit: 0,
+            outstanding: 0,
+            retained_bytes: 0,
+        }
+    }
+
+    fn push<W>(
+        &mut self,
+        writer: &mut RecordGroupWriter,
+        output: &mut W,
+        record: RecordGroupRecord,
+    ) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        if self.workers == 1 {
+            return writer.push(output, record);
+        }
+        if let Some(prepared) = writer.push_deferred(record)? {
+            self.submit(writer, output, prepared)?;
+        }
+        Ok(())
+    }
+
+    fn activate(&mut self) -> io::Result<()>
+    {
+        if self.pool.is_some() {
+            return Ok(());
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.workers)
+            .thread_name(|index| format!("sfasta-record-group-{index}"))
+            .build()
+            .map_err(|reason| {
+                io::Error::other(format!(
+                    "unable to build record-group compression pool: {reason}"
+                ))
+            })?;
+        let (sender, receiver) = flume::bounded(self.max_outstanding);
+        self.pool = Some(pool);
+        self.sender = Some(sender);
+        self.receiver = Some(receiver);
+        Ok(())
+    }
+
+    fn submit<W>(
+        &mut self,
+        writer: &mut RecordGroupWriter,
+        output: &mut W,
+        prepared: PreparedRecordGroup,
+    ) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        if self.pool.is_none() {
+            if self.staged.len() < self.workers
+                && prepared.retained_bytes() < RECORD_GROUP_PARALLEL_MIN_BYTES
+                && self.staged_bytes.saturating_add(prepared.retained_bytes())
+                    <= self.max_retained_bytes
+            {
+                self.staged_bytes =
+                    self.staged_bytes.saturating_add(prepared.retained_bytes());
+                self.staged.push(prepared);
+                return Ok(());
+            }
+            self.activate()?;
+            let staged = std::mem::take(&mut self.staged);
+            self.staged_bytes = 0;
+            for staged in staged {
+                self.dispatch(writer, output, staged)?;
+            }
+        }
+        self.dispatch(writer, output, prepared)
+    }
+
+    fn dispatch<W>(
+        &mut self,
+        writer: &mut RecordGroupWriter,
+        output: &mut W,
+        prepared: PreparedRecordGroup,
+    ) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        let group_index = prepared.group_index();
+        let retained_bytes = prepared.retained_bytes();
+        while self.outstanding != 0
+            && (self.outstanding >= self.max_outstanding
+                || self.retained_bytes.saturating_add(retained_bytes)
+                    > self.max_retained_bytes)
+        {
+            self.receive_and_commit(writer, output)?;
+        }
+
+        let sender = self.sender.as_ref().ok_or_else(|| {
+            io::Error::other("record-group compression channel is not active")
+        })?;
+        let pool = self.pool.as_ref().ok_or_else(|| {
+            io::Error::other("record-group compression pool is not active")
+        })?;
+        if self
+            .reservations
+            .insert(group_index, retained_bytes)
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "duplicate record-group compression job",
+            ));
+        }
+        self.retained_bytes =
+            self.retained_bytes.saturating_add(retained_bytes);
+        self.outstanding += 1;
+
+        let sender = sender.clone();
+        let encoder = Arc::clone(&self.encoder);
+        pool.spawn_fifo(move || {
+            let result = match catch_unwind(AssertUnwindSafe(|| {
+                encoder.encode(prepared, true)
+            })) {
+                Ok(result) => result,
+                Err(payload) => Err(record_group_worker_panic(payload)),
+            };
+            let _ = sender.send((group_index, result));
+        });
+        Ok(())
+    }
+
+    fn receive_and_commit<W>(
+        &mut self,
+        writer: &mut RecordGroupWriter,
+        output: &mut W,
+    ) -> io::Result<()>
+    where
+        W: Write + Seek,
+    {
+        let receiver = self.receiver.as_ref().ok_or_else(|| {
+            io::Error::other("record-group compression channel is not active")
+        })?;
+        let (group_index, result) = receiver.recv().map_err(|reason| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("record-group compression worker stopped: {reason}"),
+            )
+        })?;
+        if self.ready.insert(group_index, result).is_some() {
+            return Err(io::Error::other(
+                "record-group compression worker returned a duplicate result",
+            ));
+        }
+
+        while let Some(result) = self.ready.remove(&self.next_commit) {
+            let encoded = result?;
+            writer.commit_encoded_group(output, encoded)?;
+            let retained = self
+                .reservations
+                .remove(&self.next_commit)
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "record-group compression reservation is missing",
+                    )
+                })?;
+            self.retained_bytes = self.retained_bytes.saturating_sub(retained);
+            self.outstanding -= 1;
+            self.next_commit =
+                self.next_commit.checked_add(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "record-group commit count exceeds the 32-bit limit",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    fn finish<W>(
+        mut self,
+        mut writer: RecordGroupWriter,
+        output: &mut W,
+    ) -> io::Result<u64>
+    where
+        W: Write + Seek,
+    {
+        if self.workers == 1 {
+            return writer.finish(output);
+        }
+        if let Some(prepared) = writer.take_pending_group()? {
+            self.submit(&mut writer, output, prepared)?;
+        }
+        if self.pool.is_none() {
+            let staged = std::mem::take(&mut self.staged);
+            self.staged_bytes = 0;
+            for prepared in staged {
+                let encoded = self.encoder.encode(prepared, false)?;
+                writer.commit_encoded_group(output, encoded)?;
+            }
+        } else {
+            while self.outstanding != 0 {
+                self.receive_and_commit(&mut writer, output)?;
+            }
+        }
+        writer.finish(output)
+    }
+}
+
+fn record_group_worker_panic(
+    payload: Box<dyn std::any::Any + Send>,
+) -> io::Error
+{
+    let message = if let Some(message) = payload.downcast_ref::<&str>() {
+        *message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "unknown panic payload"
+    };
+    io::Error::other(format!(
+        "record-group compression worker panicked: {message}"
+    ))
+}
+
 impl Converter
 {
     // Builder configuration functions...
@@ -836,12 +1199,33 @@ impl Converter
         self
     }
 
+    /// Omit sequence identifiers and header suffixes from the
+    /// archive.
+    ///
+    /// Ordinal sequence access, length queries, and sequence-only
+    /// batch APIs remain available. ID lookup is disabled because
+    /// there are no IDs to index. This is useful for training
+    /// corpora whose sample order is managed outside SFASTA.
+    pub fn without_identifiers(&mut self) -> &mut Self
+    {
+        self.identifiers = false;
+        self.index = false;
+        self
+    }
+
+    /// Store identifiers and header suffixes (the default).
+    pub fn with_identifiers(&mut self) -> &mut Self
+    {
+        self.identifiers = true;
+        self
+    }
+
     /// Set the number of threads to use
     pub fn with_threads(&mut self, threads: usize) -> &mut Self
     {
         assert!(
-            threads < u16::MAX as usize,
-            "Maximum number of supported threads is u16::MAX"
+            (1..u16::MAX as usize).contains(&threads),
+            "Thread count must be between 1 and u16::MAX - 1"
         );
         self.threads = threads;
         self
@@ -856,11 +1240,16 @@ impl Converter
     pub fn with_block_size(&mut self, block_size: usize) -> &mut Self
     {
         assert!(
-            block_size * 1024 < u32::MAX as usize,
+            block_size <= (u32::MAX as usize - 1) / 1024,
             "Block size must be less than u32::MAX (~4Gb)"
         );
 
         self.compression_profile.block_size = block_size as u32;
+        // The current format stores records in independently compressed
+        // groups. Keep the long-standing block-size control meaningful by
+        // applying the same KiB target to those groups.
+        self.compression_profile.record_groups.group_target_bytes =
+            block_size * 1024;
         self
     }
 
@@ -1049,52 +1438,68 @@ impl Converter
 
     /// Write the headers for the SFASTA file, and return the location
     /// of the headers (so they can be updated at the end)
-    fn write_headers<W>(&self, mut out_fh: &mut W, sfasta: &Sfasta) -> u64
+    fn write_headers<W>(
+        &self,
+        mut out_fh: &mut W,
+        sfasta: &Sfasta,
+    ) -> io::Result<u64>
     where
         W: Write + Seek,
     {
-        let loc = out_fh
-            .stream_position()
-            .expect("Unable to work with seek API");
+        let loc = out_fh.stream_position()?;
 
-        out_fh
-            .write_all("sfasta".as_bytes())
-            .expect("Unable to write 'sfasta' to output");
+        out_fh.write_all("sfasta".as_bytes())?;
 
         // Write the directory, parameters, and metadata structs out...
 
         // Write the version
-        write_u64_le(&mut out_fh, sfasta.version)
-            .expect("Unable to write sfasta version");
-        write_profile_id(&mut out_fh, self.compression_profile_kind)
-            .expect("Unable to write SFASTA profile id");
+        write_u64_le(&mut out_fh, sfasta.version)?;
+        write_profile_id(&mut out_fh, self.compression_profile_kind)?;
 
         let dir: DirectoryOnDisk = sfasta.directory.clone().into();
-        write_directory_on_disk(&mut out_fh, &dir)
-            .expect("Unable to write directory to file");
+        write_directory_on_disk(&mut out_fh, &dir)?;
 
         // Write the parameters
-        write_parameters(&mut out_fh, sfasta.parameters.as_ref().unwrap())
-            .expect("Unable to write Parameters to file");
+        write_parameters(&mut out_fh, sfasta.parameters.as_ref().unwrap())?;
 
         // Write the metadata
-        write_metadata(&mut out_fh, sfasta.metadata.as_ref().unwrap())
-            .expect("Unable to write Metadata to file");
-        crate::formats::sfasta::write_profile_table(
-            &mut out_fh,
-            std::slice::from_ref(&self.compression_profile),
-        )
-        .expect("Unable to write SFASTA compression profile table");
+        write_metadata(&mut out_fh, sfasta.metadata.as_ref().unwrap())?;
+        // Current record-group sections serialize their complete lane codec
+        // configuration, transforms, and dictionaries in the section header.
+        // Repeating the full conversion profile here only adds fixed overhead
+        // (especially noticeable for tiny inputs); retain the versioned table
+        // marker with zero entries for a stable top-level header layout.
+        crate::formats::sfasta::write_profile_table(&mut out_fh, &[])?;
 
-        loc
+        Ok(loc)
     }
 
     /// Main conversion function for FASTA/Q files
     pub fn convert<'convert, W, R>(
         self,
         in_buf: &mut R,
-        mut out_fh: Box<W>,
+        out_fh: Box<W>,
     ) -> Box<W>
+    where
+        W: WriteAndSeek + 'static + Send + Sync,
+        R: Read + Send + 'convert,
+    {
+        self.try_convert(in_buf, out_fh)
+            .expect("Unable to convert FASTA/Q input")
+    }
+
+    /// Fallible conversion entry point for FASTA/Q files.
+    ///
+    /// Unlike [`Converter::convert`], this method reports parser,
+    /// compression, seek, and write failures to the caller.
+    /// Applications using transactional output should prefer this
+    /// method so failed work can be discarded instead of
+    /// publishing partial data.
+    pub fn try_convert<'convert, W, R>(
+        self,
+        in_buf: &mut R,
+        mut out_fh: Box<W>,
+    ) -> io::Result<Box<W>>
     where
         W: WriteAndSeek + 'static + Send + Sync,
         R: Read + Send + 'convert,
@@ -1124,21 +1529,35 @@ impl Converter
         }
 
         // epoch time is fine...
-        let epoch_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let epoch_time =
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|reason| {
+                    io::Error::other(format!(
+                        "system clock is before the UNIX epoch: {reason}"
+                    ))
+                })?;
 
         sfasta.metadata.as_mut().unwrap().date_created = epoch_time.as_secs();
 
         // Store the location of the directory so we can update it later...
         // It's right after the SFASTA and version identifier...
-        let directory_location = self.write_headers(&mut out_fh, &sfasta);
+        let directory_location = self.write_headers(&mut out_fh, &sfasta)?;
 
         log::info!(
             "Writing record groups start... {}",
-            out_fh.stream_position().unwrap()
+            out_fh.stream_position()?
         );
 
+        let parse_buffer =
+            BufReader::with_capacity(self.parse_reader_buffer_bytes, in_buf);
         let mut reader =
-            parse_fastx_reader(in_buf).expect("Error parsing FASTA/Q");
+            parse_fastx_reader(parse_buffer).map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unable to parse FASTA/Q input: {reason}"),
+                )
+            })?;
         let mut buffered_records = Vec::new();
         let mut sequence_sample = SequenceTransformSample::default();
 
@@ -1149,9 +1568,15 @@ impl Converter
             match next {
                 Ok(record) => {
                     let seq = record.seq();
-                    let mut id = record.id().splitn(2, |x| *x == b' ');
-                    let seqid = id.next().unwrap().to_vec();
-                    let header = id.next().map(|x| x.to_vec());
+                    let (seqid, header) = if self.identifiers {
+                        let mut id = record.id().splitn(2, |x| *x == b' ');
+                        (
+                            id.next().unwrap_or_default().to_vec(),
+                            id.next().map(|x| x.to_vec()),
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
                     let qualities = record.qual().map(|x| x.to_vec());
                     sequence_sample.observe(&seq);
                     buffered_records.push(RecordGroupRecord {
@@ -1161,79 +1586,123 @@ impl Converter
                         qualities,
                     });
                 }
-                Err(x) => log::error!("Error parsing sequence: {:?}", x),
+                Err(reason) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unable to parse FASTA/Q record: {reason}"),
+                    ));
+                }
             }
         }
 
-        let transform = choose_auto_sequence_transform(sequence_sample);
+        let transform = choose_record_group_sequence_transform(
+            &self.compression_profile,
+            sequence_sample,
+        );
         log::info!(
             "Record-group sequence transform {:?} after sampling {} records / {} bases",
             transform,
             sequence_sample.records,
             sequence_sample.total_bases,
         );
-        let sequence_dictionary = if self.dict {
+        let sequence_dictionary = if self.dict
+            && self
+                .compression_profile
+                .record_groups
+                .sequences
+                .compression_type
+                == CompressionType::ZSTD
+        {
             train_record_group_sequence_dictionary(
                 &buffered_records,
+                usize::try_from(self.dict_samples).unwrap_or(usize::MAX),
                 self.dict_size as usize,
+                transform,
             )
         } else {
+            if self.dict {
+                log::warn!(
+                    "Ignoring --dict because record-group sequence codec {:?} does not support Zstd dictionaries",
+                    self.compression_profile
+                        .record_groups
+                        .sequences
+                        .compression_type,
+                );
+            }
             None
         };
         let mut record_groups = RecordGroupWriter::with_profile(
             self.compression_profile.record_groups.clone(),
             transform,
         )
-        .with_sequence_dictionary(sequence_dictionary);
+        .with_hash_index(self.index);
+        if sequence_dictionary.is_some() {
+            record_groups =
+                record_groups.with_sequence_dictionary(sequence_dictionary);
+        }
+        let mut record_group_pipeline = RecordGroupConversionPipeline::new(
+            self.threads,
+            self.compression_profile.record_groups.group_target_bytes,
+            record_groups.encoder(),
+        );
         for record in buffered_records {
-            record_groups
-                .push(&mut out_fh, record)
-                .expect("Unable to write record group");
+            record_group_pipeline.push(
+                &mut record_groups,
+                &mut out_fh,
+                record,
+            )?;
         }
         while let Some(next) = reader.next() {
             match next {
                 Ok(record) => {
                     let seq = record.seq();
-                    let mut id = record.id().splitn(2, |x| *x == b' ');
-                    let seqid = id.next().unwrap().to_vec();
-                    let header = id.next().map(|x| x.to_vec());
-                    let qualities = record.qual().map(|x| x.to_vec());
-                    record_groups
-                        .push(
-                            &mut out_fh,
-                            RecordGroupRecord {
-                                id: seqid,
-                                header,
-                                sequence: seq.to_vec(),
-                                qualities,
-                            },
+                    let (seqid, header) = if self.identifiers {
+                        let mut id = record.id().splitn(2, |x| *x == b' ');
+                        (
+                            id.next().unwrap_or_default().to_vec(),
+                            id.next().map(|x| x.to_vec()),
                         )
-                        .expect("Unable to write record group");
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let qualities = record.qual().map(|x| x.to_vec());
+                    record_group_pipeline.push(
+                        &mut record_groups,
+                        &mut out_fh,
+                        RecordGroupRecord {
+                            id: seqid,
+                            header,
+                            sequence: seq.to_vec(),
+                            qualities,
+                        },
+                    )?;
                 }
-                Err(x) => log::error!("Error parsing sequence: {:?}", x),
+                Err(reason) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unable to parse FASTA/Q record: {reason}"),
+                    ));
+                }
             }
         }
-        let record_groups_location = record_groups
-            .finish(&mut out_fh)
-            .expect("Unable to finalize record-group section");
+        let record_groups_location =
+            record_group_pipeline.finish(record_groups, &mut out_fh)?;
 
         sfasta.directory.sequences_loc =
             NonZeroU64::new(record_groups_location);
 
         // Go to the beginning, and write the location of the index
 
-        out_fh
-            .seek(SeekFrom::Start(directory_location))
-            .expect("Unable to rewind to start of the file");
+        out_fh.seek(SeekFrom::Start(directory_location))?;
 
         // Here we re-write the directory information at the start of the
         // file, allowing for easy jumps to important areas while
         // keeping everything in a single file
 
-        self.write_headers(&mut out_fh, &sfasta);
+        self.write_headers(&mut out_fh, &sfasta)?;
 
-        out_fh.flush().expect("Unable to flush output file");
-        out_fh
+        out_fh.flush()?;
+        Ok(out_fh)
     }
 
     /// Process buffer that outputs Seq objects
@@ -1375,13 +1844,14 @@ impl Converter
                         };
                 }
                 log::info!(
-                    "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={})",
+                    "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={} masked_escapes={})",
                     transform,
                     sample.records,
                     sample.total_bases,
                     sample.canonical_bases,
                     sample.ambiguous_bases,
                     sample.other_bases,
+                    sample.masked_escape_bases,
                 );
             }
         }
@@ -2052,6 +2522,23 @@ mod tests
     }
 
     #[test]
+    fn try_convert_rejects_malformed_fastq()
+    {
+        let mut input = Cursor::new(
+            b"@valid\nACGT\n+\nIIII\n@truncated\nACGT\n+\nII\n".to_vec(),
+        );
+        let mut converter = Converter::default();
+        converter.with_threads(2);
+
+        let error = converter
+            .try_convert(&mut input, Box::new(Cursor::new(Vec::new())))
+            .expect_err("malformed FASTQ must fail conversion");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("parse FASTA/Q record"));
+    }
+
+    #[test]
     fn test_convert_preserves_full_header_suffix_after_first_space()
     {
         let mut in_buf = BufReader::new(Cursor::new(
@@ -2080,6 +2567,42 @@ mod tests
             sequence.header.as_deref(),
             Some(&b"first second third"[..])
         );
+    }
+
+    #[test]
+    fn ordinal_only_conversion_omits_identifiers_but_keeps_sequences()
+    {
+        let source = b">very-long-training-identifier-0001 descriptive metadata that is external\nACGTACGT\n>very-long-training-identifier-0002 more external metadata\nTTGGCCAA\n";
+
+        let mut ordinary = Converter::default();
+        ordinary.with_threads(1);
+        let ordinary_bytes = ordinary
+            .convert(
+                &mut Cursor::new(source),
+                Box::new(Cursor::new(Vec::new())),
+            )
+            .into_inner();
+
+        let mut ordinal_only = Converter::default();
+        ordinal_only.with_threads(1).without_identifiers();
+        let encoded = ordinal_only
+            .convert(
+                &mut Cursor::new(source),
+                Box::new(Cursor::new(Vec::new())),
+            )
+            .into_inner();
+        assert!(encoded.len() < ordinary_bytes.len());
+
+        let mut sfasta = SfastaParser::open_from_buffer(Cursor::new(encoded))
+            .expect("open ordinal-only conversion");
+        assert_eq!(sfasta.len(), 2);
+        assert_eq!(
+            sfasta
+                .get_sequence_bytes_by_ordinals(&[0, 1])
+                .expect("read sequences"),
+            vec![Some(b"ACGTACGT".to_vec()), Some(b"TTGGCCAA".to_vec()),],
+        );
+        assert_eq!(sfasta.get_id_by_ordinal(0).unwrap(), "");
     }
 
     #[test]
@@ -2222,20 +2745,300 @@ mod tests
         sample.observe(b"TTTTCCCCAAAAGGGGAAAACCCC");
         assert_eq!(
             choose_auto_sequence_transform(sample),
-            CompressionTransform::Pack2BitNpos
+            CompressionTransform::Pack2BitMasked
         );
     }
 
     #[test]
-    fn test_auto_sequence_transform_prefers_masked_2bit_for_rna_like_input()
+    fn test_auto_sequence_transform_uses_rna_masked_packing()
     {
         let mut sample = SequenceTransformSample::default();
         sample.observe(b"AUGCUUUGCAUUGC");
         sample.observe(b"AAUUNNAUGCUU");
         assert_eq!(
             choose_auto_sequence_transform(sample),
-            CompressionTransform::Pack2BitMasked
+            CompressionTransform::Pack2BitMaskedRna
         );
+
+        let mut sparse_n = SequenceTransformSample::default();
+        sparse_n.observe(b"AUGCAUGCAUGCAUGCAUGCAUGCAUGCAUGCAUGCAUGCAUGCAUGCN");
+        assert_eq!(
+            choose_auto_sequence_transform(sparse_n),
+            CompressionTransform::Pack2BitMaskedRna,
+        );
+
+        let mut mixed_dna_dominant = SequenceTransformSample::default();
+        mixed_dna_dominant.observe(b"ACGTACGTACGTACGU");
+        assert_eq!(
+            choose_auto_sequence_transform(mixed_dna_dominant),
+            CompressionTransform::Pack2BitMasked,
+        );
+    }
+
+    #[test]
+    fn auto_sequence_transform_avoids_dense_escape_streams()
+    {
+        let mut softmasked = SequenceTransformSample::default();
+        softmasked.observe(b"acgtacgtacgtacgtacgtacgtacgtacgt");
+        assert_eq!(
+            choose_auto_sequence_transform(softmasked),
+            CompressionTransform::None,
+        );
+
+        let mut sparsely_masked = SequenceTransformSample::default();
+        sparsely_masked.observe(b"ACGTACGTACGTACGTACGTACGTACGTacgt");
+        assert_eq!(
+            choose_auto_sequence_transform(sparsely_masked),
+            CompressionTransform::Pack2BitMasked,
+        );
+    }
+
+    #[test]
+    fn record_group_transform_honors_profile_overrides()
+    {
+        let mut profile = CompressionProfile::preset_default();
+        profile.data.sequence.pre_compression_transform =
+            CompressionTransform::Pack2BitMasked;
+        let mut sample = SequenceTransformSample::default();
+        sample.observe(b"MTEYKLVVVGAGGVGKSALTIQLIQ");
+        assert_eq!(
+            choose_record_group_sequence_transform(&profile, sample),
+            CompressionTransform::Pack2BitMasked,
+        );
+
+        profile.record_groups.sequences.pre_compression_transform =
+            CompressionTransform::Pack3Bit;
+        assert_eq!(
+            choose_record_group_sequence_transform(&profile, sample),
+            CompressionTransform::Pack3Bit,
+        );
+    }
+
+    #[test]
+    fn auto_record_group_transform_preserves_rna_and_softmask()
+    {
+        let original = b"AUuGtAUuGtAUuGtAUuGtAUuGt";
+        let mut fasta = b">rna\n".to_vec();
+        fasta.extend_from_slice(original);
+        fasta.push(b'\n');
+
+        let mut input = BufReader::new(Cursor::new(fasta));
+        let mut converter = Converter::default();
+        converter.with_threads(1);
+        let mut output = converter
+            .convert(&mut input, Box::new(Cursor::new(Vec::<u8>::new())));
+        output.seek(SeekFrom::Start(0)).expect("rewind output");
+
+        let mut sfasta =
+            SfastaParser::open_from_buffer(output).expect("open converted");
+        let decoded = sfasta
+            .get_sequence_bytes_by_ordinals(&[0])
+            .expect("decode sequence");
+        assert_eq!(decoded[0].as_deref(), Some(original.as_slice()));
+    }
+
+    fn encode_record_group_section(
+        threads: usize,
+        profile: RecordGroupCompressionProfile,
+        transform: CompressionTransform,
+        records: &[RecordGroupRecord],
+    ) -> Vec<u8>
+    {
+        let mut writer =
+            RecordGroupWriter::with_profile(profile.clone(), transform);
+        let mut pipeline = RecordGroupConversionPipeline::new(
+            threads,
+            profile.group_target_bytes,
+            writer.encoder(),
+        );
+        let mut output = Cursor::new(Vec::new());
+        for record in records.iter().cloned() {
+            pipeline
+                .push(&mut writer, &mut output, record)
+                .expect("pipeline record");
+        }
+        pipeline
+            .finish(writer, &mut output)
+            .expect("finish record-group pipeline");
+        output.into_inner()
+    }
+
+    #[test]
+    fn bounded_parallel_pipeline_matches_serial_section_bytes()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.group_target_bytes = 240;
+        profile.sequence_chunk_bytes = 23;
+        profile.quality_chunk_bytes = 19;
+        let records = (0..48usize)
+            .map(|ordinal| {
+                let sequence = (0..67 + ordinal % 31)
+                    .map(|offset| b"ACGTN"[(ordinal * 3 + offset) % 5])
+                    .collect::<Vec<_>>();
+                RecordGroupRecord {
+                    id: format!("pipeline-{ordinal:03}").into_bytes(),
+                    header: Some(format!("batch {ordinal}").into_bytes()),
+                    qualities: Some(vec![
+                        b'!' + (ordinal % 40) as u8;
+                        sequence.len()
+                    ]),
+                    sequence,
+                }
+            })
+            .collect::<Vec<_>>();
+        let serial = encode_record_group_section(
+            1,
+            profile.clone(),
+            CompressionTransform::Pack2BitMasked,
+            &records,
+        );
+        let parallel = encode_record_group_section(
+            4,
+            profile,
+            CompressionTransform::Pack2BitMasked,
+            &records,
+        );
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn single_large_record_pipeline_matches_serial_section_bytes()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.sequence_chunk_bytes = 32 * 1024;
+        let sequence = (0..2 * 1024 * 1024usize)
+            .map(|offset| b"ACGTNacgt"[(offset * 11 + offset / 17) % 9])
+            .collect::<Vec<_>>();
+        let records = vec![RecordGroupRecord {
+            id: b"large-chromosome".to_vec(),
+            header: Some(b"single record".to_vec()),
+            sequence,
+            qualities: None,
+        }];
+        let serial = encode_record_group_section(
+            1,
+            profile.clone(),
+            CompressionTransform::Pack2BitMasked,
+            &records,
+        );
+        let parallel = encode_record_group_section(
+            4,
+            profile,
+            CompressionTransform::Pack2BitMasked,
+            &records,
+        );
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn small_archives_do_not_pay_parallel_pool_startup()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.group_target_bytes = 256;
+        let records = (0..4u32)
+            .map(|ordinal| RecordGroupRecord {
+                id: format!("small-{ordinal}").into_bytes(),
+                sequence: vec![b'A'; 256],
+                ..RecordGroupRecord::default()
+            })
+            .collect::<Vec<_>>();
+        let serial = encode_record_group_section(
+            1,
+            profile.clone(),
+            CompressionTransform::Pack2Bit,
+            &records,
+        );
+
+        let mut writer = RecordGroupWriter::with_profile(
+            profile.clone(),
+            CompressionTransform::Pack2Bit,
+        );
+        let mut pipeline = RecordGroupConversionPipeline::new(
+            4,
+            profile.group_target_bytes,
+            writer.encoder(),
+        );
+        let mut output = Cursor::new(Vec::new());
+        for record in records {
+            pipeline
+                .push(&mut writer, &mut output, record)
+                .expect("stage small group");
+        }
+        assert!(pipeline.pool.is_none());
+        assert_eq!(pipeline.staged.len(), 4);
+        pipeline
+            .finish(writer, &mut output)
+            .expect("finish serial small groups");
+        assert_eq!(output.into_inner(), serial);
+    }
+
+    #[test]
+    fn oversized_jobs_remain_bounded_and_worker_errors_do_not_deadlock()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.group_target_bytes = 64 * 1024;
+        profile.sequence_chunk_bytes = 32 * 1024;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile.clone(),
+            CompressionTransform::Pack2BitMasked,
+        );
+        let mut pipeline = RecordGroupConversionPipeline::new(
+            4,
+            profile.group_target_bytes,
+            writer.encoder(),
+        );
+        let mut output = Cursor::new(Vec::new());
+        for ordinal in 0..2u32 {
+            let sequence = vec![b'A'; RECORD_GROUP_PARALLEL_MIN_BYTES + 1];
+            pipeline
+                .push(
+                    &mut writer,
+                    &mut output,
+                    RecordGroupRecord {
+                        id: format!("invalid-{ordinal}").into_bytes(),
+                        sequence,
+                        ..RecordGroupRecord::default()
+                    },
+                )
+                .expect("dispatch oversized job");
+            assert!(pipeline.outstanding <= 1);
+            assert!(pipeline.ready.len() <= pipeline.max_outstanding);
+        }
+        pipeline
+            .finish(writer, &mut output)
+            .expect("finish bounded oversized jobs");
+
+        profile.group_target_bytes = 512 * 1024;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile.clone(),
+            CompressionTransform::Pack2Bit,
+        );
+        let mut pipeline = RecordGroupConversionPipeline::new(
+            4,
+            profile.group_target_bytes,
+            writer.encoder(),
+        );
+        let mut output = Cursor::new(Vec::new());
+        for ordinal in 0..2u32 {
+            let mut sequence = vec![b'A'; RECORD_GROUP_PARALLEL_MIN_BYTES + 1];
+            sequence[ordinal as usize] = b'N';
+            pipeline
+                .push(
+                    &mut writer,
+                    &mut output,
+                    RecordGroupRecord {
+                        id: format!("invalid-{ordinal}").into_bytes(),
+                        sequence,
+                        ..RecordGroupRecord::default()
+                    },
+                )
+                .expect("dispatch invalid worker job");
+        }
+        assert_eq!(pipeline.outstanding, 2);
+        let error = pipeline
+            .finish(writer, &mut output)
+            .expect_err("invalid packed base must reach the coordinator");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -2454,7 +3257,7 @@ mod tests
         );
 
         assert!(
-            !sfasta
+            sfasta
                 .compression_profile
                 .compatibility_matrix()
                 .decode_supported
