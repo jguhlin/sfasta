@@ -5,7 +5,8 @@ The module exposes a small API for loading `.sfasta` files and fetching sequence
 ## Build (editable install)
 
 ```bash
-maturin develop --manifest-path python/pyproject.toml
+cd python
+maturin develop --locked
 ```
 
 or:

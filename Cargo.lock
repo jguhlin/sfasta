@@ -144,6 +144,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 [[package]]
 name = "bincode"
 version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
 dependencies = [
  "bincode_derive",
  "serde",
@@ -153,6 +155,8 @@ dependencies = [
 [[package]]
 name = "bincode_derive"
 version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
 dependencies = [
  "virtue",
 ]
@@ -189,6 +193,8 @@ checksum = "222fb4925a15bea6a68075021910e03d6aa2d04951d71ff1d956190a551d738f"
 [[package]]
 name = "binseq"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fc2a73947d04711efc8482b9580ba978176c7a41a5bb4b55f16eaf9efc80624"
 dependencies = [
  "anyhow",
  "auto_impl",
@@ -2564,6 +2570,7 @@ dependencies = [
 name = "sfasta"
 version = "0.3.6"
 dependencies = [
+ "binseq",
  "clap",
  "crossbeam",
  "env_logger",

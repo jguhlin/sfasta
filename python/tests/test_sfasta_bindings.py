@@ -1,3 +1,4 @@
+import importlib
 import importlib.util
 import os
 import pathlib
@@ -9,7 +10,9 @@ import unittest
 
 
 def load_sfasta_module():
-    """Load the compiled extension module from the workspace target path."""
+    """Load the extension under test from the wheel or the workspace."""
+    if os.environ.get("SFASTA_TEST_INSTALLED") == "1":
+        return importlib.import_module("sfasta")
     crate_root = pathlib.Path(__file__).resolve().parents[1]
     workspace_root = crate_root.parent
     assert workspace_root is not None
@@ -71,8 +74,10 @@ class TestSfastaBindings(unittest.TestCase):
         crate_root = pathlib.Path(__file__).resolve().parents[2]
         sfa_bin = crate_root / "target" / "release" / "sfa"
         if not sfa_bin.exists():
+            sfa_bin = crate_root / "target" / "debug" / "sfa"
+        if not sfa_bin.exists():
             subprocess.run(
-                ["cargo", "build", "-p", "sfasta", "--release"],
+                ["cargo", "build", "--locked", "-p", "sfasta"],
                 cwd=crate_root,
                 check=True,
             )

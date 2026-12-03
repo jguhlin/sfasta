@@ -52,6 +52,9 @@ serde_yml = "0.0.12"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.2", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+binseq = { version = "=0.9.0", default-features = false, features = ["anyhow"] }
+
 [dependencies.clap]
 version = "4.5"
 features = [ "suggestions", "derive", "cargo", "color", "wrap_help"]
