@@ -97,6 +97,27 @@ limit how much must be decoded for random full-read retrieval. The
 requires a SFASTA build with rANS support, enabled by default on Unix.
 [HTSCodecs license notices](python/LICENSE-HTSCODECS.md)
 
+`--experimental-quality-rans2` selects previous-two rANS for FASTQ
+quality scores. It trains one model from the file prefix and stores it inside
+the archive. Quality chunks target 8 KiB and can be read independently.
+Sequence settings still come from the selected profile and flags.
+
+```bash
+sfa convert --archive-dna --rg-random --experimental-quality-rans2 reads.fastq
+```
+
+This experimental codec is written only when requested. Readers need a build
+that understands its experimental archive format. It uses an in-tree Rust coder
+and adds no library dependencies.
+
+In a comparison with first-order rANS at the same 8 KiB quality chunk target,
+the experimental codec reduced total indexed archive bytes by **1.5–12.6%**
+across four FASTQ samples. Warm p95 for batches of 128 full reads rose
+**1.8–3.4×**, and sequential FASTQ export took **1.7–2.4×** as long.
+The largest archive saving came from the long-read sample. The
+[codec candidate backlog](bench_scripts/codec-candidates.md) records the
+next comparisons.
+
 For transcript collections, `--raw-sequences` keeps the original sequence bytes
 as input to the selected compressor. Try it with `--archive --rg-random` for
 Zstd-22 and indexed retrieval, or with `--default-dna --rg-random` for the

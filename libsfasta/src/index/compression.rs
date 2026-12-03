@@ -165,6 +165,7 @@ pub enum CompressionType
     RLE,      // Basic byte run-length encoding
     DeltaU32, // Delta + varint encoding for u32 streams
     Rans,     // First-order rANS 4x16
+    RansOrder2, // Experimental record-group quality codec
 }
 
 #[derive(
@@ -305,6 +306,7 @@ impl CompressionType
             CompressionType::DeltaU32 => 9,
             CompressionType::OpenZL => 10,
             CompressionType::Rans => 11,
+            CompressionType::RansOrder2 => 253,
         }
     }
 
@@ -324,6 +326,7 @@ impl CompressionType
             9 => CompressionType::DeltaU32,
             10 => CompressionType::OpenZL,
             11 => CompressionType::Rans,
+            253 => CompressionType::RansOrder2,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2384,6 +2387,7 @@ impl CompressionConfig
                 "OpenZL compression requires the `openzl` feature",
             )),
             CompressionType::Rans => rans::compress(transformed.as_ref()),
+            CompressionType::RansOrder2 => Err(order2_lane_required()),
             CompressionType::RLE => Ok(compress_rle(transformed.as_ref())),
             CompressionType::DeltaU32 => {
                 compress_delta_u32(transformed.as_ref())
@@ -2458,6 +2462,7 @@ impl CompressionConfig
             CompressionType::Rans => {
                 rans::decompress(bytes, MAX_DECOMPRESS_SIZE)
             }
+            CompressionType::RansOrder2 => Err(order2_lane_required()),
             CompressionType::RLE => decompress_rle(bytes),
             CompressionType::DeltaU32 => decompress_delta_u32(bytes),
         }?;
@@ -2624,6 +2629,7 @@ impl CompressionConfig
                     "OpenZL decompression requires the `openzl` feature",
                 ));
             }
+            CompressionType::RansOrder2 => return Err(order2_lane_required()),
             CompressionType::Rans => {
                 *output = rans::decompress(
                     bytes,
@@ -2947,6 +2953,14 @@ where
     Ok(())
 }
 
+fn order2_lane_required() -> io::Error
+{
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "previous-two rANS requires a record-group quality lane",
+    )
+}
+
 pub(crate) fn read_compression_config<R>(
     input: &mut R,
 ) -> io::Result<CompressionConfig>
@@ -2972,6 +2986,14 @@ where
         u32::from_le_bytes(len) as usize
     };
 
+    if compression_type == CompressionType::RansOrder2
+        && compression_dict_len > crate::record_group::MAX_ORDER2_MODEL_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "previous-two quality model exceeds its size bound",
+        ));
+    }
     let mut compression_dict = vec![0u8; compression_dict_len];
     if compression_dict_len > 0 {
         input.read_exact(&mut compression_dict)?;
@@ -3005,7 +3027,7 @@ impl CompressionType
             CompressionType::OpenZL => 0,
             CompressionType::RLE => 0,
             CompressionType::DeltaU32 => 0,
-            CompressionType::Rans => 1,
+            CompressionType::Rans | CompressionType::RansOrder2 => 1,
         }
     }
 
@@ -3027,7 +3049,7 @@ impl CompressionType
             CompressionType::OpenZL => (-1, 22),
             CompressionType::RLE => (0, 0),
             CompressionType::DeltaU32 => (0, 0),
-            CompressionType::Rans => (1, 1),
+            CompressionType::Rans | CompressionType::RansOrder2 => (1, 1),
         }
     }
 }
@@ -3484,6 +3506,7 @@ mod tests
             CompressionType::RLE,
             CompressionType::DeltaU32,
             CompressionType::Rans,
+            CompressionType::RansOrder2,
         ];
 
         for codec in codecs {

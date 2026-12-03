@@ -657,6 +657,76 @@ fn cli_archive_dna_rans_fastq_roundtrip()
 }
 
 #[test]
+fn cli_experimental_quality_rans2_roundtrips_indexed_fastq()
+{
+    use libsfasta::prelude::SfastaParser;
+
+    let dir = temp_dir("sfasta-cli-order2-quality");
+    let input = dir.join("reads.fastq");
+    let output = dir.join("reads.sfasta");
+    let a = "ACGTacgtn".repeat(2193);
+    let b = "AGCUYR".repeat(119);
+    let qa = "IIIIIABBI".repeat(2193);
+    let qb = "#AAAII".repeat(119);
+    let fastq = format!("@long record\n{a}\n+\n{qa}\n@short\n{b}\n+\n{qb}\n");
+    fs::write(&input, &fastq).unwrap();
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--archive-dna")
+            .arg("--raw-sequences")
+            .arg("--experimental-quality-rans2")
+            .arg("--threads")
+            .arg("4")
+            .arg("--output")
+            .arg(&output)
+            .arg(&input);
+        cmd
+    });
+    let mut reader = SfastaParser::open_pread(&output).unwrap();
+    let by_ordinal = reader.get_sequence_by_index(0).unwrap().unwrap();
+    assert_eq!(by_ordinal.sequence.as_deref(), Some(a.as_bytes()));
+    assert_eq!(by_ordinal.scores.as_deref(), Some(qa.as_bytes()));
+    let by_name = reader.get_sequence_by_id("short").unwrap().unwrap();
+    assert_eq!(by_name.scores.as_deref(), Some(qb.as_bytes()));
+    let rendered = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("4")
+            .arg(&output);
+        cmd
+    });
+    assert_eq!(rendered, fastq);
+    let fasta = dir.join("sequence.fa");
+    fs::write(&fasta, format!(">seq\n{b}\n")).unwrap();
+    let error = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--experimental-quality-rans2")
+            .arg("--output")
+            .arg(&output)
+            .arg(&fasta);
+        cmd
+    });
+    assert!(error.contains("requires FASTQ quality bytes"), "{error}");
+    let mut reader = SfastaParser::open_pread(&output).unwrap();
+    assert_eq!(
+        reader
+            .get_sequence_by_id("short")
+            .unwrap()
+            .unwrap()
+            .scores
+            .as_deref(),
+        Some(qb.as_bytes()),
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cli_raw_sequences_overrides_packing_and_preserves_fastq()
 {
     use libsfasta::index::compression::CompressionConfig;

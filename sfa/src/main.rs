@@ -250,6 +250,10 @@ enum Commands
         #[clap(long)]
         raw_sequences: bool,
 
+        /// Use the experimental previous-two rANS quality codec for FASTQ
+        #[clap(long)]
+        experimental_quality_rans2: bool,
+
         /// Number of compression threads (Total usage will be this +
         /// 2, typically)
         #[clap(short, long)]
@@ -482,6 +486,7 @@ fn main()
             temp_dir,
             sequence_only,
             raw_sequences,
+            experimental_quality_rans2,
             threads,
             noindex,
             fast,
@@ -521,6 +526,7 @@ fn main()
             temp_dir,
             sequence_only,
             raw_sequences,
+            experimental_quality_rans2,
             threads as usize,
             noindex,
             fast,
@@ -2171,6 +2177,7 @@ fn convert(
     temp_dir: Option<PathBuf>,
     sequence_only: bool,
     raw_sequences: bool,
+    experimental_quality_rans2: bool,
     threads: usize,
     noindex: bool,
     fast: bool,
@@ -2316,8 +2323,9 @@ fn convert(
         compression_profile.override_codecs(codec, level);
     }
 
-    if compression_profile.record_groups.qualities.compression_type
-        == CompressionType::Rans
+    if !experimental_quality_rans2
+        && compression_profile.record_groups.qualities.compression_type
+            == CompressionType::Rans
         && !CompressionType::rans_available()
     {
         return Err(
@@ -2377,6 +2385,9 @@ fn convert(
     converter.with_compression_profile(compression_profile);
     if raw_sequences {
         converter.with_raw_sequences();
+    }
+    if experimental_quality_rans2 {
+        converter.with_experimental_order2_quality();
     }
     converter.with_threads(threads);
     log::info!("Using {} threads", threads);

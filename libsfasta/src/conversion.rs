@@ -56,6 +56,7 @@ pub struct Converter
     index: bool,
     identifiers: bool,
     raw_sequences: bool,
+    experimental_order2_quality: bool,
     threads: usize,
     dict: bool,
     dict_samples: u64,
@@ -482,6 +483,7 @@ impl Default for Converter
             index: true,
             identifiers: true,
             raw_sequences: false,
+            experimental_order2_quality: false,
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
@@ -1230,6 +1232,14 @@ impl Converter
         self
     }
 
+    /// Use the experimental previous-two rANS codec for FASTQ
+    /// qualities.
+    pub fn with_experimental_order2_quality(&mut self) -> &mut Self
+    {
+        self.experimental_order2_quality = true;
+        self
+    }
+
     /// Set the number of threads to use
     pub fn with_threads(&mut self, threads: usize) -> &mut Self
     {
@@ -1523,6 +1533,16 @@ impl Converter
                 .pre_compression_transform = CompressionTransform::None;
             self.compression_profile_kind = self.compression_profile.kind();
         }
+        let order2_quality = self.experimental_order2_quality
+            || self
+                .compression_profile
+                .record_groups
+                .qualities
+                .compression_type
+                == CompressionType::RansOrder2;
+        if order2_quality {
+            self.compression_profile_kind = CompressionProfileKind::Custom;
+        }
         let mut sfasta = Sfasta::default()
             .conversion()
             .block_size(self.compression_profile.block_size);
@@ -1662,6 +1682,10 @@ impl Converter
         if sequence_dictionary.is_some() {
             record_groups =
                 record_groups.with_sequence_dictionary(sequence_dictionary);
+        }
+        if order2_quality {
+            record_groups = record_groups
+                .with_experimental_order2_qualities(&buffered_records)?;
         }
         let mut record_group_pipeline = RecordGroupConversionPipeline::new(
             self.threads,
