@@ -246,6 +246,10 @@ enum Commands
         #[clap(long)]
         sequence_only: bool,
 
+        /// Compress original sequence bytes without nucleotide packing
+        #[clap(long)]
+        raw_sequences: bool,
+
         /// Number of compression threads (Total usage will be this +
         /// 2, typically)
         #[clap(short, long)]
@@ -477,6 +481,7 @@ fn main()
             output,
             temp_dir,
             sequence_only,
+            raw_sequences,
             threads,
             noindex,
             fast,
@@ -515,6 +520,7 @@ fn main()
             output,
             temp_dir,
             sequence_only,
+            raw_sequences,
             threads as usize,
             noindex,
             fast,
@@ -2164,6 +2170,7 @@ fn convert(
     output: Option<PathBuf>,
     temp_dir: Option<PathBuf>,
     sequence_only: bool,
+    raw_sequences: bool,
     threads: usize,
     noindex: bool,
     fast: bool,
@@ -2368,6 +2375,9 @@ fn convert(
 
     let mut converter = Converter::default();
     converter.with_compression_profile(compression_profile);
+    if raw_sequences {
+        converter.with_raw_sequences();
+    }
     converter.with_threads(threads);
     log::info!("Using {} threads", threads);
     if sequence_only {

@@ -55,6 +55,7 @@ pub struct Converter
 {
     index: bool,
     identifiers: bool,
+    raw_sequences: bool,
     threads: usize,
     dict: bool,
     dict_samples: u64,
@@ -480,6 +481,7 @@ impl Default for Converter
             threads: 8,
             index: true,
             identifiers: true,
+            raw_sequences: false,
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
@@ -1220,6 +1222,14 @@ impl Converter
         self
     }
 
+    /// Store sequence bytes without a packing transform. The configured
+    /// sequence codec still compresses those bytes.
+    pub fn with_raw_sequences(&mut self) -> &mut Self
+    {
+        self.raw_sequences = true;
+        self
+    }
+
     /// Set the number of threads to use
     pub fn with_threads(&mut self, threads: usize) -> &mut Self
     {
@@ -1496,7 +1506,7 @@ impl Converter
     /// method so failed work can be discarded instead of
     /// publishing partial data.
     pub fn try_convert<'convert, W, R>(
-        self,
+        mut self,
         in_buf: &mut R,
         mut out_fh: Box<W>,
     ) -> io::Result<Box<W>>
@@ -1504,6 +1514,15 @@ impl Converter
         W: WriteAndSeek + 'static + Send + Sync,
         R: Read + Send + 'convert,
     {
+        if self.raw_sequences {
+            self.compression_profile.data.sequence.pre_compression_transform =
+                CompressionTransform::None;
+            self.compression_profile
+                .record_groups
+                .sequences
+                .pre_compression_transform = CompressionTransform::None;
+            self.compression_profile_kind = self.compression_profile.kind();
+        }
         let mut sfasta = Sfasta::default()
             .conversion()
             .block_size(self.compression_profile.block_size);
@@ -1595,10 +1614,14 @@ impl Converter
             }
         }
 
-        let transform = choose_record_group_sequence_transform(
-            &self.compression_profile,
-            sequence_sample,
-        );
+        let transform = if self.raw_sequences {
+            CompressionTransform::None
+        } else {
+            choose_record_group_sequence_transform(
+                &self.compression_profile,
+                sequence_sample,
+            )
+        };
         log::info!(
             "Record-group sequence transform {:?} after sampling {} records / {} bases",
             transform,

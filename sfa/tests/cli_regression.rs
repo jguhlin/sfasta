@@ -657,6 +657,72 @@ fn cli_archive_dna_rans_fastq_roundtrip()
 }
 
 #[test]
+fn cli_raw_sequences_overrides_packing_and_preserves_fastq()
+{
+    use libsfasta::index::compression::CompressionConfig;
+
+    let dir = temp_dir("sfasta-cli-raw-sequences");
+    let input = dir.join("reads.fastq");
+    let archive = dir.join("reads.sfasta");
+    let sequence = "ACGTACGTacgtUNRys".repeat(80);
+    let qualities = "I".repeat(sequence.len());
+    let fastq = format!("@read1 description\n{sequence}\n+\n{qualities}\n");
+    fs::write(&input, &fastq).expect("write generated FASTQ");
+
+    for profile in ["--archive", "--archive-dna"] {
+        run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("convert")
+                .arg(profile)
+                .arg("--raw-sequences")
+                .arg("--output")
+                .arg(&archive)
+                .arg(&input);
+            cmd
+        });
+        let stats = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("stats").arg("--exact").arg(&archive);
+            cmd
+        });
+        let expected_payload_len = CompressionConfig::new()
+            .with_compression_level(22)
+            .compress(sequence.as_bytes())
+            .expect("compress raw sequence bytes")
+            .len();
+        let seq_stats = stats
+            .lines()
+            .find(|line| line.trim_start().starts_with("seq_payload "))
+            .expect("sequence lane in archive stats");
+        assert_eq!(
+            seq_stats
+                .split_whitespace()
+                .nth_back(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            expected_payload_len
+        );
+        let view = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("view")
+                .arg("--fastq")
+                .arg("--no-wrap")
+                .arg(&archive);
+            cmd
+        });
+        assert_eq!(view, fastq);
+        let indexed = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("faidx").arg("--no-wrap").arg(&archive).arg("read1");
+            cmd
+        });
+        assert_eq!(indexed, format!(">read1 description\n{sequence}\n"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cli_fastq_view_roundtrip()
 {
     let dir = temp_dir("sfasta-cli-fastq");

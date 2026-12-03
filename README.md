@@ -97,6 +97,17 @@ limit how much must be decoded for random full-read retrieval. The
 requires a SFASTA build with rANS support, enabled by default on Unix.
 [HTSCodecs license notices](python/LICENSE-HTSCODECS.md)
 
+For transcript collections, `--raw-sequences` keeps the original sequence bytes
+as input to the selected compressor. Try it with `--archive --rg-random` for
+Zstd-22 and indexed retrieval, or with `--default-dna --rg-random` for the
+faster Zstd-3 settings. The flag also overrides packing requested by a profile.
+Archives use the existing SFASTA sequence codec and can be read by the same
+readers as the selected profile.
+
+```bash
+sfa convert --archive --rg-random --raw-sequences transcripts.fa
+```
+
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```
 sfa convert -p myprofile.yml reads.fastq
