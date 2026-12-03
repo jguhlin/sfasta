@@ -7654,22 +7654,22 @@ mod tests
         );
 
         let error = SfastaParser::inspect_compression_profile_from_reader(
-            Cursor::new(prefix(9)),
+            Cursor::new(prefix(10)),
         )
         .expect_err("unassigned future profile IDs must not decode as custom");
         assert!(
-            error.contains("Unknown SFASTA compression profile ID: 9"),
+            error.contains("Unknown SFASTA compression profile ID: 10"),
             "unexpected error: {error}"
         );
 
         let mut full_sized_unknown = vec![0u8; 128];
-        full_sized_unknown[..15].copy_from_slice(&prefix(9));
+        full_sized_unknown[..15].copy_from_slice(&prefix(10));
         let error =
             SfastaParser::open_from_buffer(Cursor::new(full_sized_unknown))
                 .err()
                 .expect("the full parser must reject an unassigned profile ID");
         assert!(
-            error.contains("Unknown SFASTA compression profile ID: 9"),
+            error.contains("Unknown SFASTA compression profile ID: 10"),
             "unexpected error: {error}"
         );
     }

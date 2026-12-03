@@ -66,9 +66,13 @@ futures = "0.3.31"
 nix = { version = "0.31.2", features = ["fs"] }
 
 [features]
-default = ["openzl", "simd"]
+default = ["openzl", "simd", "rans"]
+rans = ["dep:htscodecs-wrapper"]
 openzl = ["dep:rust-openzl", "dep:rust-openzl-sys"]
 simd = ["dep:pulp"]
+
+[target.'cfg(unix)'.dependencies]
+htscodecs-wrapper = { version = "0.1.0", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.114"

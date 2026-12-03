@@ -109,7 +109,7 @@ fn inspect_incompatible_sfasta_profile(
 
     let compatibility = compression_profile.compatibility_matrix();
     let msg = format!(
-        "Input file {input} uses a custom/unknown compression profile: {} ({})",
+        "Input file {input} uses an unsupported compression profile: {} ({})",
         compression_profile.short_name(),
         compatibility.description
     );
@@ -135,11 +135,7 @@ fn inspect_incompatible_sfasta_profile(
         return Err(full);
     }
 
-    log::warn!(
-        "Input file {input} uses a custom/unknown compression profile: {} ({})",
-        compression_profile.short_name(),
-        compatibility.description
-    );
+    log::warn!("{msg}");
     if !compatibility.id_index_lookup_supported {
         log::warn!(
             "  ID index lookup compatibility is not guaranteed for this profile."
@@ -288,6 +284,10 @@ enum Commands
         /// and masked 2-bit packing
         #[clap(long)]
         archive_dna: bool,
+        /// DNA archive profile with first-order rANS and 8 KiB FASTQ
+        /// quality chunks
+        #[clap(long)]
+        archive_dna_rans: bool,
         /// Archive-oriented Zstd-22 profile with 4 MiB whole groups
         #[clap(long)]
         archive: bool,
@@ -487,6 +487,7 @@ fn main()
             archive,
             archive_xz,
             archive_dna,
+            archive_dna_rans,
             profile,
             rg_compact,
             rg_balanced,
@@ -524,6 +525,7 @@ fn main()
             archive,
             archive_xz,
             archive_dna,
+            archive_dna_rans,
             profile,
             rg_compact,
             rg_balanced,
@@ -2063,6 +2065,9 @@ fn built_in_compression_profile(
         CompressionProfileKind::Archive => CompressionProfile::archive(),
         CompressionProfileKind::ArchiveXz => CompressionProfile::archive_xz(),
         CompressionProfileKind::ArchiveDna => CompressionProfile::archive_dna(),
+        CompressionProfileKind::ArchiveDnaRans => {
+            CompressionProfile::archive_dna_rans()
+        }
         CompressionProfileKind::Custom => {
             unreachable!("custom profiles are loaded from YAML")
         }
@@ -2169,6 +2174,7 @@ fn convert(
     archive: bool,
     archive_xz: bool,
     archive_dna: bool,
+    archive_dna_rans: bool,
     profile: Option<String>,
     rg_compact: bool,
     rg_balanced: bool,
@@ -2218,6 +2224,11 @@ fn convert(
                 archive_dna,
                 CompressionProfileKind::ArchiveDna,
                 "--archive-dna",
+            ),
+            (
+                archive_dna_rans,
+                CompressionProfileKind::ArchiveDnaRans,
+                "--archive-dna-rans",
             ),
         ],
         "base compression profile",
@@ -2296,6 +2307,16 @@ fn convert(
             "Applying {name} level {level} to all stores; preserving profile geometry and reversible transforms"
         );
         compression_profile.override_codecs(codec, level);
+    }
+
+    if compression_profile.record_groups.qualities.compression_type
+        == CompressionType::Rans
+        && !CompressionType::rans_available()
+    {
+        return Err(
+            "rANS quality compression requires a Unix build with the rans feature"
+                .to_string(),
+        );
     }
 
     let metadata =

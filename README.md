@@ -47,12 +47,13 @@ You can benchmark this setting with:
 ```
 
 Compression profiles are supported. The built-in ones can be accessed with
-`--default-dna`, `--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, and `--archive-xz`.
+`--default-dna`, `--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, `--archive-dna-rans`, and `--archive-xz`.
 ```bash
 sfa convert --default-dna ref.fna   # DNA-oriented default, random-access friendly
 sfa convert --fast reads.fastq
 sfa convert --archive reads.fastq   # zstd + large blocks
 sfa convert --archive-dna ref.fna   # masked 2-bit DNA transform + zstd
+sfa convert --archive-dna-rans reads.fastq
 sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
 `--default-dna` applies lossless masked 2-bit packing before Zstd and is
@@ -76,6 +77,7 @@ Current record-group policy summary:
 | `smallest` | XZ 9 | 2 MiB | size first |
 | `archive` | Zstd 22 | 4 MiB | whole-group compression |
 | `archive-dna` | Zstd 22 + masked 2-bit | 4 MiB | whole-group compression |
+| `archive-dna-rans` | Zstd 22 + masked 2-bit | 512 KiB | 32 KiB sequence chunks, 8 KiB rANS quality chunks |
 | `archive-xz` | XZ 9 | 4 MiB | whole-group compression |
 
 The independent `--rg-compact`, `--rg-balanced`, `--rg-random`,
@@ -85,6 +87,15 @@ and transforms. `--rg-random` uses strict 32 KiB chunks. `--rg-adaptive` uses
 48 KiB chunks within records longer than 64 KiB, while adjacent short records
 share 64 KiB chunks to recover compression with bounded random-read
 amplification.
+
+`--archive-dna-rans` is an opt-in profile for lossless FASTQ compression.
+It uses the first-order rANS 4x16 codec from
+[HTSCodecs](https://github.com/samtools/htscodecs) for quality scores and
+the archival DNA codecs for the other lanes. The smaller quality chunks
+limit how much must be decoded for random full-read retrieval. The
+`--rg-*` options override the chunk sizes. Reading these archives
+requires a SFASTA build with rANS support, enabled by default on Unix.
+[HTSCodecs license notices](python/LICENSE-HTSCODECS.md)
 
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```

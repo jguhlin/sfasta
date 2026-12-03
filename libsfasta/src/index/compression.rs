@@ -27,6 +27,8 @@ pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
 use std::cell::RefCell;
 
+mod rans;
+
 struct ZstdCompressorState
 {
     level: i32,
@@ -162,6 +164,7 @@ pub enum CompressionType
     OpenZL,   // OpenZL serial typed-compression graph
     RLE,      // Basic byte run-length encoding
     DeltaU32, // Delta + varint encoding for u32 streams
+    Rans,     // First-order rANS 4x16
 }
 
 #[derive(
@@ -280,6 +283,12 @@ impl CompressionTransform
 
 impl CompressionType
 {
+    /// Whether this build supports the first-order rANS codec.
+    pub const fn rans_available() -> bool
+    {
+        cfg!(all(unix, feature = "rans"))
+    }
+
     /// Deterministic on-disk codec identifier.
     pub const fn code(self) -> u8
     {
@@ -295,6 +304,7 @@ impl CompressionType
             CompressionType::RLE => 8,
             CompressionType::DeltaU32 => 9,
             CompressionType::OpenZL => 10,
+            CompressionType::Rans => 11,
         }
     }
 
@@ -313,6 +323,7 @@ impl CompressionType
             8 => CompressionType::RLE,
             9 => CompressionType::DeltaU32,
             10 => CompressionType::OpenZL,
+            11 => CompressionType::Rans,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2372,6 +2383,7 @@ impl CompressionConfig
                 io::ErrorKind::Unsupported,
                 "OpenZL compression requires the `openzl` feature",
             )),
+            CompressionType::Rans => rans::compress(transformed.as_ref()),
             CompressionType::RLE => Ok(compress_rle(transformed.as_ref())),
             CompressionType::DeltaU32 => {
                 compress_delta_u32(transformed.as_ref())
@@ -2443,6 +2455,9 @@ impl CompressionConfig
                 io::ErrorKind::Unsupported,
                 "OpenZL decompression requires the `openzl` feature",
             )),
+            CompressionType::Rans => {
+                rans::decompress(bytes, MAX_DECOMPRESS_SIZE)
+            }
             CompressionType::RLE => decompress_rle(bytes),
             CompressionType::DeltaU32 => decompress_delta_u32(bytes),
         }?;
@@ -2608,6 +2623,12 @@ impl CompressionConfig
                     io::ErrorKind::Unsupported,
                     "OpenZL decompression requires the `openzl` feature",
                 ));
+            }
+            CompressionType::Rans => {
+                *output = rans::decompress(
+                    bytes,
+                    maximum_output_len.unwrap_or(MAX_DECOMPRESS_SIZE),
+                )?;
             }
             CompressionType::RLE => {
                 decompress_rle_into(bytes, output, maximum_output_len)?;
@@ -2935,6 +2956,11 @@ where
     let mut code = [0u8; 1];
     input.read_exact(&mut code)?;
     let compression_type = CompressionType::from_code(code[0])?;
+    if compression_type == CompressionType::Rans
+        && !CompressionType::rans_available()
+    {
+        return Err(rans::unsupported_error());
+    }
     let mut level = [0u8; 1];
     input.read_exact(&mut level)?;
     let compression_level = i8::from_le_bytes(level);
@@ -2979,6 +3005,7 @@ impl CompressionType
             CompressionType::OpenZL => 0,
             CompressionType::RLE => 0,
             CompressionType::DeltaU32 => 0,
+            CompressionType::Rans => 1,
         }
     }
 
@@ -3000,6 +3027,7 @@ impl CompressionType
             CompressionType::OpenZL => (-1, 22),
             CompressionType::RLE => (0, 0),
             CompressionType::DeltaU32 => (0, 0),
+            CompressionType::Rans => (1, 1),
         }
     }
 }
@@ -3455,6 +3483,7 @@ mod tests
             CompressionType::OpenZL,
             CompressionType::RLE,
             CompressionType::DeltaU32,
+            CompressionType::Rans,
         ];
 
         for codec in codecs {

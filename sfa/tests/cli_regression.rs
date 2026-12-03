@@ -604,6 +604,58 @@ fn cli_record_group_layout_composes_with_base_profile()
     let _ = fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_archive_dna_rans_fastq_roundtrip()
+{
+    let dir = temp_dir("sfasta-cli-rans");
+    let input = dir.join("reads.fastq");
+    let archive = dir.join("reads.sfasta");
+    let sequence = "ACGTNacgt".repeat(455);
+    let qualities = "!###AABBBBBBBCCDDDDIII".repeat(196);
+    let qualities = &qualities[..sequence.len()];
+    let mut fastq = String::new();
+    for id in ["read1", "read2", "read3", "read4", "read5"] {
+        fastq.push_str(&format!(
+            "@{id} description\n{sequence}\n+\n{qualities}\n"
+        ));
+    }
+    fs::write(&input, &fastq).expect("write generated FASTQ");
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--archive-dna-rans")
+            .arg("--output")
+            .arg(&archive)
+            .arg(&input);
+        cmd
+    });
+    let stats = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("stats").arg("--exact").arg(&archive);
+        cmd
+    });
+    assert!(stats.contains("compression profile: archive-dna-rans\n"));
+    let view = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--threads")
+            .arg("2")
+            .arg("--strict")
+            .arg(&archive);
+        cmd
+    });
+    assert_eq!(view, fastq);
+    let query = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx").arg("--no-wrap").arg(&archive).arg("read3");
+        cmd
+    });
+    assert_eq!(query, format!(">read3 description\n{sequence}\n"));
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn cli_fastq_view_roundtrip()
 {
