@@ -254,6 +254,11 @@ enum Commands
         #[clap(long)]
         experimental_quality_rans2: bool,
 
+        /// Train previous-two rANS on a sample across the FASTQ
+        /// before encoding
+        #[clap(long, conflicts_with = "experimental_quality_rans2")]
+        experimental_quality_rans2_representative: bool,
+
         /// Number of compression threads (Total usage will be this +
         /// 2, typically)
         #[clap(short, long)]
@@ -487,6 +492,7 @@ fn main()
             sequence_only,
             raw_sequences,
             experimental_quality_rans2,
+            experimental_quality_rans2_representative,
             threads,
             noindex,
             fast,
@@ -527,6 +533,7 @@ fn main()
             sequence_only,
             raw_sequences,
             experimental_quality_rans2,
+            experimental_quality_rans2_representative,
             threads as usize,
             noindex,
             fast,
@@ -2178,6 +2185,7 @@ fn convert(
     sequence_only: bool,
     raw_sequences: bool,
     experimental_quality_rans2: bool,
+    experimental_quality_rans2_representative: bool,
     threads: usize,
     noindex: bool,
     fast: bool,
@@ -2324,6 +2332,7 @@ fn convert(
     }
 
     if !experimental_quality_rans2
+        && !experimental_quality_rans2_representative
         && compression_profile.record_groups.qualities.compression_type
             == CompressionType::Rans
         && !CompressionType::rans_available()
@@ -2434,16 +2443,18 @@ fn convert(
         )?;
     let staging_path = atomic_output.temporary_path().to_path_buf();
     let out_fh = Box::new(std::io::BufWriter::new(output_file));
-    let out_fh =
-        converter
-            .try_convert(&mut in_buf, out_fh)
-            .map_err(|reason| {
-                format!(
-                    "Unable to convert {} into staging file {}: {reason}",
-                    fasta_filename,
-                    staging_path.display()
-                )
-            })?;
+    let conversion = if experimental_quality_rans2_representative {
+        converter.try_convert_with_representative_quality(&mut in_buf, out_fh)
+    } else {
+        converter.try_convert(&mut in_buf, out_fh)
+    };
+    let out_fh = conversion.map_err(|reason| {
+        format!(
+            "Unable to convert {} into staging file {}: {reason}",
+            fasta_filename,
+            staging_path.display()
+        )
+    })?;
     let output_file = (*out_fh).into_inner().map_err(|reason| {
         format!(
             "Unable to flush conversion staging file {}: {}",

@@ -17,7 +17,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
     libcompression::*,
     record_group::{
         EncodedRecordGroup, PreparedRecordGroup, RecordGroupEncoder,
-        RecordGroupRecord, RecordGroupWriter,
+        RecordGroupRecord, RecordGroupWriter, order2,
     },
 };
 use std::cmp::Reverse;
@@ -1516,24 +1516,64 @@ impl Converter
     /// method so failed work can be discarded instead of
     /// publishing partial data.
     pub fn try_convert<'convert, W, R>(
+        self,
+        in_buf: &mut R,
+        out_fh: Box<W>,
+    ) -> io::Result<Box<W>>
+    where
+        W: WriteAndSeek + 'static + Send + Sync,
+        R: Read + Send + 'convert,
+    {
+        self.try_convert_inner(in_buf, out_fh, None)
+    }
+
+    /// Train an experimental previous-two rANS quality model on a
+    /// bounded sample from the entire input, then rewind and
+    /// convert in source order.
+    pub fn try_convert_with_representative_quality<'convert, W, R>(
+        self,
+        in_buf: &mut R,
+        out_fh: Box<W>,
+    ) -> io::Result<Box<W>>
+    where
+        W: WriteAndSeek + 'static + Send + Sync,
+        R: Read + Seek + Send + 'convert,
+    {
+        let position = in_buf.stream_position()?;
+        let start = Instant::now();
+        let model = order2::Model::train_representative(&mut *in_buf);
+        in_buf.seek(SeekFrom::Start(position))?;
+        let model = model?;
+        log::info!(
+            "Trained representative previous-two rANS quality model in {:.3} s",
+            start.elapsed().as_secs_f64()
+        );
+        self.try_convert_inner(in_buf, out_fh, Some(model))
+    }
+
+    fn try_convert_inner<'convert, W, R>(
         mut self,
         in_buf: &mut R,
         mut out_fh: Box<W>,
+        representative_model: Option<order2::Model>,
     ) -> io::Result<Box<W>>
     where
         W: WriteAndSeek + 'static + Send + Sync,
         R: Read + Send + 'convert,
     {
         if self.raw_sequences {
-            self.compression_profile.data.sequence.pre_compression_transform =
-                CompressionTransform::None;
+            self.compression_profile
+                .data
+                .sequence
+                .pre_compression_transform = CompressionTransform::None;
             self.compression_profile
                 .record_groups
                 .sequences
                 .pre_compression_transform = CompressionTransform::None;
             self.compression_profile_kind = self.compression_profile.kind();
         }
-        let order2_quality = self.experimental_order2_quality
+        let order2_quality = representative_model.is_some()
+            || self.experimental_order2_quality
             || self
                 .compression_profile
                 .record_groups
@@ -1683,7 +1723,10 @@ impl Converter
             record_groups =
                 record_groups.with_sequence_dictionary(sequence_dictionary);
         }
-        if order2_quality {
+        if let Some(model) = representative_model {
+            record_groups =
+                record_groups.with_experimental_order2_model(model)?;
+        } else if order2_quality {
             record_groups = record_groups
                 .with_experimental_order2_qualities(&buffered_records)?;
         }

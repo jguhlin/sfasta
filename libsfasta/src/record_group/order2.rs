@@ -1,6 +1,8 @@
 //! Experimental byte-aligned rANS with a static previous-two quality
 //! model. The renormalization follows Giesen's public-domain ryg_rans
 //! byte coder.
+use needletail::parse_fastx_reader;
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use std::{collections::BTreeMap, io};
 
 use super::write_varint_u32;
@@ -88,8 +90,93 @@ impl Table
     }
 }
 
+#[derive(Default)]
+struct SampleBlock
+{
+    bytes: Vec<u8>,
+    ends: Vec<u16>,
+}
+
+impl SampleBlock
+{
+    fn fragments(&self) -> impl Iterator<Item = &[u8]>
+    {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let end = usize::from(end);
+            let fragment = &self.bytes[start..end];
+            start = end;
+            fragment
+        })
+    }
+}
+
+struct QualitySample
+{
+    blocks: Vec<SampleBlock>,
+    pending: SampleBlock,
+    limit: usize,
+    seen: usize,
+    rng: SmallRng,
+}
+
+impl QualitySample
+{
+    fn new(limit: usize) -> Self
+    {
+        Self {
+            blocks: Vec::with_capacity(limit),
+            pending: SampleBlock::default(),
+            limit,
+            seen: 0,
+            rng: SmallRng::seed_from_u64(44),
+        }
+    }
+
+    fn observe_read(&mut self, mut scores: &[u8])
+    {
+        while !scores.is_empty() {
+            let available = CHUNK_BYTES - self.pending.bytes.len();
+            let (fragment, rest) = scores.split_at(scores.len().min(available));
+            self.pending.bytes.extend_from_slice(fragment);
+            self.pending.ends.push(self.pending.bytes.len() as u16);
+            if self.pending.bytes.len() == CHUNK_BYTES {
+                self.finish_block();
+            }
+            scores = rest;
+        }
+    }
+
+    fn finish_block(&mut self)
+    {
+        // Reservoir sampling on byte-sized blocks weights long and short
+        // reads by their number of qualities. Ends preserve read boundaries
+        // within each retained block so training never crosses into a new
+        // read.
+        if self.pending.bytes.is_empty() {
+            return;
+        }
+        if self.seen < self.limit {
+            self.blocks.push(std::mem::take(&mut self.pending));
+        } else {
+            let slot = self.rng.random_range(0..=self.seen);
+            if let Some(block) = self.blocks.get_mut(slot) {
+                std::mem::swap(block, &mut self.pending);
+            }
+            self.pending.bytes.clear();
+            self.pending.ends.clear();
+        }
+        self.seen += 1;
+    }
+
+    fn fragments(&self) -> impl Iterator<Item = &[u8]>
+    {
+        self.blocks.iter().flat_map(SampleBlock::fragments)
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct Model
+pub(crate) struct Model
 {
     alphabet: Vec<u8>,
     indices: [u8; 256],
@@ -99,6 +186,26 @@ pub(super) struct Model
 
 impl Model
 {
+    pub(crate) fn train_representative(
+        input: impl io::Read + Send,
+    ) -> io::Result<Self>
+    {
+        let mut reader = parse_fastx_reader(input).map_err(io::Error::other)?;
+        let mut sample = QualitySample::new(SAMPLE_BYTES / CHUNK_BYTES);
+        while let Some(record) = reader.next() {
+            let record = record.map_err(io::Error::other)?;
+            let scores = record.qual().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "representative previous-two rANS requires FASTQ qualities",
+                )
+            })?;
+            sample.observe_read(scores);
+        }
+        sample.finish_block();
+        Self::train(sample.fragments())
+    }
+
     pub(super) fn train<'a>(
         qualities: impl Iterator<Item = &'a [u8]>,
     ) -> io::Result<Self>
@@ -454,6 +561,45 @@ fn invalid(message: &'static str) -> io::Error
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn representative_sample_preserves_boundaries_and_limits_bytes()
+    {
+        let mut sample = QualitySample::new(2);
+        let read = vec![b'I'; CHUNK_BYTES];
+        sample.observe_read(b"##");
+        sample.observe_read(&read);
+        sample.observe_read(b"!!");
+        sample.finish_block();
+        let fragments: Vec<_> = sample.fragments().collect();
+        assert_eq!(
+            fragments,
+            [
+                &b"##"[..],
+                &read[..CHUNK_BYTES - 2],
+                &read[CHUNK_BYTES - 2..],
+                &b"!!"[..]
+            ]
+        );
+
+        let collect = || {
+            let mut sample = QualitySample::new(2);
+            for symbol in 0..128 {
+                sample.observe_read(&vec![symbol; CHUNK_BYTES]);
+            }
+            assert_eq!(sample.blocks.len(), 2);
+            let selected: Vec<_> = sample
+                .fragments()
+                .map(|scores| {
+                    assert_eq!(scores.len(), CHUNK_BYTES);
+                    scores[0]
+                })
+                .collect();
+            assert!(selected.iter().any(|&symbol| symbol >= 64));
+            selected
+        };
+        assert_eq!(collect(), collect());
+    }
 
     #[test]
     fn order2_model_roundtrips_fragments_and_unseen_bytes()

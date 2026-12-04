@@ -30,7 +30,11 @@ The record-group header starts with magic `SFRG`, a `u32` version, the `u64`
 record count, the `u32` group count, and a `u8` flags field indicating whether
 quality scores are present. Five codec configurations follow in ID, header,
 sequence, quality, and record-metadata order. These configurations carry the
-transforms and dictionaries used to decode the respective lanes.
+codec identifiers, transforms and dictionaries used to decode the respective
+lanes. A writer selects a profile. A reader dispatches each lane using the
+stored configuration and requires support for its codec and transform.
+Prefix and representative previous-two rANS training write the same model
+and chunk format.
 
 The header ends with absolute `u64` offsets to the group table and the optional
 `SFHI` ID hash index. Versions 5 and 6 add the optional `SFLI` ordinal-length

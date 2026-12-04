@@ -110,13 +110,19 @@ This experimental codec is written only when requested. Readers need a build
 that understands its experimental archive format. It uses an in-tree Rust coder
 and adds no library dependencies.
 
-In a comparison with first-order rANS at the same 8 KiB quality chunk target,
-the experimental codec reduced total indexed archive bytes by **1.5–12.6%**
-across four FASTQ samples. Warm p95 for batches of 128 full reads rose
-**1.8–3.4×**, and sequential FASTQ export took **1.7–2.4×** as long.
-The largest archive saving came from the long-read sample. The
-[codec candidate backlog](bench_scripts/codec-candidates.md) records the
-next comparisons.
+For seekable FASTQ input, `--experimental-quality-rans2-representative`
+samples qualities across the input during a separate pass and writes records
+in their original order. It stores the same model and chunk representation as
+prefix-trained previous-two rANS. Both training modes compose with the
+selected sequence compression profile.
+
+```bash
+sfa convert --archive-dna-rans --experimental-quality-rans2-representative reads.fastq
+```
+
+The [indexed FASTQ benchmark](bench_scripts/cram_windows/PAPER_BENCHMARK.md)
+compares the quality choices at matched chunk geometry and includes sequence
+windows and full reads.
 
 For transcript collections, `--raw-sequences` keeps the original sequence bytes
 as input to the selected compressor. Try it with `--archive --rg-random` for

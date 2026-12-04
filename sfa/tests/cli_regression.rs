@@ -659,24 +659,50 @@ fn cli_archive_dna_rans_fastq_roundtrip()
 #[test]
 fn cli_experimental_quality_rans2_roundtrips_indexed_fastq()
 {
+    for mode in [
+        "--experimental-quality-rans2",
+        "--experimental-quality-rans2-representative",
+    ] {
+        check_quality_rans2_roundtrip(mode);
+    }
+}
+
+fn check_quality_rans2_roundtrip(mode: &str)
+{
     use libsfasta::prelude::SfastaParser;
 
     let dir = temp_dir("sfasta-cli-order2-quality");
-    let input = dir.join("reads.fastq");
+    let representative = mode.ends_with("-representative");
+    let input = dir.join(if representative {
+        "reads.fastq.gz"
+    } else {
+        "reads.fastq"
+    });
     let output = dir.join("reads.sfasta");
     let a = "ACGTacgtn".repeat(2193);
     let b = "AGCUYR".repeat(119);
     let qa = "IIIIIABBI".repeat(2193);
     let qb = "#AAAII".repeat(119);
     let fastq = format!("@long record\n{a}\n+\n{qa}\n@short\n{b}\n+\n{qb}\n");
-    fs::write(&input, &fastq).unwrap();
+    if representative {
+        use std::io::Write;
+
+        let mut gzip = flate2::write::GzEncoder::new(
+            fs::File::create(&input).unwrap(),
+            flate2::Compression::fast(),
+        );
+        gzip.write_all(fastq.as_bytes()).unwrap();
+        gzip.finish().unwrap();
+    } else {
+        fs::write(&input, &fastq).unwrap();
+    }
 
     run_ok({
         let mut cmd = Command::new(sfa_bin());
         cmd.arg("convert")
             .arg("--archive-dna")
             .arg("--raw-sequences")
-            .arg("--experimental-quality-rans2")
+            .arg(mode)
             .arg("--threads")
             .arg("4")
             .arg("--output")
@@ -706,13 +732,13 @@ fn cli_experimental_quality_rans2_roundtrips_indexed_fastq()
     let error = run_err({
         let mut cmd = Command::new(sfa_bin());
         cmd.arg("convert")
-            .arg("--experimental-quality-rans2")
+            .arg(mode)
             .arg("--output")
             .arg(&output)
             .arg(&fasta);
         cmd
     });
-    assert!(error.contains("requires FASTQ quality bytes"), "{error}");
+    assert!(error.contains("requires FASTQ qualit"), "{error}");
     let mut reader = SfastaParser::open_pread(&output).unwrap();
     assert_eq!(
         reader

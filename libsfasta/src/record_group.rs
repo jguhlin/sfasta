@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod accounting_summary;
-mod order2;
+pub(crate) mod order2;
 pub(crate) use order2::MAX_MODEL_BYTES as MAX_ORDER2_MODEL_BYTES;
 mod ordinal_lengths;
 
@@ -4920,7 +4920,7 @@ impl RecordGroupWriter
     }
 
     pub(crate) fn with_experimental_order2_qualities(
-        mut self,
+        self,
         records: &[RecordGroupRecord],
     ) -> io::Result<Self>
     {
@@ -4929,6 +4929,14 @@ impl RecordGroupWriter
                 .iter()
                 .filter_map(|record| record.qualities.as_deref()),
         )?;
+        self.with_experimental_order2_model(model)
+    }
+
+    pub(crate) fn with_experimental_order2_model(
+        mut self,
+        model: order2::Model,
+    ) -> io::Result<Self>
+    {
         self.codecs.qualities = Arc::new(QualityCodec {
             config: model.to_config()?,
             model: Some(model),

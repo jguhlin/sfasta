@@ -1,0 +1,75 @@
+block_size: 32768
+data:
+  ids:
+    compression_type: ZSTD
+    compression_level: 22
+  headers:
+    compression_type: ZSTD
+    compression_level: 22
+  sequence:
+    compression_type: ZSTD
+    compression_level: 22
+    pre_compression_transform: pack2_bit_masked
+  masking:
+    compression_type: ZSTD
+    compression_level: 22
+  quality:
+    compression_type: ZSTD
+    compression_level: 22
+  signals:
+    compression_type: ZSTD
+    compression_level: 22
+  modifications:
+    compression_type: ZSTD
+    compression_level: 22
+index:
+  ids:
+    compression_type: ZSTD
+    compression_level: 22
+  headers:
+    compression_type: ZSTD
+    compression_level: 22
+  sequence:
+    compression_type: ZSTD
+    compression_level: 22
+  masking:
+    compression_type: ZSTD
+    compression_level: 22
+  quality:
+    compression_type: ZSTD
+    compression_level: 22
+  signals:
+    compression_type: ZSTD
+    compression_level: 22
+  modifications:
+    compression_type: ZSTD
+    compression_level: 22
+seqlocs:
+  compression_type: ZSTD
+  compression_level: 22
+seqloc_page_target_records: 1024
+seqloc_restart_interval: 64
+ordinal_id_page_target_records: 1024
+ordinal_id_restart_interval: 64
+id_index:
+  compression_type: ZSTD
+  compression_level: 22
+  order: 4096
+  branch_factor: 4096
+  front_coded_restart: 64
+record_groups:
+  ids: { compression_type: ZSTD, compression_level: 22 }
+  headers: { compression_type: ZSTD, compression_level: 22 }
+  sequences:
+    compression_type: ZSTD
+    compression_level: 22
+    pre_compression_transform: pack2_bit_masked
+  qualities: { compression_type: Rans, compression_level: 1 }
+  metadata: { compression_type: ZSTD, compression_level: 22 }
+  group_target_bytes: 524288
+  sequence_chunk_bytes: 32768
+  quality_chunk_bytes: 8192
+  protein_sequence_chunk_bytes: 0
+  protein_dict_sequence_chunk_bytes: 0
+  record_slab_records: 64
+  random_access_layout: byte_chunks
