@@ -105,6 +105,61 @@ static uint8_t direct_format(const char *path, size_t length)
     return 0;
 }
 
+typedef int (*open_at_fn)(int, const char *, int, ...);
+
+static size_t compressed_suffix_length(const char *path, size_t length)
+{
+    if (suffix(path, length, ".gz")) return 3;
+    if (suffix(path, length, ".bgz") || suffix(path, length, ".fgz")) return 4;
+    return 0;
+}
+
+/* Preserve the original compressed path whenever it exists. */
+static int open_alias(open_at_fn open_at, int dir, const char *path,
+                      size_t base, int flags, int *source, uint8_t *format)
+{
+    int (*stat_at)(int, const char *, struct stat *, int) = dlsym(RTLD_NEXT, "fstatat");
+    if (!stat_at) return ENOSYS;
+    struct stat existing;
+    if (stat_at(dir, path, &existing, (flags & O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) == 0)
+        return 0;
+    if (errno != ENOENT) return errno;
+    if (!base || base >= PATH_MAX) return 0;
+
+    char candidate[PATH_MAX + 8];
+    memcpy(candidate, path, base);
+    const char *extensions[] = { ".sfasta",
+#ifdef SFASTA_BINSEQ
+        ".cbq", ".vbq", ".bq",
+#endif
+    };
+    for (size_t index = 0; index < sizeof(extensions) / sizeof(*extensions); ++index) {
+        strcpy(candidate + base, extensions[index]);
+        *source = open_at(dir, candidate, flags);
+        if (*source >= 0) {
+            *format = direct_format(candidate, strlen(candidate));
+            return 0;
+        }
+        if (errno != ENOENT) return errno;
+    }
+    return ENOENT;
+}
+
+static int mount_path_for(int source, uint8_t format, char alternative[128])
+{
+    struct stat metadata;
+    if (fstat(source, &metadata) != 0) return errno;
+    if (!S_ISREG(metadata.st_mode)) return 0;
+
+    uint64_t inode = 0;
+    int error = exchange(SFASTA_REGISTER, format, source, &inode);
+    if (error) return error;
+    const char *mount = getenv("SFASTA_RUN_MOUNT");
+    if (!mount) return EIO;
+    return snprintf(alternative, 128, "%s/%" PRIu64, mount, inode) < 128
+        ? 0 : ENAMETOOLONG;
+}
+
 /* A successful return with an empty alternative calls the original API. */
 static int translate(int dir, const char *path, int flags, bool plain, char alternative[128])
 {
@@ -112,59 +167,21 @@ static int translate(int dir, const char *path, int flags, bool plain, char alte
     if (!path || !*path || (plain && disabled("SFASTA_PRELOAD_DISABLE_PLAIN_HOOKS"))) return 0;
     size_t length = strlen(path);
     uint8_t format = direct_format(path, length);
-    size_t compressed = suffix(path, length, ".gz") ? 3
-        : suffix(path, length, ".bgz") || suffix(path, length, ".fgz") ? 4 : 0;
+    size_t compressed = compressed_suffix_length(path, length);
     if (!format && (!compressed || disabled("SFASTA_PRELOAD_DISABLE_FALLBACK"))) return 0;
 
-    int (*original_open)(int, const char *, int, ...) = dlsym(RTLD_NEXT, "openat");
-    int (*original_stat)(int, const char *, struct stat *, int) = dlsym(RTLD_NEXT, "fstatat");
-    if (!original_open || !original_stat) return ENOSYS;
+    open_at_fn open_at = dlsym(RTLD_NEXT, "openat");
+    if (!open_at) return ENOSYS;
     int source_flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (flags & O_NOFOLLOW);
-    int source;
+    int source = -1;
     if (format) {
-        source = original_open(dir, path, source_flags);
+        source = open_at(dir, path, source_flags);
+        if (source < 0) return errno;
     } else {
-        struct stat existing;
-        if (original_stat(dir, path, &existing, (flags & O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) == 0)
-            return 0;
-        if (errno != ENOENT) return errno;
-        size_t base = length - compressed;
-        if (!base || base >= PATH_MAX) return 0;
-        char candidate[PATH_MAX + 8];
-        memcpy(candidate, path, base);
-        const char *extensions[] = { ".sfasta",
-#ifdef SFASTA_BINSEQ
-            ".cbq", ".vbq", ".bq",
-#endif
-        };
-        source = -1;
-        for (size_t index = 0; index < sizeof(extensions) / sizeof(*extensions); ++index) {
-            strcpy(candidate + base, extensions[index]);
-            source = original_open(dir, candidate, source_flags);
-            if (source >= 0) {
-                format = direct_format(candidate, strlen(candidate));
-                break;
-            }
-            if (errno != ENOENT) return errno;
-        }
+        int error = open_alias(open_at, dir, path, length - compressed, source_flags, &source, &format);
+        if (error || source < 0) return error;
     }
-    if (source < 0) return errno;
-    struct stat metadata;
-    int error = 0;
-    if (fstat(source, &metadata) != 0) {
-        error = errno;
-    } else if (S_ISREG(metadata.st_mode)) {
-        uint64_t inode = 0;
-        error = exchange(SFASTA_REGISTER, format, source, &inode);
-        if (!error) {
-            const char *mount = getenv("SFASTA_RUN_MOUNT");
-            if (!mount) {
-                error = EIO;
-            } else if (snprintf(alternative, 128, "%s/%" PRIu64, mount, inode) >= 128) {
-                error = ENAMETOOLONG;
-            }
-        }
-    }
+    int error = mount_path_for(source, format, alternative);
     close(source);
     return error;
 }

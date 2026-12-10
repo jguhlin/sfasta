@@ -5070,20 +5070,16 @@ impl<'sfa> SfastaParser<'sfa>
         path: P,
     ) -> Result<Sfasta<'sfa>, String>
     {
-        // Check file size is reasonable:
-        let metadata = std::fs::metadata(&path).unwrap();
-        if metadata.len() < 128 {
-            // 128 is a guess, but should figure out the header size....
-            return Err(
-                "File size is too small to be a valid SFASTA".to_string()
-            );
+        let path = path.as_ref();
+        let open_error = |error| {
+            format!("Unable to open file {}: {error}", path.display())
+        };
+        let metadata = std::fs::metadata(path).map_err(open_error)?;
+        if !metadata.is_file() {
+            return Err(format!("Not an SFASTA file: {}", path.display()));
         }
-
-        let in_buf = std::fs::File::open(&path).unwrap_or_else(|_| {
-            panic!("Unable to open file: {}", path.as_ref().display())
-        });
-        let in_buf = std::io::BufReader::new(in_buf);
-        SfastaParser::open_from_buffer(in_buf)
+        let file = std::fs::File::open(path).map_err(open_error)?;
+        Self::open_from_buffer(std::io::BufReader::new(file))
     }
 
     /// Open an `.sfasta` file through one persistent read-only memory
@@ -5177,14 +5173,18 @@ impl<'sfa> SfastaParser<'sfa>
     {
         // Confirm buffer is a reasonable size. 128 is random but maybe
         // acceptable size...
-        let buffer_length = in_buf.seek(SeekFrom::End(0)).unwrap();
+        let buffer_length = in_buf
+            .seek(SeekFrom::End(0))
+            .map_err(|error| format!("Unable to determine SFASTA length: {error}"))?;
         if buffer_length < 128 {
             return Result::Err(
                 "File is too small to be a valid SFASTA".to_string(),
             );
         }
 
-        in_buf.seek(SeekFrom::Start(0)).unwrap();
+        in_buf
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| format!("Unable to rewind SFASTA input: {error}"))?;
 
         let mut sfasta_marker: [u8; 6] = [0; 6];
         match in_buf.read_exact(&mut sfasta_marker) {
@@ -5277,10 +5277,6 @@ impl<'sfa> SfastaParser<'sfa>
             "Invalid SFASTA directory: missing SeqLocs section".to_string()
         })?;
         log::info!("SeqLocs");
-        in_buf
-            .seek(SeekFrom::Start(seqlocs_loc.get()))
-            .expect("Unable to work with seek API");
-
         let seqlocs =
             match SeqLocsStore::from_existing(seqlocs_loc.get(), &mut in_buf) {
                 Ok(x) => x,
@@ -7229,6 +7225,51 @@ mod tests
             .join(format!("{prefix}-{now}-{}.sfasta", std::process::id()));
         fs::write(&path, bytes).expect("Unable to persist temporary sfasta");
         path
+    }
+
+    #[test]
+    fn buffered_open_reports_missing_files()
+    {
+        let path = persist_temp_sfasta(b"", "sfasta-missing");
+        fs::remove_file(&path).unwrap();
+        let Err(error) = SfastaParser::open(&path) else {
+            panic!("opened a missing file");
+        };
+        assert!(error.contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn parser_reports_failed_seeks()
+    {
+        struct FailingSeek(SeekFrom);
+
+        impl Read for FailingSeek
+        {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize>
+            {
+                panic!("parser should stop after a failed seek")
+            }
+        }
+
+        impl Seek for FailingSeek
+        {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64>
+            {
+                if position == self.0 {
+                    Err(io::Error::other("fixture seek failed"))
+                } else {
+                    Ok(128)
+                }
+            }
+        }
+
+        for seek in [SeekFrom::End(0), SeekFrom::Start(0)] {
+            let input = BufReader::new(FailingSeek(seek));
+            let Err(error) = SfastaParser::open_from_buffer(input) else {
+                panic!("opened a file after a failed seek");
+            };
+            assert!(error.contains("fixture seek failed"));
+        }
     }
 
     fn build_session_fastq_fixture(
