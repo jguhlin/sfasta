@@ -20,7 +20,7 @@ To build the current checkout on Linux, install Rust 1.92, a C/C++ compiler,
 CMake, libclang, and the zlib development headers. Run
 `cargo build --locked -p sfasta` to build `target/debug/sfa`, or add `--release`
 to build `target/release/sfa`. Run `cargo test --workspace --locked` to check
-the workspace, including the Linux preload tests.
+the workspace. The Linux FUSE compatibility suite runs separately.
 
 ## Usage
 
@@ -239,57 +239,20 @@ sfa --help
 
 ### Legacy interoperability
 
-This repository includes a Unix `LD_PRELOAD` shim (`preload`) so tools that use `zlib`/HTSlib APIs can read
-`*.sfasta` files via legacy compressed FASTA/FASTQ names (for example `*.fasta.gz`, `*.fa.gz`, `*.fna.gz`, `*.bgz`, `*.fgz`).
-FASTQ-like requested names such as `reads.fastq.gz` emit FASTQ when the backing
-SFASTA file contains quality scores; scoreless files fail FASTQ requests rather
-than being silently exposed as FASTA.
+On Linux/glibc, `sfa run` presents SFASTA as seekable FASTA or FASTQ to
+compatible tools. It mounts a private read-only FUSE filesystem for the command.
 
-Build the shim:
 ```bash
-cargo build -p preload --release
+cargo build --release --locked -p sfasta -p preload
+target/release/sfa run -- minimap2 -x sr reference.fa.sfasta reads.fastq.sfasta
+target/release/sfa run -- samtools faidx reference.fa.sfasta
+target/release/sfa run -- samtools faidx reference.fa.sfasta chr1:200001-201000
 ```
 
-Use it manually (zlib API check):
-```bash
-cat > /tmp/read_sfasta.c <<'EOF'
-#include <stdio.h>
-#include <zlib.h>
-int main(int argc, char **argv) {
-      gzFile f = gzopen(argv[1], "rb");
-      if (!f) return 1;
-      char b[4096];
-      int n;
-      while ((n = gzread(f, b, sizeof(b))) > 0) fwrite(b, 1, n, stdout);
-      gzclose(f);
-      return 0;
-  }
-  EOF
-  cc -O2 -o /tmp/read_sfasta /tmp/read_sfasta.c -lz
-  LD_PRELOAD=target/release/libsfasta_translator.so /tmp/read_sfasta genome.fasta.gz
-```
-
-For FASTQ, pre-generate `reads.fastq.sfasta` from `reads.fastq`; then tools that
-open missing `reads.fastq.gz` through zlib can receive virtual FASTQ output from
-the SFASTA file.
-
-Or use the new `sfa run` entrypoint to avoid exporting `LD_PRELOAD` yourself:
-```bash
-sfa run --preload /path/to/libsfasta_translator.so -- /tmp/read_sfasta genome.fasta.gz
-```
-Legacy `htslib` callers that use BGZF APIs (`bgzf_open`, `bgzf_read`, `bgzf_seek`, `bgzf_close`, etc.) can use the same path-substitution behavior where
-available.
-
-`sfa run` sets `LD_PRELOAD` for the child process only and keeps it isolated to that command. If `--preload` is not
-provided, `sfa run` attempts to locate `libsfasta_translator.so` automatically (for example `./target/release/libsfasta_translator.so`).
-If your legacy tool opens files through `gzopen*`/`gzread*` family calls, this path substitution is applied;
-if a tool uses another decompression path (e.g. `bgzf_*`), behavior depends on that tool’s runtime stack.
-Direct `.sfasta` / `.cbq` paths now also work for many plain-file libc consumers via interposed
-`fopen*` / `open*` / `stat*` calls, but this is still not universal. Go/raw-syscall-heavy tools such as
-`seqkit` are outside the current compatibility boundary.
-
-Note: `cargo install sfasta` installs only the `sfa` binary. The preload library is a separate build artifact and
-must be built separately unless you build the workspace from source.
+Keep `sfa` and `libsfasta_translator.so` from the same build side by side.
+Use `sfa run --preload PATH -- COMMAND …` for a separately installed shim.
+The host needs FUSE, access to `/dev/fuse`, and permission to mount with
+`fusermount3`. See the [compatibility suite and runtime options](preload/README.md).
 
 ## Requirements
 Sfasta is written in Rust and should work anywhere current Rust toolchains and
