@@ -719,9 +719,16 @@ where
     match read_u8_le(input)? {
         0 => Ok(None),
         1 => {
-            let len = read_u32_le(input)? as usize;
-            let mut value = vec![0u8; len];
-            input.read_exact(&mut value)?;
+            let len = u64::from(read_u32_le(input)?);
+            let mut value = Vec::new();
+            let mut bytes = input.take(len);
+            bytes.read_to_end(&mut value)?;
+            if bytes.limit() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated SFASTA metadata string",
+                ));
+            }
             Ok(Some(String::from_utf8(value).map_err(|x| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1223,40 +1230,6 @@ pub(crate) fn read_metadata<R>(input: &mut R) -> io::Result<Metadata>
 where
     R: Read + Seek,
 {
-    let metadata_start = input.stream_position()?;
-
-    let read_manual_metadata = |input: &mut R| -> io::Result<Metadata> {
-        Ok(Metadata {
-            created_by: read_optional_string(input)?,
-            citation_doi: read_optional_string(input)?,
-            citation_url: read_optional_string(input)?,
-            citation_authors: read_optional_string(input)?,
-            date_created: read_u64_le(input)?,
-            title: read_optional_string(input)?,
-            description: read_optional_string(input)?,
-            notes: read_optional_string(input)?,
-            download_url: read_optional_string(input)?,
-            homepage_url: read_optional_string(input)?,
-            version: match read_u8_le(input)? {
-                0 => None,
-                1 => Some(usize::try_from(read_u64_le(input)?).map_err(
-                    |_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Metadata.version value does not fit usize",
-                        )
-                    },
-                )?),
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Invalid metadata version marker: {other}"),
-                    ));
-                }
-            },
-        })
-    };
-
     let first_byte = read_u8_le(input)?;
     if first_byte != SFASTA_METADATA_FORMAT_VERSION {
         return Err(io::Error::new(
@@ -1268,8 +1241,35 @@ where
         ));
     }
 
-    input.seek(SeekFrom::Start(metadata_start + 1))?;
-    read_manual_metadata(input)
+    Ok(Metadata {
+        created_by: read_optional_string(input)?,
+        citation_doi: read_optional_string(input)?,
+        citation_url: read_optional_string(input)?,
+        citation_authors: read_optional_string(input)?,
+        date_created: read_u64_le(input)?,
+        title: read_optional_string(input)?,
+        description: read_optional_string(input)?,
+        notes: read_optional_string(input)?,
+        download_url: read_optional_string(input)?,
+        homepage_url: read_optional_string(input)?,
+        version: match read_u8_le(input)? {
+            0 => None,
+            1 => Some(usize::try_from(read_u64_le(input)?).map_err(
+                |_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Metadata.version value does not fit usize",
+                    )
+                },
+            )?),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid metadata version marker: {other}"),
+                ));
+            }
+        },
+    })
 }
 
 /// In-memory or on-disk ID index used for sequence lookup.
@@ -7225,6 +7225,24 @@ mod tests
             .join(format!("{prefix}-{now}-{}.sfasta", std::process::id()));
         fs::write(&path, bytes).expect("Unable to persist temporary sfasta");
         path
+    }
+
+    #[test]
+    fn metadata_string_boundary_and_truncation()
+    {
+        let mut encoded = Vec::new();
+        write_optional_string(&mut encoded, &Some("metadata".into())).unwrap();
+        write_optional_string(&mut encoded, &None).unwrap();
+        let mut input = Cursor::new(encoded);
+        assert_eq!(
+            read_optional_string(&mut input).unwrap().as_deref(),
+            Some("metadata"),
+        );
+        assert_eq!(read_optional_string(&mut input).unwrap(), None);
+
+        let mut input = Cursor::new([1, 255, 255, 255, 255, b'a']);
+        let error = read_optional_string(&mut input).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
