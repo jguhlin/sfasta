@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod accounting_summary;
+mod fixed_windows;
 mod lane;
 pub(crate) mod order2;
 mod ordinal_lengths;
@@ -32,11 +33,8 @@ use accounting_summary::{
     RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES, write_accounting_summary,
 };
 #[cfg(test)]
-use lane::write_uninit_bytes;
-use lane::{
-    ChunkDecoder, increment_lane_chunk_uses, read_lane_range_cached,
-    read_lane_range_cached_into,
-};
+use lane::{read_lane_range_cached_into, write_uninit_bytes};
+use lane::{ChunkDecoder, read_lane_range_cached};
 pub(crate) use order2::MAX_MODEL_BYTES as MAX_ORDER2_MODEL_BYTES;
 pub(crate) use ordinal_lengths::EligibleOrdinalLengthRanks;
 use ordinal_lengths::{
@@ -3326,87 +3324,6 @@ impl RecordGroupStore
         result
     }
 
-    fn fixed_sequence_batch_requires_epoch<R>(
-        &mut self,
-        input: &mut R,
-        hits: &[(usize, u32, u32, usize)],
-        window_len: u32,
-        persistent_cache: &DecodedLaneCache,
-    ) -> io::Result<bool>
-    where
-        R: Read + Seek,
-    {
-        let mut working_set_bytes = persistent_cache
-            .decoded_bytes
-            .saturating_add(persistent_cache.transformed_scratch.capacity());
-        let mut working_set_chunks =
-            persistent_cache.chunks.len().saturating_add(usize::from(
-                persistent_cache.transformed_key.is_some(),
-            ));
-        let mut cursor = 0usize;
-        while cursor < hits.len() {
-            let group_idx = hits[cursor].0;
-            let first_ordinal = self.groups[group_idx].first_ordinal;
-            let core = self.load_group_sequence_core(input, group_idx)?;
-            let group_end = cursor
-                + hits[cursor..].partition_point(|hit| hit.0 == group_idx);
-            let mut chunk_uses = vec![0u32; core.sequence_chunks.len()];
-            for &(_, ordinal, start, _) in &hits[cursor..group_end] {
-                let local = (ordinal - first_ordinal) as usize;
-                let meta = core.record(local);
-                let Some(end) = start.checked_add(window_len) else {
-                    continue;
-                };
-                if end > meta.sequence_len {
-                    continue;
-                }
-                let absolute_start = meta
-                    .sequence_start
-                    .checked_add(start)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "sequence window offset overflow",
-                        )
-                    })?;
-                let mut exceeds_persistent_cache = false;
-                increment_lane_chunk_uses(
-                    &core.sequence_chunks,
-                    absolute_start,
-                    window_len,
-                    &mut chunk_uses,
-                    |chunk_idx, chunk| {
-                        if persistent_cache
-                            .chunks
-                            .contains_key(&(group_idx, chunk_idx))
-                            || persistent_cache.transformed_key
-                                == Some((group_idx, chunk_idx))
-                        {
-                            return;
-                        }
-                        working_set_bytes = working_set_bytes
-                            .saturating_add(chunk.uncompressed_len as usize);
-                        working_set_chunks =
-                            working_set_chunks.saturating_add(1);
-                        exceeds_persistent_cache = working_set_bytes
-                            > persistent_cache.max_bytes
-                            || working_set_chunks
-                                > DECODED_LANE_CACHE_MAX_ENTRIES;
-                    },
-                )?;
-                if exceeds_persistent_cache {
-                    // Every addition is an exact first touch of a physical
-                    // frame absent from the persistent cache. Once the
-                    // retained-plus-batch union crosses either hard bound,
-                    // later hits cannot make it cache-safe again.
-                    return Ok(true);
-                }
-            }
-            cursor = group_end;
-        }
-        Ok(false)
-    }
-
     /// Retrieve exact-width sequence windows into one flat output
     /// allocation. Only sequence metadata and sequence chunks are
     /// read; ID, header, and quality lanes are not decoded.
@@ -3420,147 +3337,7 @@ impl RecordGroupStore
     where
         R: Read + Seek,
     {
-        let mut output =
-            FixedWindowBatchBuilder::new(requests.len(), window_len, padding)?;
-        let mut hits = Vec::with_capacity(requests.len());
-        for (query_idx, &(ordinal, start)) in requests.iter().enumerate() {
-            if u64::from(ordinal) < self.record_count {
-                hits.push((
-                    self.group_index_for_ordinal(ordinal)?,
-                    ordinal,
-                    start,
-                    query_idx,
-                ));
-            }
-        }
-        hits.sort_unstable_by_key(|(group_idx, ordinal, start, query_idx)| {
-            (*group_idx, *ordinal, *start, *query_idx)
-        });
-
-        let sequence_codec = self.codecs.sequences.clone();
-        let raw_direct_ranges = sequence_codec.compression_type
-            == CompressionType::NONE
-            && sequence_codec.pre_compression_transform
-                == CompressionTransform::None;
-        self.with_sequence_decode_state(|store, chunk_cache, compressed| {
-            let batch_scoped_cache = if raw_direct_ranges {
-                // Raw ranges are read directly into their output rows and
-                // never enter the decoded-frame cache, so planning a cache
-                // epoch would only duplicate metadata traversal.
-                false
-            } else {
-                store.fixed_sequence_batch_requires_epoch(
-                    input,
-                    &hits,
-                    window_len,
-                    chunk_cache,
-                )?
-            };
-            let partial_transform_batch = requests.len()
-                >= PARTIAL_TRANSFORM_MIN_BATCH
-                && sequence_codec.pre_compression_transform
-                    != CompressionTransform::None;
-            let mut range_scratch = Vec::new();
-            let parked_cache = batch_scoped_cache.then(|| {
-                let local = DecodedLaneCache::empty_batch_epoch();
-                std::mem::replace(chunk_cache, local)
-            });
-            let result = (|| {
-                let mut cursor = 0usize;
-                while cursor < hits.len() {
-                    let group_idx = hits[cursor].0;
-                    let first_ordinal = store.groups[group_idx].first_ordinal;
-                    let core =
-                        store.load_group_sequence_core(input, group_idx)?;
-                    let group_end = cursor
-                        + hits[cursor..]
-                            .partition_point(|hit| hit.0 == group_idx);
-                    let mut planned = Vec::with_capacity(group_end - cursor);
-                    let mut chunk_uses = (partial_transform_batch
-                        || batch_scoped_cache)
-                        .then(|| vec![0u32; core.sequence_chunks.len()]);
-                    for &(_, ordinal, start, query_idx) in
-                        &hits[cursor..group_end]
-                    {
-                        let local = (ordinal - first_ordinal) as usize;
-                        let meta = core.record(local);
-                        let Some(end) = start.checked_add(window_len) else {
-                            continue;
-                        };
-                        if end > meta.sequence_len {
-                            continue;
-                        }
-                        let absolute_start = meta
-                            .sequence_start
-                            .checked_add(start)
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "sequence window offset overflow",
-                                )
-                            })?;
-                        if let Some(chunk_uses) = &mut chunk_uses {
-                            increment_lane_chunk_uses(
-                                &core.sequence_chunks,
-                                absolute_start,
-                                window_len,
-                                chunk_uses,
-                                |_, _| {},
-                            )?;
-                        }
-                        planned.push((absolute_start, query_idx));
-                    }
-
-                    if batch_scoped_cache {
-                        let largest_touched_chunk = core
-                            .sequence_chunks
-                            .iter()
-                            .zip(chunk_uses.as_deref().unwrap_or_default())
-                            .filter_map(|(chunk, &uses)| {
-                                (uses != 0)
-                                    .then_some(chunk.uncompressed_len as usize)
-                            })
-                            .max()
-                            .unwrap_or(0);
-                        chunk_cache.set_max_bytes(largest_touched_chunk);
-                    }
-                    chunk_cache.prepare(group_idx, core.sequence_chunks.len());
-                    let partial_chunk_uses = if partial_transform_batch {
-                        chunk_uses.as_deref()
-                    } else {
-                        None
-                    };
-
-                    for (absolute_start, query_idx) in planned {
-                        // SAFETY: `read_lane_range_cached_into` returns
-                        // success only after validating that it wrote the
-                        // complete row.
-                        unsafe {
-                            output.initialize_row(query_idx, |row| {
-                                read_lane_range_cached_into(
-                                    input,
-                                    &sequence_codec,
-                                    &core.sequence_chunks,
-                                    absolute_start,
-                                    row,
-                                    chunk_cache,
-                                    compressed,
-                                    partial_chunk_uses,
-                                    &mut range_scratch,
-                                )
-                            })?;
-                        }
-                    }
-                    cursor = group_end;
-                }
-                Ok(())
-            })();
-            if let Some(mut persistent) = parked_cache {
-                std::mem::swap(chunk_cache, &mut persistent);
-            }
-            result
-        })?;
-        Ok(output.finish())
+        fixed_windows::read(self, input, requests, window_len, padding)
     }
 
     pub fn sequence_windows_by_ids<R>(
@@ -8066,6 +7843,53 @@ mod tests
         assert!(small_batch_cache.chunks.is_empty());
         assert!(small_batch_cache.partially_decoded.contains(&(9, 0)));
         assert_eq!(small_batch_cache.transformed_key, Some((9, 0)));
+    }
+
+    #[test]
+    fn fixed_batch_preserves_request_order_duplicates_and_invalid_rows()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.group_target_bytes = 1;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile,
+            CompressionTransform::Pack2BitMasked,
+        )
+        .with_hash_index(false);
+        let mut input = Cursor::new(Vec::new());
+        for (id, sequence) in [(b"a", b"ACGT"), (b"b", b"TgNR")] {
+            writer
+                .push(
+                    &mut input,
+                    RecordGroupRecord {
+                        id: id.to_vec(),
+                        sequence: sequence.to_vec(),
+                        ..RecordGroupRecord::default()
+                    },
+                )
+                .unwrap();
+        }
+        let offset = writer.finish(&mut input).unwrap();
+        let mut store = RecordGroupStore::from_reader(&mut input, offset)
+            .unwrap();
+        assert_eq!(store.groups.len(), 2);
+
+        let requests = [(1, 1), (2, 0), (0, 2), (0, u32::MAX), (1, 1), (1, 3)];
+        let batch = store
+            .fixed_sequence_windows_by_ordinals(&mut input, &requests, 2, b'-')
+            .unwrap();
+        assert_eq!(batch.valid, [true, false, true, false, true, false]);
+        assert_eq!(batch.bytes, b"gN--GT--gN--");
+
+        let batch = store
+            .fixed_sequence_windows_by_ordinals(
+                &mut input,
+                &[(1, 4), (1, 5), (2, 0)],
+                0,
+                b'-',
+            )
+            .unwrap();
+        assert_eq!(batch.valid, [true, false, false]);
+        assert!(batch.bytes.is_empty());
     }
 
     #[test]

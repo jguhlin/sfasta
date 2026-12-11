@@ -25,6 +25,9 @@ use rand_chacha::ChaCha20Rng;
 
 use crate::datatypes::*;
 
+mod text_export;
+use text_export::LegacyTextFormat;
+
 type OrdinalSliceResult =
     Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>;
 type IndexedBytesResult = Result<Vec<(usize, Option<Vec<u8>>)>, String>;
@@ -3290,11 +3293,7 @@ impl<'sfa> Sfasta<'sfa>
     where
         W: Write,
     {
-        if line_length == 0 {
-            return Err("line length must be greater than 0");
-        }
-        let total = self.sequence_count();
-        self.write_fasta_range(writer, 0, total, line_length)
+        self.write_fasta_range(writer, 0, usize::MAX, line_length)
     }
 
     /// Fill the unwrapped FASTA/FASTQ record label and return the sequence
@@ -3407,109 +3406,19 @@ impl<'sfa> Sfasta<'sfa>
         if line_length == 0 {
             return Err("line length must be greater than 0");
         }
-        if self.record_groups.is_some() {
+        if let Some(groups) = &mut self.record_groups {
             let mut buf = self.buf.as_ref().unwrap().write().unwrap();
-            return self
-                .record_groups
-                .as_mut()
-                .unwrap()
+            return groups
                 .write_fasta_range(&mut *buf, writer, start, end, line_length)
                 .map_err(|_| "Unable to write FASTA output");
         }
-        let mut sequence_buf = Vec::new();
-        let mut output_buf = Vec::with_capacity(1 << 20);
-        let block_size = self.get_block_size();
-        let mut buf = self.buf.as_ref().unwrap().write().unwrap();
-        let seqlocs = self.seqlocs.as_mut().ok_or("Missing seqloc store")?;
-        let ids = self.ids.as_mut().ok_or("Missing id store")?;
-        let sequence_store = self
-            .sequenceblocks
-            .as_mut()
-            .ok_or("Missing sequence store")?;
-        let mut ordinal = start as u32;
-        let end = end as u32;
-
-        while ordinal < end {
-            let Some((seqloc_page_start, seqloc_page)) =
-                seqlocs.page_records_from_ordinal(&mut *buf, ordinal)?
-            else {
-                break;
-            };
-            let (id_page_start, id_page_bytes, id_page_ranges) =
-                ids.page_records_from_ordinal(&mut *buf, ordinal)?;
-            let seqloc_skip = usize::try_from(ordinal - seqloc_page_start)
-                .map_err(|_| "seqloc page skip overflow")?;
-            let id_skip = usize::try_from(ordinal - id_page_start)
-                .map_err(|_| "id page skip overflow")?;
-            let take = (end - ordinal) as usize;
-            let take = take.min(seqloc_page.len().saturating_sub(seqloc_skip));
-            let take = take.min(id_page_ranges.len().saturating_sub(id_skip));
-
-            for idx in 0..take {
-                let seqloc = &seqloc_page[seqloc_skip + idx];
-                output_buf.push(b'>');
-                let (id_start, id_len) = id_page_ranges[id_skip + idx];
-                let id_start = id_start as usize;
-                let id_end = id_start + id_len as usize;
-                output_buf.extend_from_slice(&id_page_bytes[id_start..id_end]);
-                if seqloc.has_headers() {
-                    output_buf.push(b' ');
-                    self.headers
-                        .as_mut()
-                        .ok_or("Missing header store")?
-                        .append(
-                            &mut *buf,
-                            seqloc.get_headers(),
-                            &mut output_buf,
-                        );
-                }
-                output_buf.push(b'\n');
-
-                sequence_buf.clear();
-                append_sequence_from_seqloc_parts(
-                    sequence_store,
-                    self.masking.as_mut(),
-                    &mut *buf,
-                    block_size,
-                    seqloc,
-                    &mut sequence_buf,
-                )?;
-                if line_length == usize::MAX {
-                    output_buf.extend_from_slice(&sequence_buf);
-                    output_buf.push(b'\n');
-                } else {
-                    let chunks = sequence_buf.chunks_exact(line_length);
-                    let remainder = chunks.remainder();
-                    for chunk in chunks {
-                        output_buf.extend_from_slice(chunk);
-                        output_buf.push(b'\n');
-                    }
-                    if !remainder.is_empty() {
-                        output_buf.extend_from_slice(remainder);
-                        output_buf.push(b'\n');
-                    } else if sequence_buf.is_empty() {
-                        output_buf.push(b'\n');
-                    }
-                }
-
-                if output_buf.len() >= 1 << 20 {
-                    writer
-                        .write_all(&output_buf)
-                        .map_err(|_| "Unable to write FASTA output")?;
-                    output_buf.clear();
-                }
-            }
-
-            ordinal = ordinal.saturating_add(take as u32);
-        }
-
-        if !output_buf.is_empty() {
-            writer
-                .write_all(&output_buf)
-                .map_err(|_| "Unable to write FASTA output")?;
-        }
-
-        Ok(())
+        text_export::write_range(
+            self,
+            writer,
+            start,
+            end,
+            LegacyTextFormat::Fasta(line_length),
+        )
     }
 
     /// Stream the file as FASTQ to the provided writer.
@@ -3520,8 +3429,7 @@ impl<'sfa> Sfasta<'sfa>
     where
         W: Write,
     {
-        let total = self.sequence_count();
-        self.write_fastq_range(writer, 0, total)
+        self.write_fastq_range(writer, 0, usize::MAX)
     }
 
     /// Stream a contiguous ordinal range as FASTQ to the provided
@@ -3535,109 +3443,13 @@ impl<'sfa> Sfasta<'sfa>
     where
         W: Write,
     {
-        if self.record_groups.is_some() {
+        if let Some(groups) = &mut self.record_groups {
             let mut buf = self.buf.as_ref().unwrap().write().unwrap();
-            return self
-                .record_groups
-                .as_mut()
-                .unwrap()
+            return groups
                 .write_fastq_range(&mut *buf, writer, start, end)
                 .map_err(|_| "Unable to write FASTQ output");
         }
-        if self.scoresblocks.is_none() {
-            return Err("FASTQ output requires quality scores");
-        }
-        let mut output_buf = Vec::with_capacity(1 << 23);
-        let block_size = self.get_block_size();
-        let mut buf = self.buf.as_ref().unwrap().write().unwrap();
-        let seqlocs = self.seqlocs.as_mut().ok_or("Missing seqloc store")?;
-        let ids = self.ids.as_mut().ok_or("Missing id store")?;
-        let sequence_store = self
-            .sequenceblocks
-            .as_mut()
-            .ok_or("Missing sequence store")?;
-        let scores_store =
-            self.scoresblocks.as_mut().ok_or("Missing score store")?;
-        let mut ordinal = start as u32;
-        let end = end as u32;
-
-        while ordinal < end {
-            let Some((seqloc_page_start, seqloc_page)) =
-                seqlocs.page_records_from_ordinal(&mut *buf, ordinal)?
-            else {
-                break;
-            };
-            let (id_page_start, id_page_bytes, id_page_ranges) =
-                ids.page_records_from_ordinal(&mut *buf, ordinal)?;
-            let seqloc_skip = usize::try_from(ordinal - seqloc_page_start)
-                .map_err(|_| "seqloc page skip overflow")?;
-            let id_skip = usize::try_from(ordinal - id_page_start)
-                .map_err(|_| "id page skip overflow")?;
-            let take = (end - ordinal) as usize;
-            let take = take.min(seqloc_page.len().saturating_sub(seqloc_skip));
-            let take = take.min(id_page_ranges.len().saturating_sub(id_skip));
-
-            for idx in 0..take {
-                let seqloc = &seqloc_page[seqloc_skip + idx];
-                output_buf.push(b'@');
-                let (id_start, id_len) = id_page_ranges[id_skip + idx];
-                let id_start = id_start as usize;
-                let id_end = id_start + id_len as usize;
-                output_buf.extend_from_slice(&id_page_bytes[id_start..id_end]);
-                if seqloc.has_headers() {
-                    output_buf.push(b' ');
-                    self.headers
-                        .as_mut()
-                        .ok_or("Missing header store")?
-                        .append(
-                            &mut *buf,
-                            seqloc.get_headers(),
-                            &mut output_buf,
-                        );
-                }
-                output_buf.push(b'\n');
-
-                if !seqloc.has_scores() {
-                    return Err("FASTQ output requires quality scores");
-                }
-                append_sequence_from_seqloc_parts(
-                    sequence_store,
-                    self.masking.as_mut(),
-                    &mut *buf,
-                    block_size,
-                    seqloc,
-                    &mut output_buf,
-                )?;
-                output_buf.push(b'\n');
-                output_buf.push(b'+');
-                output_buf.push(b'\n');
-                append_scores_from_seqloc_parts(
-                    scores_store,
-                    &mut *buf,
-                    block_size,
-                    seqloc,
-                    &mut output_buf,
-                )?;
-                output_buf.push(b'\n');
-
-                if output_buf.len() >= 1 << 20 {
-                    writer
-                        .write_all(&output_buf)
-                        .map_err(|_| "Unable to write FASTQ output")?;
-                    output_buf.clear();
-                }
-            }
-
-            ordinal = ordinal.saturating_add(take as u32);
-        }
-
-        if !output_buf.is_empty() {
-            writer
-                .write_all(&output_buf)
-                .map_err(|_| "Unable to write FASTQ output")?;
-        }
-
-        Ok(())
+        text_export::write_range(self, writer, start, end, LegacyTextFormat::Fastq)
     }
 
     /// Retrieve sequence bytes only from a set of `Loc` ranges.
@@ -7064,107 +6876,6 @@ impl<'sfa> Iterator for Sequences<'sfa>
             offset: 0,
         })
     }
-}
-
-fn append_fixed_span<R>(
-    store: &mut BytesBlockStore,
-    input: &mut R,
-    block_size: u32,
-    mut logical_offset: u64,
-    mut remaining: u32,
-    out: &mut Vec<u8>,
-) -> Result<(), &'static str>
-where
-    R: Read + Seek + Send + Sync,
-{
-    let block_size_u64 = u64::from(block_size);
-    while remaining > 0 {
-        let block = u32::try_from(logical_offset / block_size_u64)
-            .map_err(|_| "fixed block overflow")?;
-        let block_start = u32::try_from(logical_offset % block_size_u64)
-            .map_err(|_| "fixed block start overflow")?;
-        let available = block_size.saturating_sub(block_start);
-        let take = remaining.min(available);
-        store.append_loc(input, &Loc::new(block, block_start, take), out);
-        logical_offset = logical_offset.saturating_add(u64::from(take));
-        remaining = remaining.saturating_sub(take);
-    }
-    Ok(())
-}
-
-fn append_sequence_from_seqloc_parts<R>(
-    store: &mut BytesBlockStore,
-    masking: Option<&mut Masking>,
-    input: &mut R,
-    block_size: u32,
-    seqloc: &SeqLoc,
-    out: &mut Vec<u8>,
-) -> Result<(), &'static str>
-where
-    R: Read + Seek + Send + Sync,
-{
-    if !seqloc.has_sequence() {
-        return Ok(());
-    }
-
-    if seqloc.has_fixed_sequence() {
-        let logical_offset = seqloc.fixed_sequence_base_offset
-            + (u64::from(seqloc.fixed_record_index)
-                * u64::from(seqloc.fixed_sequence_len));
-        append_fixed_span(
-            store,
-            input,
-            block_size,
-            logical_offset,
-            seqloc.fixed_sequence_len,
-            out,
-        )?;
-    } else {
-        for loc in seqloc.get_sequence() {
-            store.append_loc(input, loc, out);
-        }
-    }
-
-    if seqloc.has_masking()
-        && let Some(masking) = masking
-    {
-        masking.mask_sequence(input, seqloc.get_masking(), out);
-    }
-    Ok(())
-}
-
-fn append_scores_from_seqloc_parts<R>(
-    store: &mut BytesBlockStore,
-    input: &mut R,
-    block_size: u32,
-    seqloc: &SeqLoc,
-    out: &mut Vec<u8>,
-) -> Result<(), &'static str>
-where
-    R: Read + Seek + Send + Sync,
-{
-    if !seqloc.has_scores() {
-        return Ok(());
-    }
-
-    if seqloc.has_fixed_scores() {
-        let logical_offset = seqloc.fixed_scores_base_offset
-            + (u64::from(seqloc.fixed_record_index)
-                * u64::from(seqloc.fixed_scores_len));
-        append_fixed_span(
-            store,
-            input,
-            block_size,
-            logical_offset,
-            seqloc.fixed_scores_len,
-            out,
-        )?;
-    } else {
-        for loc in seqloc.get_scores() {
-            store.append_loc(input, loc, out);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
