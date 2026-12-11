@@ -2,7 +2,7 @@ use super::{
     CHUNK_TABLE_ROW_BYTES, DecodedLaneCache, GROUP_TABLE_ROW_BYTES, GroupMeta,
     HASH_BUCKET_ROW_BYTES, HASH_MAGIC, HashFingerprintPolicy, LEGACY_VERSION,
     LENGTH_INDEX_VERSION, MAGIC, ORDINAL_LENGTH_FOOTER_BYTES,
-    OrdinalLengthIndex, QualityCodec, RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES,
+    OrdinalLengthDirectory, OrdinalLengthIndex, QualityCodec, RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES,
     RecordGroupCodecs, RecordGroupSizeAccounting, RecordGroupStatic,
     RecordGroupStore, VERSION, accounting_summary::read_accounting_summary,
     expect_magic, read_compression_config, read_u8, read_u32, read_u64,
@@ -241,15 +241,11 @@ fn read_ordinal_lengths(
     input: &mut (impl Read + Seek),
     header: &SectionHeader,
     groups: &[GroupMeta],
-) -> io::Result<Option<OrdinalLengthIndex>> {
+    file_len: u64,
+) -> io::Result<Option<Arc<OrdinalLengthDirectory>>> {
     if header.length_footer == 0 {
         return Ok(None);
     }
-    let index = OrdinalLengthIndex::read_from(
-        input,
-        header.length_footer,
-        header.record_count,
-    )?;
     let end = header
         .length_footer
         .checked_add(ORDINAL_LENGTH_FOOTER_BYTES as u64)
@@ -259,14 +255,20 @@ fn read_ordinal_lengths(
             "ordinal-length index does not end at the group table",
         ));
     }
+    let directory = OrdinalLengthDirectory::read_from(
+        input,
+        file_len,
+        header.length_footer,
+        header.record_count,
+    )?;
     if groups.iter().any(|group| {
-        group.payload_offset + group.payload_len > index.payload_offset()
+        group.payload_offset + group.payload_len > directory.payload_offset()
     }) {
         return Err(invalid(
             "ordinal-length index overlaps a record-group payload",
         ));
     }
-    Ok(Some(index))
+    Ok(Some(Arc::new(directory)))
 }
 
 fn read_accounting(
@@ -308,7 +310,7 @@ fn read_accounting(
 fn section_bytes(
     header: &SectionHeader,
     groups: &[GroupMeta],
-    ordinal_lengths: Option<&OrdinalLengthIndex>,
+    ordinal_lengths: Option<&OrdinalLengthDirectory>,
     group_table_end: u64,
     hash_end: u64,
 ) -> u64 {
@@ -368,11 +370,11 @@ impl RecordGroupStore {
         } else {
             HashIndexLayout::default()
         };
-        let ordinal_lengths = read_ordinal_lengths(input, &header, &groups)?;
+        let ordinal_lengths = read_ordinal_lengths(input, &header, &groups, file_len)?;
         let total_bytes = section_bytes(
             &header,
             &groups,
-            ordinal_lengths.as_ref(),
+            ordinal_lengths.as_deref(),
             group_table_end,
             hash.end,
         );
@@ -401,11 +403,13 @@ impl RecordGroupStore {
             hash_entry_row_bytes,
             hash_fingerprint_policy,
             hash_index_present,
-            ordinal_lengths: ordinal_lengths.clone(),
+            ordinal_lengths,
             persisted_accounting,
         });
         shared.validate_persisted_accounting()?;
 
+        let ordinal_lengths =
+            shared.ordinal_lengths.clone().map(OrdinalLengthIndex::new);
         Ok(Self {
             shared,
             buckets: None,

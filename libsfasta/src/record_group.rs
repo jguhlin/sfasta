@@ -45,7 +45,9 @@ use lane::{read_lane_range_cached_into, write_uninit_bytes};
 use lane::{ChunkDecoder, read_lane_range_cached};
 pub(crate) use order2::MAX_MODEL_BYTES as MAX_ORDER2_MODEL_BYTES;
 pub(crate) use ordinal_lengths::EligibleOrdinalLengthRanks;
-use ordinal_lengths::{ORDINAL_LENGTH_FOOTER_BYTES, OrdinalLengthIndex};
+use ordinal_lengths::{
+    ORDINAL_LENGTH_FOOTER_BYTES, OrdinalLengthDirectory, OrdinalLengthIndex,
+};
 
 const MAGIC: &[u8; 4] = b"SFRG";
 const GROUP_MAGIC: &[u8; 4] = b"SFGP";
@@ -1134,9 +1136,7 @@ pub struct RecordGroupStatic
     hash_entry_row_bytes: u64,
     hash_fingerprint_policy: HashFingerprintPolicy,
     hash_index_present: bool,
-    /// Cache-free parsed prototype. Workers clone its Arc-backed page
-    /// directory and start with independent decoded-page caches.
-    ordinal_lengths: Option<OrdinalLengthIndex>,
+    ordinal_lengths: Option<Arc<OrdinalLengthDirectory>>,
     persisted_accounting: Option<RecordGroupSizeAccounting>,
 }
 
@@ -5159,16 +5159,10 @@ mod tests
                     worker.ordinal_lengths.as_ref().unwrap()
                 )
         );
-        assert!(
-            store
-                .shared
-                .ordinal_lengths
-                .as_ref()
-                .unwrap()
-                .shares_page_metadata_with(
-                    worker.ordinal_lengths.as_ref().unwrap()
-                )
-        );
+        assert!(Arc::ptr_eq(
+            store.shared.ordinal_lengths.as_ref().unwrap(),
+            worker.ordinal_lengths.as_ref().unwrap().directory(),
+        ));
     }
 
     #[test]
@@ -5362,7 +5356,7 @@ mod tests
         let store = RecordGroupStore::from_reader(&mut initial, section_offset)
             .expect("open intact SFLI fixture");
         let payload_offset =
-            store.ordinal_lengths.as_ref().unwrap().payload_offset() as usize;
+            store.shared.ordinal_lengths.as_ref().unwrap().payload_offset() as usize;
 
         let mut payload_corrupt = encoded.clone();
         payload_corrupt[payload_offset] ^= 1;

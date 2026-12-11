@@ -759,50 +759,25 @@ impl EligibleOrdinalLengthRanks
     }
 }
 
-/// Parsed ordinal-length sidecar with a bounded decoded-page LRU.
+/// Validated SFLI metadata shared by all workers reading the section.
 #[derive(Debug)]
-pub(crate) struct OrdinalLengthIndex
+pub(super) struct OrdinalLengthDirectory
 {
     footer_offset: u64,
-    record_count: u64,
-    payload_offset: u64,
-    payload_bytes: u64,
-    directory_offset: u64,
-    pages: Arc<[OrdinalLengthPageMeta]>,
-    cache: DecodedLengthPageCache,
-    eligible_rank_cache: Option<EligibleOrdinalLengthRanks>,
+    footer: OrdinalLengthIndexFooter,
+    pages: Vec<OrdinalLengthPageMeta>,
+    fixed_page_count: usize,
 }
 
-impl Clone for OrdinalLengthIndex
+impl OrdinalLengthDirectory
 {
-    fn clone(&self) -> Self
-    {
-        Self {
-            footer_offset: self.footer_offset,
-            record_count: self.record_count,
-            payload_offset: self.payload_offset,
-            payload_bytes: self.payload_bytes,
-            directory_offset: self.directory_offset,
-            pages: Arc::clone(&self.pages),
-            // Static metadata is shared, while mutable read caches remain
-            // independent between parser clones/workers.
-            cache: DecodedLengthPageCache::new(self.cache.max_bytes),
-            eligible_rank_cache: None,
-        }
-    }
-}
-
-impl OrdinalLengthIndex
-{
-    pub(crate) fn read_from<R>(
-        input: &mut R,
+    pub(super) fn read_from(
+        input: &mut (impl Read + Seek),
+        file_len: u64,
         footer_offset: u64,
         expected_record_count: u64,
     ) -> io::Result<Self>
-    where
-        R: Read + Seek,
     {
-        let file_len = input.seek(SeekFrom::End(0))?;
         let footer_end = footer_offset
             .checked_add(ORDINAL_LENGTH_FOOTER_BYTES as u64)
             .ok_or_else(|| {
@@ -817,44 +792,20 @@ impl OrdinalLengthIndex
         let mut footer_bytes = [0u8; ORDINAL_LENGTH_FOOTER_BYTES];
         input.read_exact(&mut footer_bytes)?;
         let footer = OrdinalLengthIndexFooter::from_bytes(&footer_bytes)?;
-        if footer.record_count != expected_record_count {
-            return Err(invalid_data(
-                "ordinal-length record count does not match record groups",
-            ));
-        }
-        let expected_page_count = page_count_for(footer.record_count)?;
-        if footer.page_count != expected_page_count {
-            return Err(invalid_data(
-                "ordinal-length page count does not match its record count",
-            ));
-        }
+        validate_directory_layout(
+            &footer,
+            footer_offset,
+            expected_record_count,
+        )?;
+        Self::read_pages(input, footer_offset, footer)
+    }
 
-        let directory_bytes = u64::from(footer.page_count)
-            .checked_mul(ORDINAL_LENGTH_PAGE_ROW_BYTES as u64)
-            .ok_or_else(|| invalid_data("ordinal-length directory overflow"))?;
-        let directory_end = footer
-            .directory_offset
-            .checked_add(directory_bytes)
-            .ok_or_else(|| {
-                invalid_data("ordinal-length directory range overflow")
-            })?;
-        if directory_end != footer_offset {
-            return Err(invalid_data(
-                "ordinal-length directory does not end at its footer",
-            ));
-        }
-        let payload_end = footer
-            .payload_offset
-            .checked_add(footer.payload_bytes)
-            .ok_or_else(|| {
-                invalid_data("ordinal-length payload range overflow")
-            })?;
-        if payload_end != footer.directory_offset {
-            return Err(invalid_data(
-                "ordinal-length payload does not end at its directory",
-            ));
-        }
-
+    fn read_pages(
+        input: &mut (impl Read + Seek),
+        footer_offset: u64,
+        footer: OrdinalLengthIndexFooter,
+    ) -> io::Result<Self>
+    {
         input.seek(SeekFrom::Start(footer.directory_offset))?;
         let mut directory_hasher = Xxh3::new();
         let mut pages = Vec::new();
@@ -868,41 +819,21 @@ impl OrdinalLengthIndex
             })?;
         let mut expected_payload_offset = footer.payload_offset;
         let mut remaining_records = footer.record_count;
-        for page_index in 0..footer.page_count as usize {
+        let mut fixed_page_count = 0;
+        for _ in 0..footer.page_count {
             let mut row = [0u8; ORDINAL_LENGTH_PAGE_ROW_BYTES];
             input.read_exact(&mut row)?;
             directory_hasher.update(&row);
             let meta = OrdinalLengthPageMeta::from_bytes(&row)?;
-            let expected_records = remaining_records
-                .min(u64::from(ORDINAL_LENGTH_PAGE_RECORDS))
-                as u32;
-            if meta.record_count != expected_records || expected_records == 0 {
-                return Err(invalid_data(
-                    "ordinal-length page record count is inconsistent",
-                ));
-            }
-            validate_page_meta(&meta)?;
-            if meta.payload_offset != expected_payload_offset {
-                return Err(invalid_data(
-                    "ordinal-length page payloads are not contiguous",
-                ));
-            }
-            expected_payload_offset = expected_payload_offset
-                .checked_add(u64::from(meta.payload_len))
-                .ok_or_else(|| {
-                    invalid_data("ordinal-length page payload range overflow")
-                })?;
-            if expected_payload_offset > footer.directory_offset {
-                return Err(invalid_data(
-                    "ordinal-length page exceeds its payload section",
-                ));
-            }
+            expected_payload_offset = validate_directory_row(
+                &meta,
+                remaining_records,
+                expected_payload_offset,
+                footer.directory_offset,
+            )?;
             remaining_records -= u64::from(meta.record_count);
-            debug_assert_eq!(
-                page_index,
-                pages.len(),
-                "ordinal-length pages remain ordinal ordered"
-            );
+            fixed_page_count +=
+                usize::from(meta.encoding == PageEncoding::Fixed);
             pages.push(meta);
         }
         if remaining_records != 0
@@ -920,73 +851,183 @@ impl OrdinalLengthIndex
 
         Ok(Self {
             footer_offset,
-            record_count: footer.record_count,
-            payload_offset: footer.payload_offset,
-            payload_bytes: footer.payload_bytes,
-            directory_offset: footer.directory_offset,
-            pages: pages.into(),
-            cache: DecodedLengthPageCache::new(ORDINAL_LENGTH_CACHE_BYTES),
-            eligible_rank_cache: None,
+            footer,
+            pages,
+            fixed_page_count,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize
-    {
-        usize::try_from(self.record_count).unwrap_or(usize::MAX)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_count(&self) -> u64
-    {
-        self.record_count
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool
-    {
-        self.record_count == 0
-    }
-
-    pub(crate) fn footer_offset(&self) -> u64
+    pub(super) fn footer_offset(&self) -> u64
     {
         self.footer_offset
     }
 
-    pub(crate) fn payload_offset(&self) -> u64
+    pub(super) fn payload_offset(&self) -> u64
     {
-        self.payload_offset
+        self.footer.payload_offset
     }
 
-    pub(crate) fn payload_bytes(&self) -> u64
+    pub(super) fn payload_bytes(&self) -> u64
     {
-        self.payload_bytes
+        self.footer.payload_bytes
     }
 
-    pub(crate) fn directory_bytes(&self) -> u64
+    pub(super) fn directory_bytes(&self) -> u64
     {
         self.pages.len() as u64 * ORDINAL_LENGTH_PAGE_ROW_BYTES as u64
     }
 
-    pub(crate) fn total_bytes(&self) -> io::Result<u64>
+    pub(super) fn total_bytes(&self) -> io::Result<u64>
     {
         self.footer_offset
             .checked_add(ORDINAL_LENGTH_FOOTER_BYTES as u64)
-            .and_then(|end| end.checked_sub(self.payload_offset))
+            .and_then(|end| end.checked_sub(self.footer.payload_offset))
             .ok_or_else(|| invalid_data("ordinal-length byte range overflow"))
     }
 
-    pub(crate) fn fixed_page_count(&self) -> usize
+    pub(super) fn fixed_page_count(&self) -> usize
     {
-        self.pages
-            .iter()
-            .filter(|page| page.encoding == PageEncoding::Fixed)
-            .count()
+        self.fixed_page_count
     }
 
-    pub(crate) fn packed_page_count(&self) -> usize
+    pub(super) fn packed_page_count(&self) -> usize
     {
-        self.pages.len() - self.fixed_page_count()
+        self.pages.len() - self.fixed_page_count
+    }
+}
+
+fn validate_directory_layout(
+    footer: &OrdinalLengthIndexFooter,
+    footer_offset: u64,
+    expected_record_count: u64,
+) -> io::Result<()>
+{
+    if footer.record_count != expected_record_count {
+        return Err(invalid_data(
+            "ordinal-length record count does not match record groups",
+        ));
+    }
+    let expected_page_count = page_count_for(footer.record_count)?;
+    if footer.page_count != expected_page_count {
+        return Err(invalid_data(
+            "ordinal-length page count does not match its record count",
+        ));
+    }
+
+    let directory_bytes = u64::from(footer.page_count)
+        .checked_mul(ORDINAL_LENGTH_PAGE_ROW_BYTES as u64)
+        .ok_or_else(|| invalid_data("ordinal-length directory overflow"))?;
+    let directory_end = footer
+        .directory_offset
+        .checked_add(directory_bytes)
+        .ok_or_else(|| {
+            invalid_data("ordinal-length directory range overflow")
+        })?;
+    if directory_end != footer_offset {
+        return Err(invalid_data(
+            "ordinal-length directory does not end at its footer",
+        ));
+    }
+    let payload_end = footer
+        .payload_offset
+        .checked_add(footer.payload_bytes)
+        .ok_or_else(|| {
+        invalid_data("ordinal-length payload range overflow")
+    })?;
+    if payload_end != footer.directory_offset {
+        return Err(invalid_data(
+            "ordinal-length payload does not end at its directory",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_directory_row(
+    meta: &OrdinalLengthPageMeta,
+    remaining_records: u64,
+    expected_payload_offset: u64,
+    payload_end: u64,
+) -> io::Result<u64>
+{
+    let expected_records =
+        remaining_records.min(u64::from(ORDINAL_LENGTH_PAGE_RECORDS)) as u32;
+    if meta.record_count != expected_records || expected_records == 0 {
+        return Err(invalid_data(
+            "ordinal-length page record count is inconsistent",
+        ));
+    }
+    validate_page_meta(meta)?;
+    if meta.payload_offset != expected_payload_offset {
+        return Err(invalid_data(
+            "ordinal-length page payloads are not contiguous",
+        ));
+    }
+    let next_payload_offset = expected_payload_offset
+        .checked_add(u64::from(meta.payload_len))
+        .ok_or_else(|| {
+            invalid_data("ordinal-length page payload range overflow")
+        })?;
+    if next_payload_offset > payload_end {
+        return Err(invalid_data(
+            "ordinal-length page exceeds its payload section",
+        ));
+    }
+    Ok(next_payload_offset)
+}
+
+/// Worker-local decoded pages and eligible ranks.
+#[derive(Debug)]
+pub(crate) struct OrdinalLengthIndex
+{
+    directory: Arc<OrdinalLengthDirectory>,
+    cache: DecodedLengthPageCache,
+    eligible_rank_cache: Option<EligibleOrdinalLengthRanks>,
+}
+
+impl Clone for OrdinalLengthIndex
+{
+    fn clone(&self) -> Self
+    {
+        Self {
+            directory: Arc::clone(&self.directory),
+            cache: DecodedLengthPageCache::new(self.cache.max_bytes),
+            eligible_rank_cache: None,
+        }
+    }
+}
+
+impl OrdinalLengthIndex
+{
+    pub(super) fn new(directory: Arc<OrdinalLengthDirectory>) -> Self
+    {
+        Self {
+            directory,
+            cache: DecodedLengthPageCache::new(ORDINAL_LENGTH_CACHE_BYTES),
+            eligible_rank_cache: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn read_from(
+        input: &mut (impl Read + Seek),
+        footer_offset: u64,
+        expected_record_count: u64,
+    ) -> io::Result<Self>
+    {
+        let file_len = input.seek(SeekFrom::End(0))?;
+        OrdinalLengthDirectory::read_from(
+            input,
+            file_len,
+            footer_offset,
+            expected_record_count,
+        )
+        .map(|directory| Self::new(Arc::new(directory)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn directory(&self) -> &Arc<OrdinalLengthDirectory>
+    {
+        &self.directory
     }
 
     pub(crate) fn set_cache_max_bytes(&mut self, max_bytes: usize)
@@ -1008,7 +1049,7 @@ impl OrdinalLengthIndex
     where
         R: Read + Seek,
     {
-        if u64::from(ordinal) >= self.record_count {
+        if u64::from(ordinal) >= self.directory.footer.record_count {
             return Ok(None);
         }
         let page_index =
@@ -1031,7 +1072,7 @@ impl OrdinalLengthIndex
     {
         let mut requests = Vec::with_capacity(ordinals.len());
         for (output_index, &ordinal) in ordinals.iter().enumerate() {
-            if u64::from(ordinal) >= self.record_count {
+            if u64::from(ordinal) >= self.directory.footer.record_count {
                 continue;
             }
             requests.push((
@@ -1051,7 +1092,7 @@ impl OrdinalLengthIndex
             let end = requests[cursor..]
                 .partition_point(|request| request.0 == page_index)
                 + cursor;
-            let meta = self.pages[page_index];
+            let meta = self.directory.pages[page_index];
             match meta.encoding {
                 PageEncoding::Fixed => {
                     for &(_, _, output_index) in &requests[cursor..end] {
@@ -1082,8 +1123,8 @@ impl OrdinalLengthIndex
         R: Read + Seek,
     {
         let mut output = Vec::new();
-        for page_index in 0..self.pages.len() {
-            let meta = self.pages[page_index];
+        for page_index in 0..self.directory.pages.len() {
+            let meta = self.directory.pages[page_index];
             if meta.max_len < min_len {
                 continue;
             }
@@ -1157,7 +1198,7 @@ impl OrdinalLengthIndex
 
         let mut cumulative = Vec::new();
         cumulative
-            .try_reserve_exact(self.pages.len().saturating_add(1))
+            .try_reserve_exact(self.directory.pages.len().saturating_add(1))
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::OutOfMemory,
@@ -1166,8 +1207,8 @@ impl OrdinalLengthIndex
             })?;
         cumulative.push(0u64);
         let mut total = 0u64;
-        for page_index in 0..self.pages.len() {
-            let meta = self.pages[page_index];
+        for page_index in 0..self.directory.pages.len() {
+            let meta = self.directory.pages[page_index];
             let eligible = if meta.max_len < required_len {
                 0
             } else if meta.min_len >= required_len {
@@ -1192,7 +1233,7 @@ impl OrdinalLengthIndex
             required_len,
             cumulative: cumulative.into(),
             total,
-            record_count: self.record_count,
+            record_count: self.directory.footer.record_count,
         };
         self.eligible_rank_cache = Some(ranks.clone());
         Ok(ranks)
@@ -1207,8 +1248,8 @@ impl OrdinalLengthIndex
     where
         R: Read + Seek,
     {
-        if ranks.record_count != self.record_count
-            || ranks.cumulative.len() != self.pages.len() + 1
+        if ranks.record_count != self.directory.footer.record_count
+            || ranks.cumulative.len() != self.directory.pages.len() + 1
         {
             return Err(invalid_input(
                 "eligible rank directory belongs to a different length index",
@@ -1224,12 +1265,12 @@ impl OrdinalLengthIndex
         let page_index = page_after.checked_sub(1).ok_or_else(|| {
             invalid_data("eligible rank does not map to a length page")
         })?;
-        if page_index >= self.pages.len() {
+        if page_index >= self.directory.pages.len() {
             return Err(invalid_data(
                 "eligible rank exceeds the length page directory",
             ));
         }
-        let meta = self.pages[page_index];
+        let meta = self.directory.pages[page_index];
         let local_rank = rank - ranks.cumulative[page_index];
         let local = if meta.min_len >= ranks.required_len {
             usize::try_from(local_rank).map_err(|_| {
@@ -1269,13 +1310,15 @@ impl OrdinalLengthIndex
 
     /// Verify every payload checksum, decoded value, min/max pair,
     /// and padding bit.  Structural and directory checks are
-    /// already performed by [`Self::read_from`].
+    /// already performed by [`OrdinalLengthDirectory::read_from`].
     pub(crate) fn validate_all<R>(&mut self, input: &mut R) -> io::Result<()>
     where
         R: Read + Seek,
     {
-        for page_index in 0..self.pages.len() {
-            if self.pages[page_index].encoding == PageEncoding::ForBitpack {
+        for page_index in 0..self.directory.pages.len() {
+            if self.directory.pages[page_index].encoding
+                == PageEncoding::ForBitpack
+            {
                 self.load_page(input, page_index)?;
             }
         }
@@ -1291,7 +1334,7 @@ impl OrdinalLengthIndex
     where
         R: Read + Seek,
     {
-        let meta = *self.pages.get(page_index).ok_or_else(|| {
+        let meta = *self.directory.pages.get(page_index).ok_or_else(|| {
             invalid_input("ordinal-length page index is out of range")
         })?;
         if local >= meta.record_count as usize {
@@ -1318,7 +1361,7 @@ impl OrdinalLengthIndex
         if self.cache.promote(page_index) {
             return Ok(&self.cache.pages.back().unwrap().lengths);
         }
-        let meta = *self.pages.get(page_index).ok_or_else(|| {
+        let meta = *self.directory.pages.get(page_index).ok_or_else(|| {
             invalid_input("ordinal-length page index is out of range")
         })?;
         if meta.encoding != PageEncoding::ForBitpack {
@@ -1340,7 +1383,7 @@ impl OrdinalLengthIndex
     #[cfg(test)]
     pub(crate) fn shares_page_metadata_with(&self, other: &Self) -> bool
     {
-        Arc::ptr_eq(&self.pages, &other.pages)
+        Arc::ptr_eq(&self.directory, &other.directory)
     }
 }
 
@@ -1755,8 +1798,8 @@ mod tests
         assert_eq!(written.total_bytes().unwrap(), 136);
 
         let mut index = open_index(&mut output, written);
-        assert_eq!(index.fixed_page_count(), 2);
-        assert_eq!(index.packed_page_count(), 0);
+        assert_eq!(index.directory.fixed_page_count(), 2);
+        assert_eq!(index.directory.packed_page_count(), 0);
         assert_eq!(
             index.sequence_len_by_ordinal(&mut output, 1024).unwrap(),
             Some(151)
@@ -2029,6 +2072,25 @@ mod tests
     }
 
     #[test]
+    fn rehashed_directory_with_invalid_payload_offset_is_rejected()
+    {
+        let (output, written) = build_index(&[1, 2, 3]);
+        let mut bytes = output.into_inner();
+        let row = written.directory_offset as usize;
+        bytes[row..row + 8]
+            .copy_from_slice(&(written.payload_offset + 1).to_le_bytes());
+        rewrite_directory_hash(&mut bytes, written);
+        let error = OrdinalLengthIndex::read_from(
+            &mut Cursor::new(bytes),
+            written.footer_offset,
+            written.record_count,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("payloads are not contiguous"));
+    }
+
+    #[test]
     fn payload_corruption_is_rejected_when_loaded()
     {
         let (output, written) = build_index(&[1, 2, 3]);
@@ -2146,13 +2208,11 @@ mod tests
         assert_eq!(written.page_count, 0);
         assert_eq!(written.total_bytes().unwrap(), 64);
         let mut index = open_index(&mut output, written);
-        assert!(index.is_empty());
-        assert_eq!(index.len(), 0);
-        assert_eq!(index.record_count(), 0);
-        assert_eq!(index.footer_offset(), 0);
-        assert_eq!(index.payload_bytes(), 0);
-        assert_eq!(index.directory_bytes(), 0);
-        assert_eq!(index.total_bytes().unwrap(), 64);
+        assert_eq!(index.directory.footer.record_count, 0);
+        assert_eq!(index.directory.footer_offset(), 0);
+        assert_eq!(index.directory.payload_bytes(), 0);
+        assert_eq!(index.directory.directory_bytes(), 0);
+        assert_eq!(index.directory.total_bytes().unwrap(), 64);
         assert_eq!(
             index.sequence_len_by_ordinal(&mut output, 0).unwrap(),
             None
