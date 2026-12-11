@@ -58,22 +58,11 @@ fn advise_file(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct RecordGroupCandidateQuery
 {
     output_index: usize,
-    id: String,
     ordinal: u32,
-}
-
-#[derive(Debug, Clone)]
-struct RecordGroupSliceCandidateQuery
-{
-    output_index: usize,
-    id: String,
-    ordinal: u32,
-    start: u32,
-    end: u32,
 }
 
 /// Byte-range information for a top-level section in an `.sfasta`
@@ -3901,7 +3890,7 @@ impl SfastaReadSession
         ids: &[I],
         threads: usize,
         serial: impl Fn(&mut RecordGroupStore, &mut SfastaSessionReader, &[&str]) -> io::Result<Vec<Option<T>>>,
-        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>)
+        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>, &[&str])
             -> Result<Vec<(usize, u32, Option<T>)>, String>,
     ) -> Result<Vec<Option<T>>, String> {
         if ids.is_empty() {
@@ -3920,7 +3909,7 @@ impl SfastaReadSession
         ids: &[&str],
         threads: usize,
         serial: impl Fn(&mut RecordGroupStore, &mut SfastaSessionReader, &[&str]) -> io::Result<Vec<Option<T>>>,
-        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>)
+        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>, &[&str])
             -> Result<Vec<(usize, u32, Option<T>)>, String>,
     ) -> Result<Vec<Option<T>>, String> {
         let threads = id_batch_threads(ids.len(), threads);
@@ -3930,7 +3919,9 @@ impl SfastaReadSession
             )?;
             if !excessive_id_candidate_amplification(&chunks, ids.len()) {
                 let candidates = self.run_candidate_workers(
-                    chunks, worker, "record-group worker panicked",
+                    chunks,
+                    |reader, store, chunk| worker(reader, store, chunk, ids),
+                    "record-group worker panicked",
                 )?;
                 return Ok(merge_candidate_output(candidates, ids.len()));
             }
@@ -3960,28 +3951,15 @@ impl SfastaReadSession
         if excessive_id_candidate_amplification(&chunks, requests.len()) {
             return self.read_id_windows_serial(requests);
         }
-        let chunks = chunks
-            .into_iter()
-            .map(|chunk| {
-                chunk
-                    .into_iter()
-                    .map(|query| {
-                        let request = requests[query.output_index];
-                        RecordGroupSliceCandidateQuery {
-                            output_index: query.output_index,
-                            id: query.id,
-                            ordinal: query.ordinal,
-                            start: request.start,
-                            end: request.end,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let chunks =
-            rebalance_record_group_slice_chunks(chunks, requested_threads);
+        let chunks = rebalance_record_group_slice_chunks(
+            chunks, requests, requested_threads,
+        );
         let candidates = self.run_candidate_workers(
-            chunks, record_group_slice_candidate_worker, "record-group slice worker panicked",
+            chunks,
+            |reader, store, chunk| {
+                record_group_slice_candidate_worker(reader, store, chunk, requests)
+            },
+            "record-group slice worker panicked",
         )?;
         Ok(merge_candidate_output(candidates, requests.len()))
     }
@@ -4045,45 +4023,43 @@ impl SfastaReadSession
         Ok(output)
     }
 
-    fn run_candidate_workers<Q: Send + 'static, T: Send + 'static>(
+    fn run_candidate_workers<T: Send>(
         &self,
-        chunks: Vec<Vec<Q>>,
-        worker: fn(
+        chunks: Vec<Vec<RecordGroupCandidateQuery>>,
+        worker: impl Fn(
             SfastaSessionReader,
             RecordGroupStore,
-            Vec<Q>,
-        ) -> Result<Vec<(usize, u32, Option<T>)>, String>,
+            Vec<RecordGroupCandidateQuery>,
+        ) -> Result<Vec<(usize, u32, Option<T>)>, String>
+        + Sync,
         panic_message: &str,
-    ) -> Result<Vec<(usize, Option<T>)>, String>
-    {
-        let chunks = chunks
-            .into_iter()
-            .filter(|chunk| !chunk.is_empty())
-            .collect::<Vec<_>>();
-        if chunks.is_empty() {
+    ) -> Result<Vec<(usize, Option<T>)>, String> {
+        let mut chunks = chunks.into_iter().filter(|chunk| !chunk.is_empty());
+        let Some(first) = chunks.next() else {
             return Ok(Vec::new());
-        }
-        if chunks.len() == 1 {
+        };
+        let Some(second) = chunks.next() else {
             return worker(
                 self.worker_reader.clone(),
                 self.coordinator.fresh_worker(),
-                chunks.into_iter().next().unwrap(),
+                first,
             )
             .map(merge_exact_candidate_results);
-        }
+        };
 
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let reader = self.worker_reader.clone();
-            let store = self.coordinator.fresh_worker();
-            handles
-                .push(std::thread::spawn(move || worker(reader, store, chunk)));
-        }
+        let results = std::thread::scope(|scope| {
+            let worker = &worker;
+            let handles = [first, second].into_iter().chain(chunks).map(|chunk| {
+                let reader = self.worker_reader.clone();
+                let store = self.coordinator.fresh_worker();
+                scope.spawn(move || worker(reader, store, chunk))
+            }).collect::<Vec<_>>();
+
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
         let mut candidates = Vec::new();
-        for handle in handles {
-            let mut batch = handle
-                .join()
-                .map_err(|_| panic_message.to_string())??;
+        for result in results {
+            let mut batch = result.map_err(|_| panic_message.to_string())??;
             candidates.append(&mut batch);
         }
         Ok(merge_exact_candidate_results(candidates))
@@ -4641,18 +4617,18 @@ fn record_group_candidate_worker<R>(
     mut input: R,
     mut store: RecordGroupStore,
     queries: Vec<RecordGroupCandidateQuery>,
+    ids: &[&str],
 ) -> IndexedCandidateSequenceResult
 where
     R: Read + Seek,
 {
     let requests = queries
         .iter()
-        .map(|query| (query.id.as_str(), query.ordinal))
+        .map(|query| (ids[query.output_index], query.ordinal))
         .collect::<Vec<_>>();
     let sequences = store
         .sequences_by_id_candidates(&mut input, &requests)
         .map_err(|why| why.to_string())?;
-    drop(requests);
     Ok(queries
         .into_iter()
         .zip(sequences)
@@ -4664,18 +4640,18 @@ fn record_group_byte_candidate_worker<R>(
     mut input: R,
     mut store: RecordGroupStore,
     queries: Vec<RecordGroupCandidateQuery>,
+    ids: &[&str],
 ) -> IndexedCandidateBytesResult
 where
     R: Read + Seek,
 {
     let requests = queries
         .iter()
-        .map(|query| (query.id.as_str(), query.ordinal))
+        .map(|query| (ids[query.output_index], query.ordinal))
         .collect::<Vec<_>>();
     let sequences = store
         .sequence_bytes_by_id_candidates(&mut input, &requests)
         .map_err(|why| why.to_string())?;
-    drop(requests);
     Ok(queries
         .into_iter()
         .zip(sequences)
@@ -4686,19 +4662,22 @@ where
 fn record_group_slice_candidate_worker<R>(
     mut input: R,
     mut store: RecordGroupStore,
-    queries: Vec<RecordGroupSliceCandidateQuery>,
+    queries: Vec<RecordGroupCandidateQuery>,
+    windows: &[SequenceSliceRequest<'_>],
 ) -> IndexedCandidateBytesResult
 where
     R: Read + Seek,
 {
     let requests = queries
         .iter()
-        .map(|query| (query.id.as_str(), query.ordinal, query.start, query.end))
+        .map(|query| {
+            let window = windows[query.output_index];
+            (window.id, query.ordinal, window.start, window.end)
+        })
         .collect::<Vec<_>>();
     let sequences = store
         .sequence_windows_by_id_candidates(&mut input, &requests)
         .map_err(|why| why.to_string())?;
-    drop(requests);
     Ok(queries
         .into_iter()
         .zip(sequences)
@@ -4755,7 +4734,6 @@ where
         by_group.entry(group_index).or_default().push(
             RecordGroupCandidateQuery {
                 output_index: query_index,
-                id: ids[query_index].to_owned(),
                 ordinal,
             },
         );
@@ -4970,9 +4948,10 @@ fn partition_ordinal_slice_requests(
 }
 
 fn rebalance_record_group_slice_chunks(
-    chunks: Vec<Vec<RecordGroupSliceCandidateQuery>>,
+    chunks: Vec<Vec<RecordGroupCandidateQuery>>,
+    windows: &[SequenceSliceRequest<'_>],
     threads: usize,
-) -> Vec<Vec<RecordGroupSliceCandidateQuery>>
+) -> Vec<Vec<RecordGroupCandidateQuery>>
 {
     let total = chunks.iter().map(Vec::len).sum::<usize>();
     if total == 0 {
@@ -4980,41 +4959,20 @@ fn rebalance_record_group_slice_chunks(
     }
     let thread_count = threads.max(1).min(total);
     let target_len = total.div_ceil(thread_count);
+    if chunks.iter().all(|chunk| chunk.len() <= target_len) {
+        return chunks;
+    }
+
     let mut output = vec![Vec::new(); thread_count];
     let mut split_units = Vec::new();
-
-    for (source_idx, chunk) in chunks.into_iter().enumerate() {
-        let mut by_ordinal: HashMap<u32, Vec<RecordGroupSliceCandidateQuery>> =
-            HashMap::new();
-        for query in chunk {
-            by_ordinal.entry(query.ordinal).or_default().push(query);
-        }
-
-        for mut group in by_ordinal.into_values() {
-            group.sort_unstable_by_key(|query| {
-                (query.start, query.end, query.output_index)
-            });
-            let min_start = group.first().map(|query| query.start).unwrap_or(0);
-            let max_end = group
-                .iter()
-                .map(|query| query.end.max(query.start))
-                .max()
-                .unwrap_or(min_start);
-            let split_group = group.len() > target_len
-                && max_end.saturating_sub(min_start)
-                    >= PARALLEL_SLICE_SHARD_MIN_SPAN;
-            if split_group {
-                while group.len() > target_len {
-                    let tail = group.split_off(target_len);
-                    split_units.push(group);
-                    group = tail;
-                }
-                if !group.is_empty() {
-                    split_units.push(group);
-                }
-            } else {
-                output[source_idx % thread_count].append(&mut group);
-            }
+    for (source, chunk) in chunks.into_iter().enumerate() {
+        let local = &mut output[source % thread_count];
+        if chunk.len() <= target_len {
+            local.extend(chunk);
+        } else {
+            split_oversized_slice_chunk(
+                chunk, windows, target_len, local, &mut split_units,
+            );
         }
     }
 
@@ -5033,6 +4991,43 @@ fn rebalance_record_group_slice_chunks(
 
     output.retain(|chunk| !chunk.is_empty());
     output
+}
+
+fn split_oversized_slice_chunk(
+    chunk: Vec<RecordGroupCandidateQuery>,
+    windows: &[SequenceSliceRequest<'_>],
+    target_len: usize,
+    local: &mut Vec<RecordGroupCandidateQuery>,
+    split_units: &mut Vec<Vec<RecordGroupCandidateQuery>>,
+)
+{
+    let mut by_ordinal: HashMap<u32, Vec<RecordGroupCandidateQuery>> =
+        HashMap::new();
+    for query in chunk {
+        by_ordinal.entry(query.ordinal).or_default().push(query);
+    }
+
+    for mut group in by_ordinal.into_values() {
+        if group.len() <= target_len {
+            local.append(&mut group);
+            continue;
+        }
+        let coordinates = |query: &RecordGroupCandidateQuery| {
+            let window = windows[query.output_index];
+            (window.start, window.end, query.output_index)
+        };
+        group.sort_unstable_by_key(coordinates);
+        let min_start = coordinates(&group[0]).0;
+        let max_end = group.iter().map(|query| {
+            let (start, end, _) = coordinates(query);
+            start.max(end)
+        }).max().unwrap_or(min_start);
+        if max_end.saturating_sub(min_start) < PARALLEL_SLICE_SHARD_MIN_SPAN {
+            local.append(&mut group);
+        } else {
+            split_units.extend(group.chunks(target_len).map(<[_]>::to_vec));
+        }
+    }
 }
 
 /// Iteration mode for [`Sequences`].
@@ -6309,19 +6304,20 @@ mod tests
     #[test]
     fn broad_id_candidate_windows_are_rebalanced_by_coordinate()
     {
-        let queries = (0..100usize)
-            .map(|query_idx| {
-                let start = (query_idx as u32) * 64 * 1024;
-                RecordGroupSliceCandidateQuery {
-                    output_index: query_idx,
-                    id: "chromosome".to_string(),
-                    ordinal: 3,
+        let windows = (0..100u32)
+            .map(|index| {
+                let start = index * 64 * 1024;
+                SequenceSliceRequest {
+                    id: "chromosome",
                     start,
                     end: start + 1000,
                 }
             })
             .collect::<Vec<_>>();
-        let chunks = rebalance_record_group_slice_chunks(vec![queries], 4);
+        let queries = (0..windows.len())
+            .map(|output_index| RecordGroupCandidateQuery { output_index, ordinal: 3 })
+            .collect();
+        let chunks = rebalance_record_group_slice_chunks(vec![queries], &windows, 4);
 
         assert_eq!(chunks.len(), 4);
         let mut output_indices = chunks
