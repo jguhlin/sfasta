@@ -2242,17 +2242,8 @@ impl CompressionConfig
         let transformed = self.pre_compression_transform.apply(bytes)?;
 
         match self.compression_type {
-            CompressionType::ZSTD => ZSTD_COMPRESSOR.with_borrow_mut(|state| {
-                let level = self.compression_level as i32;
-                if state.level != level
-                    || state.dict.as_ref() != self.compression_dict.as_ref()
-                {
-                    state.level = level;
-                    state.dict = self.compression_dict.clone();
-                    state.compressor =
-                        zstd_encoder(level, &self.compression_dict);
-                }
-                state.compressor.compress(transformed.as_ref())
+            CompressionType::ZSTD => self.with_zstd_compressor(|compressor| {
+                compressor.compress(transformed.as_ref())
             }),
             CompressionType::LZ4 => {
                 Ok(compress_prepend_size(transformed.as_ref()))
@@ -2342,6 +2333,42 @@ impl CompressionConfig
                 compress_delta_u32(transformed.as_ref())
             }
         }
+    }
+
+    pub(super) fn append_zstd_frame(
+        &self,
+        bytes: &[u8],
+        output: &mut Vec<u8>,
+    ) -> io::Result<usize>
+    {
+        let transformed = self.pre_compression_transform.apply(bytes)?;
+        let start = output.len();
+        output
+            .try_reserve(zstd::zstd_safe::compress_bound(transformed.len()))
+            .map_err(io::Error::other)?;
+        let mut destination = io::Cursor::new(output);
+        destination.set_position(start as u64);
+        self.with_zstd_compressor(|compressor| {
+            compressor.compress_to_buffer(&transformed, &mut destination)
+        })
+    }
+
+    fn with_zstd_compressor<T>(
+        &self,
+        run: impl FnOnce(&mut zstd::bulk::Compressor<'static>) -> io::Result<T>,
+    ) -> io::Result<T>
+    {
+        ZSTD_COMPRESSOR.with_borrow_mut(|state| {
+            let level = self.compression_level as i32;
+            if state.level != level
+                || state.dict.as_ref() != self.compression_dict.as_ref()
+            {
+                state.level = level;
+                state.dict = self.compression_dict.clone();
+                state.compressor = zstd_encoder(level, &self.compression_dict);
+            }
+            run(&mut state.compressor)
+        })
     }
 
     /// Decodes an encoded block into a freshly allocated buffer.
