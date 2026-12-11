@@ -7,7 +7,7 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
-    sync::{Arc, Mutex, RwLock},
+    sync::RwLock,
 };
 
 use crate::{
@@ -26,6 +26,7 @@ use rand_chacha::ChaCha20Rng;
 use crate::datatypes::*;
 
 mod id_index;
+mod legacy_id_reads;
 mod legacy_windows;
 mod text_export;
 
@@ -35,7 +36,6 @@ use text_export::LegacyTextFormat;
 type OrdinalSliceResult =
     Result<Vec<(OrdinalSequenceSliceRequest, Option<Vec<u8>>)>, String>;
 type IndexedBytesResult = Result<Vec<(usize, Option<Vec<u8>>)>, String>;
-type IndexedSequenceResult = Result<Vec<(usize, Option<Sequence>)>, String>;
 type IndexedCandidateBytesResult =
     Result<Vec<(usize, u32, Option<Vec<u8>>)>, String>;
 type IndexedCandidateSequenceResult =
@@ -74,12 +74,6 @@ struct RecordGroupSliceCandidateQuery
     ordinal: u32,
     start: u32,
     end: u32,
-}
-
-struct RecordGroupChunkPlan
-{
-    store: RecordGroupStore,
-    chunks: Vec<Vec<RecordGroupCandidateQuery>>,
 }
 
 /// Byte-range information for a top-level section in an `.sfasta`
@@ -4402,113 +4396,11 @@ impl<'sfa> SfastaParser<'sfa>
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
-            let output = Self::get_sequence_bytes_by_ids_parallel(
-                path, &unique, threads, async_mode,
-            )?;
-            return Ok(scatter_cloned_results(&output, &scatter));
+        let filename = path.as_ref().to_string_lossy();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(filename.as_ref())? {
+            return session.get_sequence_bytes_by_ids_parallel(ids, threads);
         }
-
-        let requested_threads =
-            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(ids.len())
-            };
-        let filename = path.as_ref().to_string_lossy().to_string();
-        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
-        {
-            return session
-                .get_sequence_bytes_by_ids_parallel(ids, requested_threads);
-        }
-
-        let queries = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (index, id.as_ref().to_string()))
-            .collect::<Vec<_>>();
-
-        let all_results = if requested_threads == 1 {
-            sfasta_id_worker_lookup_bytes(filename, queries, async_mode)?
-        } else if let Some(plan) =
-            record_group_id_chunks(&filename, &queries, requested_threads)?
-        {
-            let RecordGroupChunkPlan { store, chunks } = plan;
-            let chunks = chunks
-                .into_iter()
-                .filter(|chunk| !chunk.is_empty())
-                .collect::<Vec<_>>();
-            let candidate_results = if chunks.is_empty() {
-                Vec::new()
-            } else if chunks.len() == 1 {
-                sfasta_record_group_byte_candidate_worker(
-                    filename,
-                    store.fresh_worker(),
-                    chunks.into_iter().next().unwrap(),
-                )?
-            } else {
-                let mut handles = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let filename = filename.clone();
-                    let worker_store = store.fresh_worker();
-                    handles.push(std::thread::spawn(move || {
-                        sfasta_record_group_byte_candidate_worker(
-                            filename,
-                            worker_store,
-                            chunk,
-                        )
-                    }));
-                }
-
-                let mut ordered = Vec::new();
-                for handle in handles {
-                    let mut batch = handle
-                        .join()
-                        .map_err(|_| "sequence worker panicked".to_string())?
-                        .map_err(|why| why.to_string())?;
-                    ordered.append(&mut batch);
-                }
-                ordered
-            };
-            merge_exact_candidate_results(candidate_results)
-        } else {
-            let legacy_ids = queries
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>();
-            let ordinals =
-                resolve_legacy_ordinals(&filename, &legacy_ids, async_mode)?;
-            let mut ordinal_requests = Vec::new();
-            let mut output_indices = Vec::new();
-            for ((output_index, _), ordinal) in
-                queries.into_iter().zip(ordinals)
-            {
-                let Some(ordinal) = ordinal else {
-                    continue;
-                };
-                output_indices.push(output_index);
-                ordinal_requests.push(OrdinalSequenceSliceRequest {
-                    ordinal,
-                    start: 0,
-                    end: u32::MAX,
-                });
-            }
-            let sequences = Self::get_sequence_slices_by_ordinals_parallel(
-                &filename,
-                &ordinal_requests,
-                requested_threads,
-            )?;
-            output_indices.into_iter().zip(sequences).collect()
-        };
-
-        let mut output = vec![None; ids.len()];
-        for (idx, seq) in all_results {
-            if seq.is_some() || output[idx].is_none() {
-                output[idx] = seq;
-            }
-        }
-
-        Ok(output)
+        legacy_id_reads::read_bytes(&filename, ids, threads, async_mode)
     }
 
     /// Sample and fetch random windows in parallel from a file on
@@ -4642,129 +4534,11 @@ impl<'sfa> SfastaParser<'sfa>
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-
-        let requested_threads =
-            if threads == 0 || requests.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(requests.len())
-            };
-        let filename = path.as_ref().to_string_lossy().to_string();
-        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
-        {
-            return session.get_sequence_slices_by_ids_parallel(
-                requests,
-                requested_threads,
-            );
+        let filename = path.as_ref().to_string_lossy();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(filename.as_ref())? {
+            return session.get_sequence_slices_by_ids_parallel(requests, threads);
         }
-        let indexed = requests
-            .iter()
-            .map(|req| (req.id.to_string(), req.start, req.end))
-            .enumerate()
-            .collect::<Vec<_>>();
-
-        let id_queries = indexed
-            .iter()
-            .map(|(idx, (id, _, _))| (*idx, id.clone()))
-            .collect::<Vec<_>>();
-        let all_results = if requested_threads == 1 {
-            sfasta_id_slice_worker(filename, indexed, async_mode)?
-        } else if let Some(plan) =
-            record_group_id_chunks(&filename, &id_queries, requested_threads)?
-        {
-            let RecordGroupChunkPlan { store, chunks } = plan;
-            let chunks = chunks
-                .into_iter()
-                .map(|chunk| {
-                    chunk
-                        .into_iter()
-                        .map(|query| {
-                            let request = requests[query.output_index];
-                            RecordGroupSliceCandidateQuery {
-                                output_index: query.output_index,
-                                id: query.id,
-                                ordinal: query.ordinal,
-                                start: request.start,
-                                end: request.end,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|chunk| !chunk.is_empty())
-                .collect::<Vec<_>>();
-            let chunks =
-                rebalance_record_group_slice_chunks(chunks, requested_threads);
-            let candidate_results = if chunks.is_empty() {
-                Vec::new()
-            } else if chunks.len() == 1 {
-                sfasta_record_group_slice_candidate_worker(
-                    filename,
-                    store.fresh_worker(),
-                    chunks.into_iter().next().unwrap(),
-                )?
-            } else {
-                let mut handles = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let filename = filename.clone();
-                    let worker_store = store.fresh_worker();
-                    handles.push(std::thread::spawn(move || {
-                        sfasta_record_group_slice_candidate_worker(
-                            filename,
-                            worker_store,
-                            chunk,
-                        )
-                    }));
-                }
-
-                let mut ordered = Vec::new();
-                for handle in handles {
-                    let mut batch = handle
-                        .join()
-                        .map_err(|_| "slice worker panicked".to_string())?
-                        .map_err(|why| why.to_string())?;
-                    ordered.append(&mut batch);
-                }
-                ordered
-            };
-            merge_exact_candidate_results(candidate_results)
-        } else {
-            let legacy_ids = indexed
-                .iter()
-                .map(|(_, (id, _, _))| id.as_str())
-                .collect::<Vec<_>>();
-            let ordinals =
-                resolve_legacy_ordinals(&filename, &legacy_ids, async_mode)?;
-            let mut ordinal_requests = Vec::new();
-            let mut output_indices = Vec::new();
-            for ((output_index, (_, start, end)), ordinal) in
-                indexed.into_iter().zip(ordinals)
-            {
-                let Some(ordinal) = ordinal else {
-                    continue;
-                };
-                output_indices.push(output_index);
-                ordinal_requests.push(OrdinalSequenceSliceRequest {
-                    ordinal,
-                    start,
-                    end,
-                });
-            }
-            let windows = Self::get_sequence_slices_by_ordinals_parallel(
-                &filename,
-                &ordinal_requests,
-                requested_threads,
-            )?;
-            output_indices.into_iter().zip(windows).collect()
-        };
-
-        let mut output = vec![None; requests.len()];
-        for (idx, seq) in all_results {
-            if seq.is_some() || output[idx].is_none() {
-                output[idx] = seq;
-            }
-        }
-
-        Ok(output)
+        legacy_id_reads::read_windows(&filename, requests, threads, async_mode)
     }
 
     /// Parallel grouped k-mer retrieval from a file on disk.
@@ -4837,195 +4611,12 @@ impl<'sfa> SfastaParser<'sfa>
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
-            let output = Self::get_sequence_by_ids_parallel(
-                path, &unique, threads, async_mode,
-            )?;
-            return Ok(scatter_cloned_results(&output, &scatter));
+        let filename = path.as_ref().to_string_lossy();
+        if let Some(mut session) = SfastaReadSession::try_open_pread(filename.as_ref())? {
+            return session.get_sequence_by_ids_parallel(ids, threads);
         }
-
-        let requested_threads =
-            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(ids.len())
-            };
-        let filename = path.as_ref().to_string_lossy().to_string();
-        if let Some(mut session) = SfastaReadSession::try_open_pread(&filename)?
-        {
-            return session
-                .get_sequence_by_ids_parallel(ids, requested_threads);
-        }
-
-        let queries = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (index, id.as_ref().to_string()))
-            .collect::<Vec<_>>();
-
-        let all_results = if requested_threads == 1 {
-            sfasta_id_worker_lookup(filename, queries, async_mode)?
-        } else {
-            if let Some(plan) =
-                record_group_id_chunks(&filename, &queries, requested_threads)?
-            {
-                let RecordGroupChunkPlan { store, chunks } = plan;
-                let chunks = chunks
-                    .into_iter()
-                    .filter(|chunk| !chunk.is_empty())
-                    .collect::<Vec<_>>();
-                let candidate_results = if chunks.is_empty() {
-                    Vec::new()
-                } else if chunks.len() == 1 {
-                    sfasta_record_group_candidate_worker(
-                        filename,
-                        store.fresh_worker(),
-                        chunks.into_iter().next().unwrap(),
-                    )?
-                } else {
-                    let mut handles = Vec::with_capacity(chunks.len());
-                    for chunk in chunks {
-                        let filename = filename.clone();
-                        let worker_store = store.fresh_worker();
-                        handles.push(std::thread::spawn(move || {
-                            sfasta_record_group_candidate_worker(
-                                filename,
-                                worker_store,
-                                chunk,
-                            )
-                        }));
-                    }
-
-                    let mut ordered = Vec::new();
-                    for handle in handles {
-                        let mut batch = handle
-                            .join()
-                            .map_err(|_| "faidx worker panicked".to_string())?
-                            .map_err(|why| why.to_string())?;
-                        ordered.append(&mut batch);
-                    }
-                    ordered
-                };
-                merge_exact_candidate_results(candidate_results)
-            } else {
-                let chunk_len = queries.len().div_ceil(requested_threads);
-                let chunks = queries
-                    .chunks(chunk_len.max(1))
-                    .map(|chunk| chunk.to_vec())
-                    .collect::<Vec<_>>();
-                let mut handles = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let filename = filename.clone();
-                    handles.push(std::thread::spawn(move || {
-                        sfasta_id_worker_lookup(filename, chunk, async_mode)
-                    }));
-                }
-
-                let mut ordered = Vec::new();
-                for handle in handles {
-                    let mut batch = handle
-                        .join()
-                        .map_err(|_| "faidx worker panicked".to_string())?
-                        .map_err(|why| why.to_string())?;
-                    ordered.append(&mut batch);
-                }
-
-                ordered
-            }
-        };
-
-        let mut output = vec![None; ids.len()];
-        for (idx, seq) in all_results {
-            if seq.is_some() || output[idx].is_none() {
-                output[idx] = seq;
-            }
-        }
-
-        Ok(output)
+        legacy_id_reads::read_records(&filename, ids, threads, async_mode)
     }
-}
-
-fn sfasta_id_worker_lookup(
-    filename: String,
-    ids: Vec<(usize, String)>,
-    async_mode: bool,
-) -> IndexedSequenceResult
-{
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
-        format!("Unable to duplicate file descriptor for {filename}: {why}")
-    })?);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-
-    let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-    let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
-
-    let sequences = if async_mode && sfasta.record_groups.is_none() {
-        let page_map = sfasta.id_index_pages().ok_or_else(|| {
-            "ID index pages unavailable for async mode".to_string()
-        })?;
-        let mut index_pages = HashMap::with_capacity(page_map.len());
-        page_map.into_iter().for_each(|(page_id, offset, len)| {
-            index_pages.insert(page_id, (offset, len));
-        });
-
-        let mut fetch_page = {
-            let file = file.try_clone().map_err(|why| {
-                format!("Unable to duplicate file descriptor for async lookup: {why}")
-            })?;
-            let file = Arc::new(Mutex::new(file));
-            let index_pages = index_pages;
-
-            move |page_id| {
-                let file = Arc::clone(&file);
-                let page = index_pages.get(&page_id).copied();
-                async move {
-                    let Some((byte_offset, byte_len)) = page else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Unknown index page",
-                        ));
-                    };
-
-                    let mut file = file
-                        .lock()
-                        .map_err(|_| io::Error::other("file lock poisoned"))?;
-                    let mut buffer = vec![0u8; byte_len];
-                    file.seek(SeekFrom::Start(byte_offset))?;
-                    file.read_exact(&mut buffer)?;
-                    Ok(buffer)
-                }
-            }
-        };
-
-        futures::executor::block_on(
-            sfasta.get_sequence_by_ids_async(&borrowed, &mut fetch_page),
-        )
-        .map_err(|why: &'static str| why.to_string())?
-    } else {
-        sfasta
-            .get_sequence_by_ids(&borrowed)
-            .map_err(|why| why.to_string())?
-    };
-
-    Ok(ids
-        .into_iter()
-        .zip(sequences)
-        .map(|((idx, _), sequence)| (idx, sequence))
-        .collect())
 }
 
 fn merge_exact_candidate_results<T>(
@@ -5140,106 +4731,6 @@ where
         .collect())
 }
 
-fn sfasta_record_group_candidate_worker(
-    filename: String,
-    store: RecordGroupStore,
-    queries: Vec<RecordGroupCandidateQuery>,
-) -> IndexedCandidateSequenceResult
-{
-    if queries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    record_group_candidate_worker(std::io::BufReader::new(file), store, queries)
-}
-
-fn sfasta_record_group_byte_candidate_worker(
-    filename: String,
-    store: RecordGroupStore,
-    queries: Vec<RecordGroupCandidateQuery>,
-) -> IndexedCandidateBytesResult
-{
-    if queries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    record_group_byte_candidate_worker(
-        std::io::BufReader::new(file),
-        store,
-        queries,
-    )
-}
-
-fn sfasta_record_group_slice_candidate_worker(
-    filename: String,
-    store: RecordGroupStore,
-    queries: Vec<RecordGroupSliceCandidateQuery>,
-) -> IndexedCandidateBytesResult
-{
-    if queries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    record_group_slice_candidate_worker(
-        std::io::BufReader::new(file),
-        store,
-        queries,
-    )
-}
-
-fn record_group_id_chunks(
-    filename: &str,
-    queries: &[(usize, String)],
-    threads: usize,
-) -> Result<Option<RecordGroupChunkPlan>, String>
-{
-    let file = std::fs::File::open(filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-    let mut sfasta =
-        SfastaParser::open_from_buffer(std::io::BufReader::new(file))?;
-    let Some(mut store) = sfasta.record_groups.take() else {
-        return Ok(None);
-    };
-    let chunks = {
-        let mut buf = sfasta.buf.as_ref().unwrap().write().unwrap();
-        let ids = queries.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>();
-        plan_record_group_id_chunks(&mut store, &mut *buf, &ids, threads)?
-
-    };
-
-    Ok(Some(RecordGroupChunkPlan { store, chunks }))
-}
-
 fn plan_record_group_id_chunks<R>(
     store: &mut RecordGroupStore,
     input: &mut R,
@@ -5287,89 +4778,6 @@ where
     }
 
     Ok(chunks)
-}
-
-fn sfasta_id_worker_lookup_bytes(
-    filename: String,
-    ids: Vec<(usize, String)>,
-    async_mode: bool,
-) -> IndexedBytesResult
-{
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
-        format!("Unable to duplicate file descriptor for {filename}: {why}")
-    })?);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-
-    let strings = ids.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-    let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
-
-    let sequences = if async_mode && sfasta.record_groups.is_none() {
-        let page_map = sfasta.id_index_pages().ok_or_else(|| {
-            "ID index pages unavailable for async mode".to_string()
-        })?;
-        let mut index_pages = HashMap::with_capacity(page_map.len());
-        page_map.into_iter().for_each(|(page_id, offset, len)| {
-            index_pages.insert(page_id, (offset, len));
-        });
-
-        let mut fetch_page = {
-            let file = file.try_clone().map_err(|why| {
-                format!("Unable to duplicate file descriptor for async lookup: {why}")
-            })?;
-            let file = Arc::new(Mutex::new(file));
-            let index_pages = index_pages;
-
-            move |page_id| {
-                let file = Arc::clone(&file);
-                let page = index_pages.get(&page_id).copied();
-                async move {
-                    let Some((byte_offset, byte_len)) = page else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Unknown index page",
-                        ));
-                    };
-
-                    let mut file = file
-                        .lock()
-                        .map_err(|_| io::Error::other("file lock poisoned"))?;
-                    let mut buffer = vec![0u8; byte_len];
-                    file.seek(SeekFrom::Start(byte_offset))?;
-                    file.read_exact(&mut buffer)?;
-                    Ok(buffer)
-                }
-            }
-        };
-
-        futures::executor::block_on(
-            sfasta.get_sequence_bytes_by_ids_async(&borrowed, &mut fetch_page),
-        )
-        .map_err(|why: &'static str| why.to_string())?
-    } else {
-        sfasta
-            .get_sequence_bytes_by_ids(&borrowed)
-            .map_err(|why| why.to_string())?
-    };
-
-    Ok(ids
-        .into_iter()
-        .zip(sequences)
-        .map(|((idx, _), sequence)| (idx, sequence))
-        .collect())
 }
 
 fn sfasta_ordinal_slice_worker(
@@ -5625,227 +5033,6 @@ fn rebalance_record_group_slice_chunks(
 
     output.retain(|chunk| !chunk.is_empty());
     output
-}
-
-fn resolve_legacy_ordinals(
-    filename: &str,
-    ids: &[&str],
-    async_mode: bool,
-) -> Result<Vec<Option<u32>>, String>
-{
-    let mut unique_ids = Vec::<&str>::new();
-    let mut unique_by_id = HashMap::<&str, usize>::new();
-    let mut request_mappings = Vec::with_capacity(ids.len());
-    for &id in ids {
-        let unique_index = if let Some(&unique_index) = unique_by_id.get(id) {
-            unique_index
-        } else {
-            let unique_index = unique_ids.len();
-            unique_ids.push(id);
-            unique_by_id.insert(id, unique_index);
-            unique_index
-        };
-        request_mappings.push(unique_index);
-    }
-
-    let file = std::fs::File::open(filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        filename,
-    );
-
-    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
-        format!("Unable to duplicate file descriptor for {filename}: {why}")
-    })?);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-    if sfasta.record_groups.is_some() {
-        return Err(
-            "legacy ID coordinator opened a record-group file".to_string()
-        );
-    }
-    let unique_ordinals = if async_mode {
-        let page_map = sfasta.id_index_pages().ok_or_else(|| {
-            "ID index pages unavailable for async mode".to_string()
-        })?;
-        let mut index_pages = HashMap::with_capacity(page_map.len());
-        page_map.into_iter().for_each(|(page_id, offset, len)| {
-            index_pages.insert(page_id, (offset, len));
-        });
-
-        let mut fetch_page = {
-            let file = file.try_clone().map_err(|why| {
-                format!(
-                    "Unable to duplicate file descriptor for async lookup: {why}"
-                )
-            })?;
-            let file = Arc::new(Mutex::new(file));
-
-            move |page_id| {
-                let file = Arc::clone(&file);
-                let page = index_pages.get(&page_id).copied();
-                async move {
-                    let Some((byte_offset, byte_len)) = page else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Unknown index page",
-                        ));
-                    };
-                    let mut file = file
-                        .lock()
-                        .map_err(|_| io::Error::other("file lock poisoned"))?;
-                    let mut buffer = vec![0u8; byte_len];
-                    file.seek(SeekFrom::Start(byte_offset))?;
-                    file.read_exact(&mut buffer)?;
-                    Ok(buffer)
-                }
-            }
-        };
-        futures::executor::block_on(
-            sfasta.lookup_ordinals_async(&unique_ids, &mut fetch_page),
-        )
-        .map_err(|why| why.to_string())?
-    } else {
-        sfasta
-            .lookup_ordinals(&unique_ids)
-            .map_err(|why| why.to_string())?
-    };
-
-    Ok(request_mappings
-        .into_iter()
-        .map(|unique_index| unique_ordinals[unique_index])
-        .collect())
-}
-
-fn sfasta_id_slice_worker(
-    filename: String,
-    requests: Vec<(usize, (String, u32, u32))>,
-    async_mode: bool,
-) -> IndexedBytesResult
-{
-    if requests.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let file = std::fs::File::open(&filename)
-        .map_err(|why| format!("Unable to open file {filename}: {why}"))?;
-
-    #[cfg(unix)]
-    advise_file(
-        &file,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM,
-        &filename,
-    );
-
-    let in_buf = std::io::BufReader::new(file.try_clone().map_err(|why| {
-        format!("Unable to duplicate file descriptor for {filename}: {why}")
-    })?);
-    let mut sfasta = SfastaParser::open_from_buffer(in_buf)?;
-
-    if sfasta.record_groups.is_some() {
-        let slice_requests = requests
-            .iter()
-            .map(|(_, (id, start, end))| SequenceSliceRequest {
-                id: id.as_str(),
-                start: *start,
-                end: *end,
-            })
-            .collect::<Vec<_>>();
-        let sequences = sfasta
-            .get_sequence_slices_by_ids(&slice_requests)
-            .map_err(|why| why.to_string())?;
-        return Ok(requests
-            .into_iter()
-            .zip(sequences)
-            .map(|((idx, _), sequence)| (idx, sequence))
-            .collect());
-    }
-
-    let ids = requests
-        .iter()
-        .map(|(_, (id, _, _))| id.clone())
-        .collect::<Vec<_>>();
-    let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
-
-    let ordinals = if async_mode {
-        let page_map = sfasta.id_index_pages().ok_or_else(|| {
-            "ID index pages unavailable for async mode".to_string()
-        })?;
-        let mut index_pages = HashMap::with_capacity(page_map.len());
-        page_map.into_iter().for_each(|(page_id, offset, len)| {
-            index_pages.insert(page_id, (offset, len));
-        });
-
-        let mut fetch_page = {
-            let file = file.try_clone().map_err(|why| {
-                format!("Unable to duplicate file descriptor for async lookup: {why}")
-            })?;
-            let file = Arc::new(Mutex::new(file));
-            let index_pages = index_pages;
-
-            move |page_id| {
-                let file = Arc::clone(&file);
-                let page = index_pages.get(&page_id).copied();
-                async move {
-                    let Some((byte_offset, byte_len)) = page else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Unknown index page",
-                        ));
-                    };
-
-                    let mut file = file
-                        .lock()
-                        .map_err(|_| io::Error::other("file lock poisoned"))?;
-                    let mut buffer = vec![0u8; byte_len];
-                    file.seek(SeekFrom::Start(byte_offset))?;
-                    file.read_exact(&mut buffer)?;
-                    Ok(buffer)
-                }
-            }
-        };
-
-        futures::executor::block_on(
-            sfasta.lookup_ordinals_async(&borrowed, &mut fetch_page),
-        )
-        .map_err(|why| why.to_string())?
-    } else {
-        sfasta
-            .lookup_ordinals(&borrowed)
-            .map_err(|why| why.to_string())?
-    };
-
-    let mut slice_requests = Vec::new();
-    let mut mappings = Vec::new();
-    for (query_idx, ((_, (_, start, end)), maybe_ordinal)) in
-        requests.iter().zip(ordinals).enumerate()
-    {
-        let Some(ordinal) = maybe_ordinal else {
-            continue;
-        };
-        mappings.push(query_idx);
-        slice_requests.push(OrdinalSequenceSliceRequest {
-            ordinal,
-            start: *start,
-            end: *end,
-        });
-    }
-    let windows = sfasta
-        .get_sequence_slices_by_ordinals(&slice_requests)
-        .map_err(|why| why.to_string())?;
-    let mut sequences = vec![None; requests.len()];
-    for (query_idx, window) in mappings.into_iter().zip(windows) {
-        sequences[query_idx] = window;
-    }
-
-    Ok(requests
-        .into_iter()
-        .zip(sequences)
-        .map(|((idx, _), sequence)| (idx, sequence))
-        .collect())
 }
 
 /// Iteration mode for [`Sequences`].
@@ -6106,7 +5293,7 @@ mod tests
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    fn persist_temp_sfasta(bytes: &[u8], prefix: &str) -> PathBuf
+    pub(super) fn persist_temp_sfasta(bytes: &[u8], prefix: &str) -> PathBuf
     {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7600,20 +6787,21 @@ mod tests
         queries.extend(ids[..8].iter().cloned());
         assert!(queries.len() >= PARALLEL_ID_MIN_BATCH);
 
-        let plan = record_group_id_chunks(
-            &path.to_string_lossy(),
-            &queries.iter().cloned().enumerate().collect::<Vec<_>>(),
+        let mut session = SfastaReadSession::open_pread(&path).unwrap();
+        assert!(session.fresh_worker_shares_metadata());
+        let borrowed = queries.iter().map(String::as_str).collect::<Vec<_>>();
+        let chunks = plan_record_group_id_chunks(
+            &mut session.coordinator,
+            &mut session.coordinator_reader,
+            &borrowed,
             4,
         )
-        .expect("plan record-group parallel work")
-        .expect("record-group plan");
-        let worker = plan.store.fresh_worker();
-        assert!(plan.store.shares_static_metadata_with(&worker));
+        .expect("plan record-group parallel work");
+        assert!(chunks.iter().any(|chunk| !chunk.is_empty()));
 
         let mut sync =
             SfastaParser::open_from_buffer(Cursor::new(encoded.clone()))
                 .expect("open synchronous fixture");
-        let borrowed = queries.iter().map(String::as_str).collect::<Vec<_>>();
         let expected = sync
             .get_sequence_bytes_by_ids(&borrowed)
             .expect("synchronous ID bytes");

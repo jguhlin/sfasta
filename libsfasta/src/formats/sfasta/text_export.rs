@@ -320,12 +320,26 @@ mod tests
     };
     use std::io::Cursor;
 
+    use super::super::{
+        CompressionProfileKind, Directory, DirectoryOnDisk, IdIndex, Metadata,
+        Parameters, SFASTA_FORMAT_VERSION, SfastaParser,
+        write_directory_on_disk, write_metadata, write_parameters,
+        write_profile_id, write_profile_table,
+    };
+
     fn legacy_reads() -> Sfasta<'static>
+    {
+        SfastaParser::open_from_buffer(legacy_archive(5)).unwrap()
+    }
+
+    fn legacy_archive(count: u32) -> Cursor<Vec<u8>>
     {
         // One raw block reused for sequence, scores, headers, and masking.
         // The dense mask restores lowercase at the first and last bases.
         let payload = b"ACGTN!#%')Description\x00\x01\x00\x00\x00\x01";
-        let mut input = Cursor::new(Vec::new());
+        let mut input = Cursor::new(vec![0; 512]);
+        input.set_position(512);
+        let first_block = input.position();
         input
             .write_all(&(payload.len() as u32).to_le_bytes())
             .unwrap();
@@ -336,7 +350,7 @@ mod tests
             .unwrap();
         input.write_all(payload).unwrap();
         let mut offsets = PagedArrayBuilder::<OffsetOnly>::new(2);
-        offsets.push(OffsetOnly::new(0));
+        offsets.push(OffsetOnly::new(first_block));
         offsets.push(OffsetOnly::new(second_block));
         let offsets_pos = offsets.write_to_disk(&mut input).unwrap();
         let block_header = input.position();
@@ -351,7 +365,10 @@ mod tests
         let mut seqlocs =
             SeqLocsStoreBuilder::new().with_page_target_records(2);
         let mut ids = OrdinalIdStoreBuilder::new().with_page_target_records(3);
-        for id in ["READ0", "READ1", "READ2", "READ3", "READ4"] {
+        let mut indexed = Vec::new();
+        for ordinal in 0..count {
+            let id = format!("READ{ordinal}");
+            indexed.push((id.as_bytes().to_vec(), ordinal));
             let mut loc = SeqLoc::new();
             loc.add_locs(
                 &[],
@@ -367,23 +384,38 @@ mod tests
         }
         let seqloc_pos = seqlocs.write_to_buffer(&mut input).unwrap();
         let id_pos = ids.write_to_buffer(&mut input).unwrap();
-        let mut store = Sfasta::default().conversion().block_size(1);
-        store.seqlocs =
-            Some(SeqLocsStore::from_existing(seqloc_pos, &mut input).unwrap());
-        store.ids =
-            Some(OrdinalIdStore::from_buffer(id_pos, &mut input).unwrap());
-        store.sequenceblocks = Some(
-            BytesBlockStore::from_buffer(&mut input, block_header).unwrap(),
-        );
-        store.scoresblocks = Some(
-            BytesBlockStore::from_buffer(&mut input, block_header).unwrap(),
-        );
-        store.headers = Some(
-            StringBlockStore::from_buffer(&mut input, block_header).unwrap(),
-        );
-        store.masking =
-            Some(Masking::from_buffer(&mut input, block_header).unwrap());
-        store.with_buffer(input)
+        let index = IdIndex::from_records(indexed);
+        let index_pos = index.write_to_buffer(&mut input).unwrap();
+        input.set_position(0);
+        input.write_all(b"sfasta").unwrap();
+        input
+            .write_all(&SFASTA_FORMAT_VERSION.to_le_bytes())
+            .unwrap();
+        write_profile_id(&mut input, CompressionProfileKind::Default).unwrap();
+        write_directory_on_disk(
+            &mut input,
+            &DirectoryOnDisk {
+                index_loc: index_pos,
+                ids_loc: id_pos,
+                seqlocs_loc: seqloc_pos,
+                sequences_loc: block_header,
+                scores_loc: block_header,
+                headers_loc: block_header,
+                masking_loc: block_header,
+                ..Directory::default().into()
+            },
+        )
+        .unwrap();
+        let parameters = Parameters {
+            block_size: 1,
+            ..Parameters::default()
+        };
+        write_parameters(&mut input, &parameters).unwrap();
+        write_metadata(&mut input, &Metadata::default()).unwrap();
+        write_profile_table(&mut input, &[]).unwrap();
+        assert!(input.position() <= first_block);
+        input.set_position(0);
+        input
     }
 
     #[test]
@@ -480,5 +512,77 @@ mod tests
         )
         .unwrap();
         assert_eq!(bytes, b"TNACG");
+    }
+
+    #[test]
+    fn path_id_lookup_reads_a_legacy_archive_in_sync_and_async_modes()
+    {
+        let path = super::super::tests::persist_temp_sfasta(
+            &legacy_archive(72).into_inner(),
+            "sfasta-legacy-parallel",
+        );
+        let ids = (0..72)
+            .rev()
+            .map(|ordinal| format!("READ{ordinal}"))
+            .chain([String::from("missing"), String::from("READ4")])
+            .collect::<Vec<_>>();
+        let requests = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let start = (index % 3) as u32;
+                super::super::SequenceSliceRequest {
+                    id,
+                    start,
+                    end: start + 2,
+                }
+            })
+            .collect::<Vec<_>>();
+        for async_mode in [false, true] {
+            for threads in [1, 4] {
+                let records = SfastaParser::get_sequence_by_ids_parallel(
+                    &path, &ids, threads, async_mode,
+                )
+                .unwrap();
+                let bytes = SfastaParser::get_sequence_bytes_by_ids_parallel(
+                    &path, &ids, threads, async_mode,
+                )
+                .unwrap();
+                let windows =
+                    SfastaParser::get_sequence_slices_by_ids_parallel(
+                        &path, &requests, threads, async_mode,
+                    )
+                    .unwrap();
+                assert_eq!(records.len(), ids.len());
+                assert_eq!(bytes.len(), ids.len());
+                assert_eq!(windows.len(), ids.len());
+                for (index, id) in ids.iter().enumerate() {
+                    if id == "missing" {
+                        assert!(records[index].is_none());
+                        assert!(bytes[index].is_none());
+                        assert!(windows[index].is_none());
+                        continue;
+                    }
+                    let record = records[index].as_ref().unwrap();
+                    assert_eq!(record.id.as_deref(), Some(id.as_bytes()));
+                    assert_eq!(
+                        record.header.as_deref(),
+                        Some(&b"Description"[..])
+                    );
+                    assert_eq!(record.scores, None);
+                    assert_eq!(record.sequence.as_deref(), Some(&b"aCGTn"[..]));
+                    assert_eq!(bytes[index].as_deref(), Some(&b"aCGTn"[..]));
+                    let request = &requests[index];
+                    assert_eq!(
+                        windows[index].as_deref(),
+                        Some(
+                            &b"aCGTn"
+                                [request.start as usize..request.end as usize]
+                        )
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
