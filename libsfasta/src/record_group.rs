@@ -1140,187 +1140,250 @@ pub struct RecordGroupStatic
     persisted_accounting: Option<RecordGroupSizeAccounting>,
 }
 
+fn invalid_accounting(message: &str) -> io::Error
+{
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 impl RecordGroupStatic
 {
     fn validate_persisted_accounting(&self) -> io::Result<()>
     {
-        let Some(accounting) = self.persisted_accounting else {
+        let Some(stored) = self.persisted_accounting else {
             return Ok(());
         };
-        let expect = |description: &str, actual: u64, expected: u64| {
-            if actual == expected {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "record-group accounting {description} mismatch: stored {actual}, expected {expected}"
-                    ),
-                ))
-            }
-        };
+        let expected = self.directory_accounting()?;
+        validate_directory_accounting(&stored, &expected)?;
+        self.validate_group_accounting(&stored)?;
+        expect_bytes("total", stored.accounted_bytes, self.total_bytes)?;
+        expect_bytes("residual", stored.residual_bytes, 0)
+    }
 
-        expect(
-            "section header",
-            accounting.section_header_bytes,
-            self.section_header_bytes,
-        )?;
-        expect(
-            "dictionary",
-            accounting.dictionary_bytes,
-            self.dictionary_bytes,
-        )?;
-        expect(
+    fn validate_group_accounting(
+        &self,
+        stored: &RecordGroupSizeAccounting,
+    ) -> io::Result<()>
+    {
+        let group_header_bytes = (self.groups.len() as u64)
+            .checked_mul(GROUP_HEADER_BYTES)
+            .ok_or_else(|| {
+                invalid_accounting("record-group header accounting overflow")
+            })?;
+        let mut payload_bytes = 0u64;
+        let mut chunk_count = 0u64;
+        for group in &self.groups {
+            payload_bytes =
+                payload_bytes.checked_add(group.payload_len).ok_or_else(
+                    || invalid_accounting("record-group payload accounting overflow"),
+                )?;
+            chunk_count = chunk_count
+                .checked_add(u64::from(group.sequence_chunk_count))
+                .ok_or_else(|| {
+                    invalid_accounting("sequence chunk-table accounting overflow")
+                })?;
+        }
+        let chunk_bytes =
+            chunk_count.checked_mul(CHUNK_TABLE_ROW_BYTES).ok_or_else(
+                || invalid_accounting("sequence chunk-table accounting overflow"),
+            )?;
+
+        expect_bytes(
             "group headers",
-            accounting.group_header_bytes,
-            (self.groups.len() as u64)
-                .checked_mul(GROUP_HEADER_BYTES)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group header accounting overflow",
-                    )
-                })?,
+            stored.group_header_bytes,
+            group_header_bytes,
         )?;
-        let group_payload_bytes =
-            self.groups.iter().try_fold(0u64, |total, group| {
-                total.checked_add(group.payload_len).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group payload accounting overflow",
-                    )
-                })
-            })?;
-        expect(
+        expect_bytes(
             "group payload",
-            accounting.group_payload_bytes()?,
-            group_payload_bytes,
+            stored.group_payload_bytes()?,
+            payload_bytes,
         )?;
-        let sequence_chunk_metadata_bytes =
-            self.groups.iter().try_fold(0u64, |total, group| {
-                u64::from(group.sequence_chunk_count)
-                    .checked_mul(CHUNK_TABLE_ROW_BYTES)
-                    .and_then(|bytes| total.checked_add(bytes))
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "sequence chunk-table accounting overflow",
-                        )
-                    })
-            })?;
-        expect(
+        expect_bytes(
             "sequence chunk tables",
-            accounting.sequence_chunk_metadata_bytes,
-            sequence_chunk_metadata_bytes,
-        )?;
-        expect(
-            "group table",
-            accounting.group_table_bytes,
-            (self.groups.len() as u64)
-                .checked_mul(GROUP_TABLE_ROW_BYTES)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group table accounting overflow",
-                    )
-                })?,
-        )?;
-        expect(
-            "hash header",
-            accounting.hash_header_bytes,
-            if self.hash_index_present {
+            stored.sequence_chunk_metadata_bytes,
+            chunk_bytes,
+        )
+    }
+
+    fn directory_accounting(
+        &self,
+    ) -> io::Result<RecordGroupSizeAccounting>
+    {
+        let group_table_bytes = u64::try_from(self.groups.len())
+            .ok()
+            .and_then(|count| count.checked_mul(GROUP_TABLE_ROW_BYTES))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record-group table size overflow",
+                )
+            })?;
+        let hash_bucket_bytes = u64::try_from(self.hash_bucket_count)
+            .ok()
+            .and_then(|count| count.checked_mul(HASH_BUCKET_ROW_BYTES))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record-group hash bucket size overflow",
+                )
+            })?;
+        let hash_entry_bytes = u64::try_from(self.hash_entry_count)
+            .ok()
+            .and_then(|count| count.checked_mul(self.hash_entry_row_bytes))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record-group hash entry size overflow",
+                )
+            })?;
+        let mut accounting = RecordGroupSizeAccounting {
+            section_header_bytes: self.section_header_bytes,
+            dictionary_bytes: self.dictionary_bytes,
+            group_table_bytes,
+            hash_header_bytes: if self.hash_index_present {
                 HASH_HEADER_BYTES
             } else {
                 0
             },
-        )?;
-        expect(
-            "hash buckets",
-            accounting.hash_bucket_bytes,
-            (self.hash_bucket_count as u64)
-                .checked_mul(HASH_BUCKET_ROW_BYTES)
+            hash_bucket_bytes,
+            hash_entry_bytes,
+            accounting_footer_bytes: self
+                .persisted_accounting
+                .map_or(0, |_| RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES as u64),
+            ..RecordGroupSizeAccounting::default()
+        };
+        if let Some(index) = &self.ordinal_lengths {
+            accounting.length_index_payload_bytes = index.payload_bytes();
+            accounting.length_index_directory_bytes = index.directory_bytes();
+            accounting.length_index_footer_bytes =
+                ORDINAL_LENGTH_FOOTER_BYTES as u64;
+            accounting.length_index_logical_bytes = self
+                .record_count
+                .checked_mul(size_of::<u32>() as u64)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "record-group hash bucket accounting overflow",
+                        "ordinal-length logical size overflow",
                     )
-                })?,
-        )?;
-        expect(
-            "hash entries",
-            accounting.hash_entry_bytes,
-            (self.hash_entry_count as u64)
-                .checked_mul(self.hash_entry_row_bytes)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group hash entry accounting overflow",
-                    )
-                })?,
-        )?;
-
-        let (
-            length_payload,
-            length_directory,
-            length_footer,
-            length_logical,
-            length_fixed,
-            length_packed,
-        ) = self
-            .ordinal_lengths
-            .as_ref()
-            .map_or((0, 0, 0, 0, 0, 0), |index| {
-                (
-                    index.payload_bytes(),
-                    index.directory_bytes(),
-                    ORDINAL_LENGTH_FOOTER_BYTES as u64,
-                    self.record_count.saturating_mul(size_of::<u32>() as u64),
-                    index.fixed_page_count() as u64,
-                    index.packed_page_count() as u64,
-                )
-            });
-        for (description, actual, expected) in [
-            (
-                "ordinal-length payload",
+                })?;
+            accounting.length_index_fixed_pages =
+                index.fixed_page_count() as u64;
+            accounting.length_index_packed_pages =
+                index.packed_page_count() as u64;
+            let accounted_index_bytes = checked_sum_bytes(&[
                 accounting.length_index_payload_bytes,
-                length_payload,
-            ),
-            (
-                "ordinal-length directory",
                 accounting.length_index_directory_bytes,
-                length_directory,
-            ),
-            (
-                "ordinal-length footer",
                 accounting.length_index_footer_bytes,
-                length_footer,
-            ),
-            (
-                "ordinal-length logical bytes",
-                accounting.length_index_logical_bytes,
-                length_logical,
-            ),
-            (
-                "ordinal-length fixed pages",
-                accounting.length_index_fixed_pages,
-                length_fixed,
-            ),
-            (
-                "ordinal-length packed pages",
-                accounting.length_index_packed_pages,
-                length_packed,
-            ),
-        ] {
-            expect(description, actual, expected)?;
+            ])?;
+            if accounted_index_bytes != index.total_bytes()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ordinal-length index accounting does not reconcile",
+                ));
+            }
         }
-        expect(
-            "summary footer",
-            accounting.accounting_footer_bytes,
-            RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES as u64,
-        )?;
-        expect("total", accounting.accounted_bytes, self.total_bytes)?;
-        expect("residual", accounting.residual_bytes, 0)
+
+        Ok(accounting)
     }
+}
+
+fn expect_bytes(description: &str, stored: u64, expected: u64)
+-> io::Result<()>
+{
+    if stored != expected {
+        return Err(invalid_accounting(&format!(
+            "record-group accounting {description} mismatch: stored {stored}, expected {expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_directory_accounting(
+    stored: &RecordGroupSizeAccounting,
+    expected: &RecordGroupSizeAccounting,
+) -> io::Result<()>
+{
+    for (description, stored, expected) in [
+        (
+            "section header",
+            stored.section_header_bytes,
+            expected.section_header_bytes,
+        ),
+        (
+            "dictionary",
+            stored.dictionary_bytes,
+            expected.dictionary_bytes,
+        ),
+        (
+            "group table",
+            stored.group_table_bytes,
+            expected.group_table_bytes,
+        ),
+        (
+            "hash header",
+            stored.hash_header_bytes,
+            expected.hash_header_bytes,
+        ),
+        (
+            "hash buckets",
+            stored.hash_bucket_bytes,
+            expected.hash_bucket_bytes,
+        ),
+        (
+            "hash entries",
+            stored.hash_entry_bytes,
+            expected.hash_entry_bytes,
+        ),
+        (
+            "summary footer",
+            stored.accounting_footer_bytes,
+            expected.accounting_footer_bytes,
+        ),
+    ] {
+        expect_bytes(description, stored, expected)?;
+    }
+    validate_length_accounting(stored, expected)
+}
+
+fn validate_length_accounting(
+    stored: &RecordGroupSizeAccounting,
+    expected: &RecordGroupSizeAccounting,
+) -> io::Result<()>
+{
+    for (description, stored, expected) in [
+        (
+            "ordinal-length payload",
+            stored.length_index_payload_bytes,
+            expected.length_index_payload_bytes,
+        ),
+        (
+            "ordinal-length directory",
+            stored.length_index_directory_bytes,
+            expected.length_index_directory_bytes,
+        ),
+        (
+            "ordinal-length footer",
+            stored.length_index_footer_bytes,
+            expected.length_index_footer_bytes,
+        ),
+        (
+            "ordinal-length logical bytes",
+            stored.length_index_logical_bytes,
+            expected.length_index_logical_bytes,
+        ),
+        (
+            "ordinal-length fixed pages",
+            stored.length_index_fixed_pages,
+            expected.length_index_fixed_pages,
+        ),
+        (
+            "ordinal-length packed pages",
+            stored.length_index_packed_pages,
+            expected.length_index_packed_pages,
+        ),
+    ] {
+        expect_bytes(description, stored, expected)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1881,7 +1944,7 @@ impl RecordGroupStore
     where
         R: Read + Seek,
     {
-        let mut accounting = self.directory_accounting()?;
+        let mut accounting = self.shared.directory_accounting()?;
         for group in &self.groups {
             accounting.add_group(&account_group_payload(input, group)?)?;
         }
@@ -1903,84 +1966,6 @@ impl RecordGroupStore
                 "exact record-group accounting does not match the persisted summary",
             ));
         }
-        Ok(accounting)
-    }
-
-    fn directory_accounting(&self) -> io::Result<RecordGroupSizeAccounting> {
-        let group_table_bytes = u64::try_from(self.groups.len())
-            .ok()
-            .and_then(|count| count.checked_mul(GROUP_TABLE_ROW_BYTES))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group table size overflow",
-                )
-            })?;
-        let hash_bucket_bytes = u64::try_from(self.hash_bucket_count)
-            .ok()
-            .and_then(|count| count.checked_mul(HASH_BUCKET_ROW_BYTES))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash bucket size overflow",
-                )
-            })?;
-        let hash_entry_bytes = u64::try_from(self.hash_entry_count)
-            .ok()
-            .and_then(|count| count.checked_mul(self.hash_entry_row_bytes))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash entry size overflow",
-                )
-            })?;
-        let mut accounting = RecordGroupSizeAccounting {
-            section_header_bytes: self.section_header_bytes,
-            dictionary_bytes: self.dictionary_bytes,
-            group_table_bytes,
-            hash_header_bytes: if self.hash_index_present {
-                HASH_HEADER_BYTES
-            } else {
-                0
-            },
-            hash_bucket_bytes,
-            hash_entry_bytes,
-            accounting_footer_bytes: self
-                .persisted_accounting
-                .map_or(0, |_| RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES as u64),
-            ..RecordGroupSizeAccounting::default()
-        };
-        if let Some(index) = &self.shared.ordinal_lengths {
-            accounting.length_index_payload_bytes = index.payload_bytes();
-            accounting.length_index_directory_bytes = index.directory_bytes();
-            accounting.length_index_footer_bytes =
-                ORDINAL_LENGTH_FOOTER_BYTES as u64;
-            accounting.length_index_logical_bytes = self
-                .record_count
-                .checked_mul(size_of::<u32>() as u64)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ordinal-length logical size overflow",
-                    )
-                })?;
-            accounting.length_index_fixed_pages =
-                index.fixed_page_count() as u64;
-            accounting.length_index_packed_pages =
-                index.packed_page_count() as u64;
-            let accounted_index_bytes = checked_sum_bytes(&[
-                accounting.length_index_payload_bytes,
-                accounting.length_index_directory_bytes,
-                accounting.length_index_footer_bytes,
-            ])?;
-            if accounted_index_bytes != index.total_bytes()? {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ordinal-length index accounting does not reconcile",
-                ));
-            }
-        }
-
         Ok(accounting)
     }
 
@@ -5595,6 +5580,47 @@ mod tests
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn rehashed_accounting_mismatches_are_rejected_at_the_expected_stage()
+    {
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None);
+        writer
+            .push(
+                &mut output,
+                RecordGroupRecord {
+                    id: b"id".to_vec(),
+                    sequence: b"ACGTACGT".to_vec(),
+                    ..RecordGroupRecord::default()
+                },
+            )
+            .unwrap();
+        let offset = writer.finish(&mut output).unwrap();
+        let summary_offset = offset - RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES as u64;
+        let accounting =
+            accounting_summary::read_accounting_summary(&mut output, summary_offset)
+                .unwrap();
+
+        let mut wrong_chunks = accounting;
+        wrong_chunks.sequence_payload_bytes -= 1;
+        wrong_chunks.sequence_chunk_metadata_bytes += 1;
+        output.set_position(summary_offset);
+        accounting_summary::write_accounting_summary(&mut output, wrong_chunks).unwrap();
+        let error = RecordGroupStore::from_reader(&mut output, offset).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("sequence chunk tables"));
+
+        let mut wrong_lanes = accounting;
+        wrong_lanes.ids_bytes -= 1;
+        wrong_lanes.headers_bytes += 1;
+        output.set_position(summary_offset);
+        accounting_summary::write_accounting_summary(&mut output, wrong_lanes).unwrap();
+        let store = RecordGroupStore::from_reader(&mut output, offset).unwrap();
+        let error = store.size_accounting(&mut output).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("does not match the persisted summary"));
     }
 
     #[test]
