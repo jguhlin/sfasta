@@ -952,6 +952,121 @@ pub fn inspect_sfasta_file_exact<P: AsRef<std::path::Path>>(
     inspect_sfasta_file_with_mode(path.as_ref(), true)
 }
 
+fn read_open_preamble(input: &mut impl Read) -> Result<u64, String> {
+    let mut magic = [0; 6];
+    input
+        .read_exact(&mut magic)
+        .map_err(|error| format!("Invalid file. {error}"))?;
+    if &magic != b"sfasta" {
+        return Err(
+            "Invalid SFASTA Format. File is missing sfasta magic bytes."
+                .to_string(),
+        );
+    }
+    let version = read_u64_le(input)
+        .map_err(|error| format!("Error reading SFASTA version: {error}"))?;
+    if version != SFASTA_FORMAT_VERSION {
+        return Err(format!(
+            "Invalid SFASTA Format. File is version {version} but this library only supports version {SFASTA_FORMAT_VERSION}"
+        ));
+    }
+    Ok(version)
+}
+
+fn load_legacy_stores<R: Read + Seek + Send + Sync + BufRead>(
+    sfasta: &mut Sfasta<'_>,
+    input: &mut R,
+    profile: &CompressionProfile,
+) -> Result<(), String> {
+    let directory = &sfasta.directory;
+    sfasta.index = directory
+        .index_loc
+        .map(|offset| {
+            IdIndex::from_buffer(input, offset.get()).map_err(|error| {
+                format!("Error reading SFASTA id index: {error}")
+            })
+        })
+        .transpose()?;
+
+    let offset = directory
+        .seqlocs_loc
+        .ok_or("Invalid SFASTA directory: missing SeqLocs section")?;
+    sfasta.seqlocs =
+        Some(SeqLocsStore::from_existing(offset.get(), input).map_err(
+            |error| format!("Error reading SFASTA seqlocs: {error}"),
+        )?);
+
+    let offset = directory
+        .sequences_loc
+        .ok_or("Invalid SFASTA directory: missing sequence blocks section")?;
+    sfasta.sequenceblocks = Some(load_legacy_blocks(
+        input,
+        offset.get(),
+        &profile.data.sequence,
+        "sequence",
+    )?);
+    sfasta.scoresblocks = directory
+        .scores_loc
+        .map(|offset| {
+            load_legacy_blocks(
+                input,
+                offset.get(),
+                &profile.data.quality,
+                "score",
+            )
+        })
+        .transpose()?;
+
+    sfasta.headers = directory
+        .headers_loc
+        .map(|offset| {
+            StringBlockStore::from_buffer_with_compression_config(
+                input,
+                offset.get(),
+                Some(&profile.data.headers),
+            )
+            .map_err(|error| {
+                format!(
+                    "Error reading SFASTA headers - StringBlockStore: {error}"
+                )
+            })
+        })
+        .transpose()?;
+    sfasta.ids = directory
+        .ids_loc
+        .map(|offset| {
+            OrdinalIdStore::from_buffer(offset.get(), input)
+                .map_err(|error| format!("Error reading SFASTA ids: {error}"))
+        })
+        .transpose()?;
+    sfasta.masking = directory
+        .masking_loc
+        .map(|offset| {
+            Masking::from_buffer_with_compression_config(
+                input,
+                offset.get(),
+                Some(&profile.data.masking),
+            )
+            .map_err(|error| format!("Error reading SFASTA masking: {error}"))
+        })
+        .transpose()?;
+    Ok(())
+}
+
+fn load_legacy_blocks<R: Read + Seek + Send + Sync + BufRead>(
+    input: &mut R,
+    offset: u64,
+    config: &CompressionConfig,
+    lane: &str,
+) -> Result<BytesBlockStore, String> {
+    BytesBlockStore::from_buffer_with_compression_config(
+        input,
+        offset,
+        Some(config),
+    )
+    .map_err(|error| format!("Error reading SFASTA {lane} blocks: {error}"))
+}
+
 fn inspect_sfasta_file_with_mode(
     path: &std::path::Path,
     exact_record_groups: bool,
@@ -1043,114 +1158,23 @@ fn inspect_open_sfasta(
         None
     };
 
-    let seqlocs = if directory.seqlocs_loc > 0 {
-        let offset = directory.seqlocs_loc;
-        let mut store = SeqLocsStore::from_existing(offset, &mut input)?;
-        Some(SeqLocStoreStats {
-            total_bytes: store.encoded_total_len(),
-            length_prefix_bytes: 8,
-            compression_metadata_bytes: store.compression_metadata_len(),
-            fixed_layout_table_bytes: store.fixed_layouts_len(),
-            payload_bytes: store.payload_len_bytes(),
-            index_bytes: store.encoded_index_len(),
-            entries: store.len(&mut input),
-            page_count: store.page_count(),
-            page_target_records: store.page_target_records(),
-            restart_interval: store.restart_interval(),
-            compression: store.compression_config().clone(),
-            fixed_layouts: store
-                .fixed_layout_stats(header.parameters.block_size),
+    let seqlocs = (directory.seqlocs_loc > 0)
+        .then(|| {
+            inspect_seqlocs(
+                &mut input,
+                directory.seqlocs_loc,
+                header.parameters.block_size,
+            )
         })
-    } else {
-        None
-    };
-
-    let record_groups = if let Some(offset) = record_group_offset {
-        let store = RecordGroupStore::from_reader(&mut input, offset)
-            .map_err(|e| e.to_string())?;
-        let accounting = if exact_record_groups {
-            store.size_accounting(&mut input)
-        } else {
-            store.size_accounting_fast(&mut input)
-        }
-        .map_err(|e| e.to_string())?;
-        Some(RecordGroupStoreStats {
-            total_bytes: store.total_bytes(),
-            accounted_bytes: accounting.accounted_bytes,
-            residual_bytes: accounting.residual_bytes,
-            section_header_bytes: accounting.section_header_bytes,
-            dictionary_bytes: accounting.dictionary_bytes,
-            group_payload_bytes: accounting
-                .group_payload_bytes()
-                .map_err(|e| e.to_string())?,
-            group_header_bytes: accounting.group_header_bytes,
-            ids_bytes: accounting.ids_bytes,
-            headers_bytes: accounting.headers_bytes,
-            record_metadata_bytes: accounting.record_metadata_bytes,
-            sequence_metadata_bytes: accounting.sequence_metadata_bytes,
-            sequence_chunk_metadata_bytes: accounting
-                .sequence_chunk_metadata_bytes,
-            sequence_payload_bytes: accounting.sequence_payload_bytes,
-            quality_chunk_metadata_bytes: accounting
-                .quality_chunk_metadata_bytes,
-            quality_payload_bytes: accounting.quality_payload_bytes,
-            ordinal_length_index_bytes: accounting
-                .length_index_payload_bytes
-                .saturating_add(accounting.length_index_directory_bytes)
-                .saturating_add(accounting.length_index_footer_bytes),
-            ordinal_length_payload_bytes: accounting.length_index_payload_bytes,
-            ordinal_length_directory_bytes: accounting
-                .length_index_directory_bytes,
-            ordinal_length_footer_bytes: accounting.length_index_footer_bytes,
-            ordinal_length_logical_bytes: accounting.length_index_logical_bytes,
-            ordinal_length_fixed_pages: accounting.length_index_fixed_pages,
-            ordinal_length_packed_pages: accounting.length_index_packed_pages,
-            group_table_bytes: accounting.group_table_bytes,
-            hash_header_bytes: accounting.hash_header_bytes,
-            hash_bucket_bytes: accounting.hash_bucket_bytes,
-            hash_entry_bytes: accounting.hash_entry_bytes,
-            accounting_footer_bytes: accounting.accounting_footer_bytes,
-            entries: store.len(),
-            groups: store.group_count(),
-            hash_entries: store.hash_entry_count(),
-            hash_buckets: store.hash_bucket_count(),
+        .transpose()?;
+    let record_groups = record_group_offset
+        .map(|offset| {
+            inspect_record_groups(&mut input, offset, exact_record_groups)
         })
-    } else {
-        None
-    };
-
-    let id_index = if directory.index_loc > 0 {
-        let offset = directory.index_loc;
-        let index = IdIndex::from_buffer(&mut input, offset)
-            .map_err(|e| e.to_string())?;
-        let (entries, page_count, page_bytes) = match index.storage {
-            IdIndexStorage::OnDisk { entries, pages, .. } => (
-                entries,
-                pages.len(),
-                pages
-                    .iter()
-                    .map(|page| u64::try_from(page.byte_len).unwrap_or(0))
-                    .sum::<u64>(),
-            ),
-            IdIndexStorage::Pending(entries) => (entries.len(), 0, 0),
-        };
-        input
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
-        let total_bytes = 4u64
-            .saturating_add(9 * 8)
-            .saturating_add(u64::try_from(page_count).unwrap_or(0) * 44)
-            .saturating_add(page_bytes);
-        Some(IdIndexStats {
-            total_bytes,
-            page_bytes,
-            metadata_bytes: total_bytes.saturating_sub(page_bytes),
-            page_count,
-            entries,
-        })
-    } else {
-        None
-    };
+        .transpose()?;
+    let id_index = (directory.index_loc > 0)
+        .then(|| inspect_id_index(&mut input, directory.index_loc))
+        .transpose()?;
 
     let accounted_bytes = header_bytes
         .saturating_add(sequences.as_ref().map_or(0, |s| s.total_bytes))
@@ -1177,6 +1201,114 @@ fn inspect_open_sfasta(
         record_groups,
         accounted_bytes,
         residual_bytes: file_bytes.saturating_sub(accounted_bytes),
+    })
+}
+
+fn inspect_seqlocs<R: Read + Seek + BufRead>(
+    input: &mut R,
+    offset: u64,
+    block_size: u32,
+) -> Result<SeqLocStoreStats, String> {
+    let mut store = SeqLocsStore::from_existing(offset, input)?;
+    Ok(SeqLocStoreStats {
+        total_bytes: store.encoded_total_len(),
+        length_prefix_bytes: 8,
+        compression_metadata_bytes: store.compression_metadata_len(),
+        fixed_layout_table_bytes: store.fixed_layouts_len(),
+        payload_bytes: store.payload_len_bytes(),
+        index_bytes: store.encoded_index_len(),
+        entries: store.len(input),
+        page_count: store.page_count(),
+        page_target_records: store.page_target_records(),
+        restart_interval: store.restart_interval(),
+        compression: store.compression_config().clone(),
+        fixed_layouts: store.fixed_layout_stats(block_size),
+    })
+}
+
+fn inspect_record_groups<R: Read + Seek>(
+    input: &mut R,
+    offset: u64,
+    exact_record_groups: bool,
+) -> Result<RecordGroupStoreStats, String> {
+    let store = RecordGroupStore::from_reader(input, offset)
+        .map_err(|e| e.to_string())?;
+    let accounting = if exact_record_groups {
+        store.size_accounting(input)
+    } else {
+        store.size_accounting_fast(input)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(RecordGroupStoreStats {
+        total_bytes: store.total_bytes(),
+        accounted_bytes: accounting.accounted_bytes,
+        residual_bytes: accounting.residual_bytes,
+        section_header_bytes: accounting.section_header_bytes,
+        dictionary_bytes: accounting.dictionary_bytes,
+        group_payload_bytes: accounting
+            .group_payload_bytes()
+            .map_err(|e| e.to_string())?,
+        group_header_bytes: accounting.group_header_bytes,
+        ids_bytes: accounting.ids_bytes,
+        headers_bytes: accounting.headers_bytes,
+        record_metadata_bytes: accounting.record_metadata_bytes,
+        sequence_metadata_bytes: accounting.sequence_metadata_bytes,
+        sequence_chunk_metadata_bytes: accounting.sequence_chunk_metadata_bytes,
+        sequence_payload_bytes: accounting.sequence_payload_bytes,
+        quality_chunk_metadata_bytes: accounting.quality_chunk_metadata_bytes,
+        quality_payload_bytes: accounting.quality_payload_bytes,
+        ordinal_length_index_bytes: accounting
+            .length_index_payload_bytes
+            .saturating_add(accounting.length_index_directory_bytes)
+            .saturating_add(accounting.length_index_footer_bytes),
+        ordinal_length_payload_bytes: accounting.length_index_payload_bytes,
+        ordinal_length_directory_bytes: accounting.length_index_directory_bytes,
+        ordinal_length_footer_bytes: accounting.length_index_footer_bytes,
+        ordinal_length_logical_bytes: accounting.length_index_logical_bytes,
+        ordinal_length_fixed_pages: accounting.length_index_fixed_pages,
+        ordinal_length_packed_pages: accounting.length_index_packed_pages,
+        group_table_bytes: accounting.group_table_bytes,
+        hash_header_bytes: accounting.hash_header_bytes,
+        hash_bucket_bytes: accounting.hash_bucket_bytes,
+        hash_entry_bytes: accounting.hash_entry_bytes,
+        accounting_footer_bytes: accounting.accounting_footer_bytes,
+        entries: store.len(),
+        groups: store.group_count(),
+        hash_entries: store.hash_entry_count(),
+        hash_buckets: store.hash_bucket_count(),
+    })
+}
+
+fn inspect_id_index<R: Read + Seek + BufRead>(
+    input: &mut R,
+    offset: u64,
+) -> Result<IdIndexStats, String> {
+    let index =
+        IdIndex::from_buffer(input, offset).map_err(|e| e.to_string())?;
+    let (entries, page_count, page_bytes) = match index.storage {
+        IdIndexStorage::OnDisk { entries, pages, .. } => (
+            entries,
+            pages.len(),
+            pages
+                .iter()
+                .map(|page| u64::try_from(page.byte_len).unwrap_or(0))
+                .sum::<u64>(),
+        ),
+        IdIndexStorage::Pending(entries) => (entries.len(), 0, 0),
+    };
+    input
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let total_bytes = 4u64
+        .saturating_add(9 * 8)
+        .saturating_add(u64::try_from(page_count).unwrap_or(0) * 44)
+        .saturating_add(page_bytes);
+    Ok(IdIndexStats {
+        total_bytes,
+        page_bytes,
+        metadata_bytes: total_bytes.saturating_sub(page_bytes),
+        page_count,
+        entries,
     })
 }
 
@@ -5181,7 +5313,7 @@ impl<'sfa> SfastaParser<'sfa>
         input.seek(SeekFrom::Start(0)).map_err(|error| {
             format!("Unable to rewind SFASTA input: {error}")
         })?;
-        let version = Self::read_open_preamble(&mut input)?;
+        let version = read_open_preamble(&mut input)?;
         let header =
             ParsedArchiveHeader::read(&mut input).map_err(|error| {
                 format!(
@@ -5209,7 +5341,7 @@ impl<'sfa> SfastaParser<'sfa>
                 )?,
             );
         } else {
-            Self::load_legacy_stores(
+            load_legacy_stores(
                 &mut sfasta,
                 &mut input,
                 &header.active_profile(),
@@ -5219,114 +5351,6 @@ impl<'sfa> SfastaParser<'sfa>
         sfasta.buf = Some(RwLock::new(Box::new(input)));
         log::info!("File open complete");
         Ok(sfasta)
-    }
-
-    fn read_open_preamble(input: &mut impl Read) -> Result<u64, String> {
-        let mut magic = [0; 6];
-        input
-            .read_exact(&mut magic)
-            .map_err(|error| format!("Invalid file. {error}"))?;
-        if &magic != b"sfasta" {
-            return Err(
-                "Invalid SFASTA Format. File is missing sfasta magic bytes."
-                    .to_string(),
-            );
-        }
-        let version = read_u64_le(input).map_err(|error| {
-            format!("Error reading SFASTA version: {error}")
-        })?;
-        if version != SFASTA_FORMAT_VERSION {
-            return Err(format!(
-                "Invalid SFASTA Format. File is version {version} but this library only supports version {SFASTA_FORMAT_VERSION}"
-            ));
-        }
-        Ok(version)
-    }
-
-    fn load_legacy_stores<R: Read + Seek + Send + Sync + BufRead>(
-        sfasta: &mut Sfasta<'sfa>,
-        input: &mut R,
-        profile: &CompressionProfile,
-    ) -> Result<(), String> {
-        let directory = &sfasta.directory;
-        sfasta.index = directory
-            .index_loc
-            .map(|offset| {
-                IdIndex::from_buffer(input, offset.get()).map_err(|error| {
-                    format!("Error reading SFASTA id index: {error}")
-                })
-            })
-            .transpose()?;
-
-        let offset = directory
-            .seqlocs_loc
-            .ok_or("Invalid SFASTA directory: missing SeqLocs section")?;
-        sfasta.seqlocs =
-            Some(SeqLocsStore::from_existing(offset.get(), input).map_err(
-                |error| format!("Error reading SFASTA seqlocs: {error}"),
-            )?);
-
-        let offset = directory.sequences_loc.ok_or(
-            "Invalid SFASTA directory: missing sequence blocks section",
-        )?;
-        sfasta.sequenceblocks = Some(Self::load_legacy_blocks(
-            input,
-            offset.get(),
-            &profile.data.sequence,
-            "sequence",
-        )?);
-        sfasta.scoresblocks = directory
-            .scores_loc
-            .map(|offset| {
-                Self::load_legacy_blocks(
-                    input,
-                    offset.get(),
-                    &profile.data.quality,
-                    "score",
-                )
-            })
-            .transpose()?;
-
-        sfasta.headers = directory.headers_loc.map(|offset| {
-            StringBlockStore::from_buffer_with_compression_config(input, offset.get(), Some(&profile.data.headers))
-                .map_err(|error| format!("Error reading SFASTA headers - StringBlockStore: {error}"))
-        }).transpose()?;
-        sfasta.ids = directory
-            .ids_loc
-            .map(|offset| {
-                OrdinalIdStore::from_buffer(offset.get(), input).map_err(
-                    |error| format!("Error reading SFASTA ids: {error}"),
-                )
-            })
-            .transpose()?;
-        sfasta.masking = directory
-            .masking_loc
-            .map(|offset| {
-                Masking::from_buffer_with_compression_config(
-                    input,
-                    offset.get(),
-                    Some(&profile.data.masking),
-                )
-                .map_err(|error| {
-                    format!("Error reading SFASTA masking: {error}")
-                })
-            })
-            .transpose()?;
-        Ok(())
-    }
-
-    fn load_legacy_blocks<R: Read + Seek + Send + Sync + BufRead>(
-        input: &mut R,
-        offset: u64,
-        config: &CompressionConfig,
-        lane: &str,
-    ) -> Result<BytesBlockStore, String> {
-        BytesBlockStore::from_buffer_with_compression_config(
-            input,
-            offset,
-            Some(config),
-        )
-        .map_err(|error| format!("Error reading SFASTA {lane} blocks: {error}"))
     }
 
     /// Open a file and execute many ID lookups in parallel.
