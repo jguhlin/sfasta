@@ -18,6 +18,7 @@ extern crate rand_chacha;
 
 mod atomic_output;
 mod convert;
+mod faidx;
 mod stats;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod run;
@@ -26,33 +27,15 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use crossbeam::channel::{bounded, Receiver, Sender};
 
 use libsfasta::{prelude::*, record_group::RecordGroupStore};
 
 type CliResult<T = ()> = Result<T, String>;
-
-#[derive(Clone, Copy, Debug, Default, ValueEnum)]
-enum RandomIoBackend
-{
-    /// Choose buffered I/O for tiny one-shot queries and positional
-    /// reads for parallel or streamed record-group queries.
-    #[default]
-    Auto,
-    /// Ordinary buffered reads; portable, but streamed batches do not
-    /// retain a shared record-group session.
-    Buffered,
-    /// Persistent positional reads over one opened file identity.
-    Pread,
-    /// Persistent read-only memory map with normal OS advice.
-    Mmap,
-    /// Persistent read-only memory map with random-access advice.
-    MmapRandom,
-}
 
 // const GIT_VERSION: &str = git_version!();
 
@@ -184,39 +167,7 @@ enum Commands
         #[clap(long)]
         strict: bool,
     },
-    Faidx
-    {
-        input: String,
-        /// IDs to query (space-separated). Omit to load from
-        /// --ids-file or --stdin.
-        ids: Vec<String>,
-        #[clap(long = "async")]
-        /// Use the legacy paged-index async path. Current
-        /// record-group files already use grouped parallel
-        /// reads.
-        async_mode: bool,
-        /// Read query IDs from a UTF-8 text file (one or more IDs per
-        /// line).
-        #[clap(long)]
-        ids_file: Option<String>,
-        /// Read query IDs from stdin (one or more IDs per line).
-        #[clap(long)]
-        stdin: bool,
-        #[clap(short, long, default_value_t = 1)]
-        threads: usize,
-        /// Random-read backend for current record-group files.
-        #[clap(long, value_enum, default_value_t = RandomIoBackend::Auto)]
-        io_backend: RandomIoBackend,
-        /// Wrap FASTA sequence output at this many bases per line.
-        #[clap(long, default_value_t = 60)]
-        line_length: usize,
-        /// Emit sequence on a single line without wrapping.
-        #[clap(long)]
-        no_wrap: bool,
-        /// Reject files using unknown compression profiles
-        #[clap(long)]
-        strict: bool,
-    },
+    Faidx(faidx::FaidxArgs),
     Convert(convert::ConvertArgs),
     Summarize
     {
@@ -277,29 +228,7 @@ fn main()
             strict,
         } => view(&input, line_length, no_wrap, fastq, threads, strict),
         Commands::List { input, strict } => list(&input, strict),
-        Commands::Faidx {
-            input,
-            ids,
-            ids_file,
-            stdin,
-            async_mode,
-            threads,
-            io_backend,
-            line_length,
-            no_wrap,
-            strict,
-        } => faidx(
-            &input,
-            &ids,
-            ids_file,
-            stdin,
-            async_mode,
-            threads,
-            io_backend,
-            line_length,
-            no_wrap,
-            strict,
-        ),
+        Commands::Faidx(args) => faidx::run(args),
         Commands::Convert(args) => convert::run(args),
         Commands::Summarize { input: _ } => unsupported_subcommand("summarize"),
         Commands::Stats { input, exact } => stats::run(&input, exact),
@@ -340,331 +269,6 @@ fn run_with_preload(preload: Option<String>, command: Vec<String>) -> ! {
 fn run_with_preload(_preload: Option<String>, _command: Vec<String>) -> ! {
     eprintln!("sfa run requires Linux/glibc with FUSE support");
     std::process::exit(125);
-}
-
-const DEFAULT_FAIDX_QUERY_BATCH_SIZE: usize = 4096;
-
-struct QueryBatchReader<R>
-where
-    R: Read,
-{
-    reader: BufReader<R>,
-    pending: VecDeque<String>,
-    line: String,
-}
-
-impl<R: Read> QueryBatchReader<R>
-{
-    fn new(reader: R) -> Self
-    {
-        Self {
-            reader: BufReader::new(reader),
-            pending: VecDeque::new(),
-            line: String::new(),
-        }
-    }
-
-    fn next_batch(
-        &mut self,
-        batch_size: usize,
-    ) -> std::io::Result<Option<Vec<String>>>
-    {
-        let mut batch = Vec::with_capacity(batch_size);
-        while batch.len() < batch_size {
-            while let Some(item) = self.pending.pop_front() {
-                batch.push(item);
-                if batch.len() >= batch_size {
-                    return Ok(Some(batch));
-                }
-            }
-
-            self.line.clear();
-            let bytes = self.reader.read_line(&mut self.line)?;
-            if bytes == 0 {
-                return if batch.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(batch))
-                };
-            }
-
-            self.pending.extend(
-                self.line
-                    .split_whitespace()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(ToString::to_string),
-            );
-        }
-
-        Ok(Some(batch))
-    }
-}
-
-fn read_query_ids_from_reader<R: Read>(
-    reader: R,
-    query_ids: &mut Vec<String>,
-) -> std::io::Result<()>
-{
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 0 {
-        query_ids.extend(
-            line.split_whitespace()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
-        );
-        line.clear();
-    }
-    Ok(())
-}
-
-fn collect_query_ids(
-    mut query_ids: Vec<String>,
-    ids_file: Option<String>,
-    read_stdin: bool,
-) -> Result<Vec<String>, String>
-{
-    if let Some(path) = ids_file {
-        let file = File::open(&path).map_err(|reason| {
-            format!("Unable to open ID file {path}: {reason}")
-        })?;
-        read_query_ids_from_reader(file, &mut query_ids).map_err(|reason| {
-            format!("Unable to read ID file {path}: {reason}")
-        })?;
-    }
-
-    if read_stdin {
-        let stdin = std::io::stdin();
-        let stdin = stdin.lock();
-        read_query_ids_from_reader(stdin, &mut query_ids).map_err(
-            |reason| format!("Unable to read IDs from stdin: {reason}"),
-        )?;
-    }
-
-    if query_ids.is_empty() {
-        return Err("No query IDs provided".to_string());
-    }
-
-    Ok(query_ids)
-}
-
-fn run_faidx_batch(
-    input: &str,
-    query_ids: &[String],
-    threads: usize,
-    async_mode: bool,
-    line_length: usize,
-    session: Option<&mut SfastaReadSession>,
-) -> Result<(usize, usize), String>
-{
-    let mut missing = 0usize;
-    let sequences = if let Some(session) = session {
-        session.get_sequence_by_ids_parallel(query_ids, threads)
-    } else {
-        SfastaParser::get_sequence_by_ids_parallel(
-            input, query_ids, threads, async_mode,
-        )
-    }
-    .map_err(|why| format!("Unable to execute faidx: {why}"))?;
-
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-
-    let mut found = 0usize;
-    for (id, maybe_sequence) in query_ids.iter().zip(sequences.iter()) {
-        let Some(sequence) = maybe_sequence else {
-            eprintln!("warning: ID not found: {id}");
-            missing += 1;
-            continue;
-        };
-
-        found += 1;
-        let record = format_faidx_record(id, sequence, line_length);
-        stdout
-            .write_all(record.as_bytes())
-            .map_err(|why| format!("Unable to write FASTA output: {why}"))?;
-    }
-
-    Ok((found, missing))
-}
-
-// NOTE: Subsequence support
-#[allow(clippy::too_many_arguments)]
-fn faidx(
-    input: &str,
-    ids: &Vec<String>,
-    ids_file: Option<String>,
-    stdin_ids: bool,
-    async_mode: bool,
-    threads: usize,
-    io_backend: RandomIoBackend,
-    line_length: usize,
-    no_wrap: bool,
-    strict: bool,
-) -> CliResult
-{
-    inspect_incompatible_sfasta_profile(input, strict)?;
-
-    let line_length = if no_wrap { usize::MAX } else { line_length };
-    if line_length == 0 {
-        return Err("--line-length must be greater than 0".to_string());
-    }
-
-    let auto_session = threads > 1
-        || ids_file.is_some()
-        || stdin_ids
-        || ids.len() >= DEFAULT_FAIDX_QUERY_BATCH_SIZE;
-    let mut session = match io_backend {
-        RandomIoBackend::Auto if auto_session => {
-            SfastaReadSession::try_open_pread(input)?
-        }
-        RandomIoBackend::Auto | RandomIoBackend::Buffered => None,
-        RandomIoBackend::Pread => SfastaReadSession::try_open_pread(input)?,
-        RandomIoBackend::Mmap => SfastaReadSession::try_open_mmap(input)?,
-        RandomIoBackend::MmapRandom => {
-            SfastaReadSession::try_open_mmap_random(input)?
-        }
-    };
-
-    let mut total_queries = 0usize;
-    let mut total_missing = 0usize;
-
-    if ids_file.is_none() && !stdin_ids {
-        let query_ids = collect_query_ids(ids.to_vec(), ids_file, stdin_ids)
-            .map_err(|reason| {
-                format!("Unable to collect query IDs: {reason}")
-            })?;
-        total_queries = query_ids.len();
-        let (_found, missing) = run_faidx_batch(
-            input,
-            &query_ids,
-            threads,
-            async_mode,
-            line_length,
-            session.as_mut(),
-        )?;
-        total_missing = missing;
-
-        if total_missing > 0 {
-            eprintln!(
-                "warning: {total_missing} / {total_queries} IDs not found"
-            );
-        }
-        let _ = std::io::stdout().lock().flush();
-        return Ok(());
-    }
-
-    if !ids.is_empty() {
-        total_queries += ids.len();
-        let (_found, missing) = run_faidx_batch(
-            input,
-            ids.as_slice(),
-            threads,
-            async_mode,
-            line_length,
-            session.as_mut(),
-        )
-        .map_err(|reason| format!("Unable to execute faidx: {reason}"))?;
-        total_missing += missing;
-    }
-
-    if let Some(path) = ids_file {
-        let file = File::open(&path).map_err(|reason| {
-            format!("Unable to open ID file {path}: {reason}")
-        })?;
-        let mut reader = QueryBatchReader::new(file);
-        while let Some(batch) =
-            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE).map_err(
-                |reason| format!("Unable to read ID file {path}: {reason}"),
-            )?
-        {
-            total_queries += batch.len();
-            let (_found, missing) = run_faidx_batch(
-                input,
-                &batch,
-                threads,
-                async_mode,
-                line_length,
-                session.as_mut(),
-            )
-            .map_err(|reason| {
-                format!("Unable to process query batch: {reason}")
-            })?;
-            total_missing += missing;
-        }
-    }
-
-    if stdin_ids {
-        let stdin = std::io::stdin();
-        let stdin = stdin.lock();
-        let mut reader = QueryBatchReader::new(stdin);
-        while let Some(batch) =
-            reader.next_batch(DEFAULT_FAIDX_QUERY_BATCH_SIZE).map_err(
-                |reason| format!("Unable to read IDs from stdin: {reason}"),
-            )?
-        {
-            total_queries += batch.len();
-            let (_found, missing) = run_faidx_batch(
-                input,
-                &batch,
-                threads,
-                async_mode,
-                line_length,
-                session.as_mut(),
-            )
-            .map_err(|reason| {
-                format!("Unable to process query batch: {reason}")
-            })?;
-            total_missing += missing;
-        }
-    }
-
-    if total_queries == 0 {
-        return Err("No query IDs provided".to_string());
-    }
-
-    if total_missing > 0 {
-        eprintln!("warning: {total_missing} / {total_queries} IDs not found");
-    }
-    let _ = std::io::stdout().lock().flush();
-    Ok(())
-}
-
-fn format_faidx_record(
-    query: &str,
-    sequence: &Sequence,
-    line_length: usize,
-) -> String
-{
-    let mut out = String::new();
-    let header = sequence.header.as_ref().map_or_else(String::new, |header| {
-        format!(" {}", String::from_utf8_lossy(header))
-    });
-
-    out.push('>');
-    out.push_str(query);
-    out.push_str(&header);
-    out.push('\n');
-    if let Some(sequence) = &sequence.sequence {
-        if line_length == usize::MAX {
-            out.push_str(&String::from_utf8_lossy(sequence));
-        } else {
-            let iter = sequence.chunks_exact(line_length);
-            let remainder = iter.remainder();
-            iter.for_each(|chunk| {
-                out.push_str(&String::from_utf8_lossy(chunk));
-                out.push('\n');
-            });
-            out.push_str(&String::from_utf8_lossy(remainder));
-        }
-        out.push('\n');
-    } else {
-        out.push('\n');
-    }
-
-    out
 }
 
 const PARALLEL_VIEW_RECORDS_PER_JOB: usize = 8192;

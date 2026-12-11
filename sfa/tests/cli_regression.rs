@@ -1049,3 +1049,60 @@ fn cli_parallel_fastq_view_preserves_order_across_bounded_jobs()
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn cli_faidx_keeps_source_order_across_streamed_batches()
+{
+    use std::{io::Write, process::Stdio};
+
+    let fixture = workspace_root()
+        .join("libsfasta/test_data/test_sequence_conversion.sfasta");
+    let dir = temp_dir("sfasta-cli-faidx-sources");
+    let ids_file = dir.join("query-ids.txt");
+    fs::write(&ids_file, "test3 ".repeat(4097) + "missing-file\n")
+        .expect("write query IDs");
+
+    let mut child = Command::new(sfa_bin())
+        .args(["faidx", "--no-wrap", "--stdin", "--ids-file"])
+        .arg(&ids_file)
+        .arg(&fixture)
+        .args(["test4", "missing-positional"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn faidx");
+    child.stdin.take().unwrap()
+        .write_all("test2\u{3000}test4 missing-stdin\n".as_bytes())
+        .expect("write query IDs to stdin");
+    let output = child.wait_with_output().expect("wait for faidx");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        concat!(
+            "warning: ID not found: missing-positional\n",
+            "warning: ID not found: missing-file\n",
+            "warning: ID not found: missing-stdin\n",
+            "warning: 3 / 4103 IDs not found\n",
+        )
+    );
+    let expected = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.args(["faidx", "--no-wrap"]).arg(&fixture)
+            .arg("test4").args(std::iter::repeat_n("test3", 4097))
+            .args(["test2", "test4"]);
+        cmd
+    });
+    assert_eq!(output.stdout, expected.as_bytes());
+
+    let empty = Command::new(sfa_bin())
+        .args(["faidx", "--stdin"])
+        .arg(fixture)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run faidx with no IDs");
+    assert!(!empty.status.success());
+    assert!(empty.stdout.is_empty());
+    assert_eq!(empty.stderr, b"No query IDs provided\n");
+    let _ = fs::remove_dir_all(dir);
+}
