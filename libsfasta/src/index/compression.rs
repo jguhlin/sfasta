@@ -24,6 +24,7 @@ pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 use std::cell::RefCell;
 
 mod decoder;
+pub(crate) mod legacy;
 mod rans;
 
 struct ZstdCompressorState
@@ -67,19 +68,28 @@ fn with_zstd_decompressor<T>(
 ) -> io::Result<T>
 {
     ZSTD_DECOMPRESSOR.with_borrow_mut(|state| {
-        if state.dict.as_deref() != dictionary {
-            state
-                .decompressor
-                .set_dictionary(dictionary.unwrap_or_default())?;
-            state.dict = dictionary.map(<[u8]>::to_vec);
+        state.decode_with_dictionary(dictionary, operation)
+    })
+}
+
+impl ZstdDecompressorState
+{
+    fn decode_with_dictionary<T>(
+        &mut self,
+        dictionary: Option<&[u8]>,
+        operation: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> io::Result<T>,
+    ) -> io::Result<T>
+    {
+        if self.dict.as_deref() != dictionary {
+            self.decompressor.set_dictionary(dictionary.unwrap_or_default())?;
+            self.dict = dictionary.map(<[u8]>::to_vec);
             #[cfg(test)]
             {
-                state.dictionary_loads =
-                    state.dictionary_loads.saturating_add(1);
+                self.dictionary_loads = self.dictionary_loads.saturating_add(1);
             }
         }
-        operation(&mut state.decompressor)
-    })
+        operation(&mut self.decompressor)
+    }
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
@@ -2550,13 +2560,19 @@ impl CompressionConfig
     {
         decoder::decode_into(self, bytes, output, None)?;
 
-        if !matches!(self.pre_compression_transform, CompressionTransform::None)
-        {
-            let reversed = self.pre_compression_transform.reverse(output)?;
-            *output = reversed;
-        }
-        Ok(())
+        reverse_buffer(self.pre_compression_transform, output)
     }
+}
+
+fn reverse_buffer(
+    transform: CompressionTransform,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    if transform != CompressionTransform::None {
+        *output = transform.reverse(output)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_compression_config<W>(
@@ -3038,6 +3054,34 @@ mod tests
     fn zstd_dictionary_loads() -> usize
     {
         ZSTD_DECOMPRESSOR.with_borrow(|state| state.dictionary_loads)
+    }
+
+    #[test]
+    fn legacy_zstd_switches_frame_formats_and_reuses_output()
+    {
+        let data = b"ACGTN compressed legacy block".repeat(32);
+        let dictionary = b"compressed legacy block ACGTN".repeat(16);
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::ZSTD)
+            .with_compression_dict(Some(dictionary.clone()));
+        let standard = zstd::bulk::Compressor::with_dictionary(3, &dictionary)
+            .unwrap()
+            .compress(&data)
+            .unwrap();
+        let magicless = config.compress(&data).unwrap();
+        let plain = zstd::bulk::compress(&data, 3).unwrap();
+        let mut output = Vec::with_capacity(data.len());
+        let allocation = output.as_ptr();
+        for frame in [&magicless, &standard, &magicless] {
+            assert_eq!(legacy::decompress(&config, frame).unwrap(), data);
+            legacy::decompress_into(&config, frame, &mut output).unwrap();
+            assert_eq!(output, data);
+            assert_eq!(output.as_ptr(), allocation);
+        }
+        let plain_config = CompressionConfig::new().with_compression_type(CompressionType::ZSTD);
+        assert_eq!(legacy::decompress(&plain_config, &plain).unwrap(), data);
+        assert!(legacy::decompress(&plain_config, &plain[..4]).is_err());
+        assert_eq!(legacy::decompress(&config, &standard).unwrap(), data);
     }
 
     #[test]

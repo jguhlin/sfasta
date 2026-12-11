@@ -1,3 +1,4 @@
+use crate::libcompression::compression::legacy;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 
 use simdutf8::basic::from_utf8;
@@ -541,8 +542,7 @@ fn decode_page(
     if page_bytes.len() != compressed_len + 4 {
         return Err("ordinal id page length mismatch");
     }
-    let raw = compression
-        .decompress(&page_bytes[4..])
+    let raw = legacy::decompress(compression, &page_bytes[4..])
         .map_err(|_| "Unable to decompress ordinal id page")?;
     if raw.len() < PAGE_HEADER_BYTES {
         return Err("ordinal id page header too small");

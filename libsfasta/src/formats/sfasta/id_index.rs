@@ -1,3 +1,4 @@
+use crate::libcompression::compression::legacy;
 use crate::{
     datatypes::IdIndexCompressionProfile,
     libcompression::{
@@ -468,7 +469,7 @@ impl<'a> BatchLookup<'a>
     ) -> io::Result<SearchState<u32>>
     {
         let bytes = match &page.tree_compression {
-            Some(compression) => compression.decompress(&bytes)?,
+            Some(compression) => legacy::decompress(compression, &bytes)?,
             None => bytes,
         };
         if page.is_leaf && page.front_coded_leaf {

@@ -5960,6 +5960,42 @@ mod tests
     }
 
     #[test]
+    fn standard_zstd_legacy_archive_matches_reference_fasta()
+    {
+        const ARCHIVE: &[u8] =
+            include_bytes!("../../test_data/test_sequence_conversion.sfasta");
+        const FASTA: &[u8] =
+            include_bytes!("../../test_data/test_sequence_conversion.fasta");
+        let mut archive = SfastaParser::open_from_buffer(Cursor::new(ARCHIVE))
+            .expect("open legacy archive");
+        let mut actual = Vec::new();
+        archive.write_fasta(&mut actual, usize::MAX).unwrap();
+        let mut expected = Vec::new();
+        for line in FASTA.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+            if line.starts_with(b">") {
+                if !expected.is_empty() {
+                    expected.push(b'\n');
+                }
+                expected.extend_from_slice(line);
+                expected.push(b'\n');
+            } else {
+                expected.extend_from_slice(line);
+            }
+        }
+        expected.push(b'\n');
+        assert_eq!(actual, expected);
+
+        let path = persist_temp_sfasta(ARCHIVE, "sfasta-standard-zstd");
+        let ids = ["test3", "definitely-missing"];
+        let sync = SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 1, false).unwrap();
+        let asynchronous = SfastaParser::get_sequence_by_ids_parallel(&path, &ids, 1, true).unwrap();
+        assert_eq!(sync, asynchronous);
+        assert_eq!(sync[0].as_ref().unwrap().id.as_deref(), Some(b"test3".as_slice()));
+        assert!(sync[1].is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn explicit_custom_profile_keeps_legacy_block_layout_parseable()
     {
         const PROFILE_ID_OFFSET: usize = 6 + std::mem::size_of::<u64>();

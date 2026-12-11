@@ -1,3 +1,4 @@
+use crate::libcompression::compression::legacy;
 use crate::index::{
     compression::{CompressionConfig, CompressionTransform, CompressionType},
     fixed_width::FixedWidthValue,
@@ -470,7 +471,7 @@ impl<T: FixedWidthValue> PagedArray<T>
             input.read_exact(&mut page_payload)?;
 
             let decoded_page = match &page_compression {
-                Some(compression) => compression.decompress(&page_payload)?,
+                Some(compression) => legacy::decompress(compression, &page_payload)?,
                 None => page_payload,
             };
 

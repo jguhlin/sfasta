@@ -23,6 +23,7 @@
 // NOTE: get_seqloc_by_index optimization remains a future
 // enhancement.
 
+use crate::libcompression::compression::legacy;
 use std::{
     io::{BufRead, Read, Seek, SeekFrom, Write},
     ops::Range,
@@ -725,8 +726,7 @@ fn decode_seqloc(
     compression: &CompressionConfig,
 ) -> Result<SeqLoc, &'static str>
 {
-    let bytes = compression
-        .decompress(bytes)
+    let bytes = legacy::decompress(compression, bytes)
         .map_err(|_| "Unable to decompress SeqLoc")?;
     decode_seqloc_raw(&bytes)
 }
@@ -818,8 +818,7 @@ fn decode_seqloc_page_all(
         return Err("SeqLoc page length mismatch");
     }
 
-    let raw = compression
-        .decompress(&page_bytes[4..])
+    let raw = legacy::decompress(compression, &page_bytes[4..])
         .map_err(|_| "Unable to decompress SeqLoc page")?;
     if raw.len() < SEQLOC_PAGE_HEADER_BYTES {
         return Err("SeqLoc page header too small");
