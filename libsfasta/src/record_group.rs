@@ -3469,13 +3469,10 @@ impl RecordGroupStore
         let mut out = Vec::with_capacity(STREAM_OUTPUT_BUFFER_BYTES);
         let end = end.min(self.len());
         let sequence_codec = self.codecs.sequences.clone();
-        for group_idx in 0..self.groups.len() {
-            let first = self.groups[group_idx].first_ordinal as usize;
-            let group_end =
-                first + self.groups[group_idx].record_count as usize;
-            if group_end <= start || first >= end {
-                continue;
-            }
+        for group_idx in self.export_group_indices(start, end) {
+            let group = &self.groups[group_idx];
+            let first = group.first_ordinal as usize;
+            let group_end = first + group.record_count as usize;
             let local_start = start.saturating_sub(first);
             let local_end = (end.min(group_end)).saturating_sub(first);
             let group = self.load_group_core(input, group_idx)?;
@@ -3539,13 +3536,10 @@ impl RecordGroupStore
         }
         let mut out = Vec::with_capacity(1 << 20);
         let end = end.min(self.len());
-        for group_idx in 0..self.groups.len() {
-            let first = self.groups[group_idx].first_ordinal as usize;
-            let group_end =
-                first + self.groups[group_idx].record_count as usize;
-            if group_end <= start || first >= end {
-                continue;
-            }
+        for group_idx in self.export_group_indices(start, end) {
+            let group = &self.groups[group_idx];
+            let first = group.first_ordinal as usize;
+            let group_end = first + group.record_count as usize;
             let local_start = start.saturating_sub(first);
             let local_end = (end.min(group_end)).saturating_sub(first);
             let group = self.load_group_streaming(input, group_idx, true)?;
@@ -3588,6 +3582,24 @@ impl RecordGroupStore
             writer.write_all(&out)?;
         }
         Ok(())
+    }
+
+    fn export_group_indices(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> std::ops::Range<usize>
+    {
+        if start >= end {
+            return 0..0;
+        }
+        let first = self.groups.partition_point(|group| {
+            group.first_ordinal as usize + group.record_count as usize
+                <= start
+        });
+        let count = self.groups[first..]
+            .partition_point(|group| (group.first_ordinal as usize) < end);
+        first..first + count
     }
 
     fn group_index_for_ordinal(&self, ordinal: u32) -> io::Result<usize>

@@ -74,7 +74,7 @@ impl ChunkedViewWriter
     {
         Self {
             output,
-            pending: Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
+            pending: Vec::new(),
         }
     }
 
@@ -114,10 +114,7 @@ impl Write for ChunkedViewWriter
             self.pending.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
             if self.pending.len() == PARALLEL_VIEW_OUTPUT_CHUNK_BYTES {
-                let chunk = std::mem::replace(
-                    &mut self.pending,
-                    Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
-                );
+                let chunk = std::mem::take(&mut self.pending);
                 self.send(chunk)?;
             }
         }
@@ -126,17 +123,19 @@ impl Write for ChunkedViewWriter
             self.send(buf[..PARALLEL_VIEW_OUTPUT_CHUNK_BYTES].to_vec())?;
             buf = &buf[PARALLEL_VIEW_OUTPUT_CHUNK_BYTES..];
         }
-        self.pending.extend_from_slice(buf);
+        if !buf.is_empty() {
+            if self.pending.capacity() == 0 {
+                self.pending.reserve_exact(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES);
+            }
+            self.pending.extend_from_slice(buf);
+        }
         Ok(input_len)
     }
 
     fn flush(&mut self) -> std::io::Result<()>
     {
         if !self.pending.is_empty() {
-            let chunk = std::mem::replace(
-                &mut self.pending,
-                Vec::with_capacity(PARALLEL_VIEW_OUTPUT_CHUNK_BYTES),
-            );
+            let chunk = std::mem::take(&mut self.pending);
             self.send(chunk)?;
         }
         Ok(())
