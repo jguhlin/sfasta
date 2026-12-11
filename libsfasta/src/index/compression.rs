@@ -16,17 +16,14 @@ use std::{
     time::Duration,
 };
 
-use lz4_flex::block::{
-    compress_prepend_size, decompress_into as lz4_decompress_into,
-    decompress_size_prepended, uncompressed_size as lz4_uncompressed_size,
-};
-
-use liblzma::read::{XzDecoder, XzEncoder};
+use lz4_flex::block::compress_prepend_size;
+use liblzma::read::XzEncoder;
 
 pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
 use std::cell::RefCell;
 
+mod decoder;
 mod rans;
 
 struct ZstdCompressorState
@@ -83,50 +80,6 @@ fn with_zstd_decompressor<T>(
         }
         operation(&mut state.decompressor)
     })
-}
-
-fn read_decompressor_into<R: Read>(
-    mut decoder: R,
-    output: &mut Vec<u8>,
-    maximum_output_len: Option<usize>,
-    codec_name: &str,
-) -> io::Result<()>
-{
-    output.clear();
-    if let Some(maximum) = maximum_output_len {
-        let read_limit = maximum.checked_add(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decompression output limit overflow",
-            )
-        })?;
-        if let Err(error) = decoder
-            .by_ref()
-            .take(u64::try_from(read_limit).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "decompression output limit does not fit u64",
-                )
-            })?)
-            .read_to_end(output)
-        {
-            output.clear();
-            return Err(error);
-        }
-        if output.len() > maximum {
-            output.clear();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{codec_name} output exceeds its expected bound"),
-            ));
-        }
-    } else {
-        if let Err(error) = decoder.read_to_end(output) {
-            output.clear();
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
@@ -1974,13 +1927,6 @@ fn compress_rle(input: &[u8]) -> Vec<u8>
     output
 }
 
-fn decompress_rle(input: &[u8]) -> std::io::Result<Vec<u8>>
-{
-    let mut output = Vec::new();
-    decompress_rle_into(input, &mut output, None)?;
-    Ok(output)
-}
-
 fn decompress_rle_into(
     input: &[u8],
     output: &mut Vec<u8>,
@@ -2079,13 +2025,6 @@ fn compress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
         idx += 4;
     }
 
-    Ok(out)
-}
-
-fn decompress_delta_u32(input: &[u8]) -> std::io::Result<Vec<u8>>
-{
-    let mut out = Vec::new();
-    decompress_delta_u32_into(input, &mut out, None)?;
     Ok(out)
 }
 
@@ -2398,261 +2337,8 @@ impl CompressionConfig
     /// Decodes an encoded block into a freshly allocated buffer.
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>, std::io::Error>
     {
-        let decompressed = match self.compression_type {
-            CompressionType::ZSTD => with_zstd_decompressor(
-                self.compression_dict.as_deref(),
-                |decompressor| {
-                    decompressor.decompress(bytes, MAX_DECOMPRESS_SIZE)
-                },
-            ),
-            CompressionType::LZ4 => decompress_size_prepended(bytes)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-            CompressionType::NONE => {
-                log::debug!(
-                    "Decompress called for none, which involes copying bytes. Prefer not to use it!"
-                );
-                Ok(bytes.to_vec())
-            }
-            CompressionType::BROTLI => {
-                let mut output = Vec::with_capacity(bytes.len());
-                let mut decompressor =
-                    brotli::Decompressor::new(bytes, bytes.len());
-                decompressor.read_to_end(&mut output)?;
-                Ok(output)
-            }
-            CompressionType::XZ => {
-                let mut output = Vec::with_capacity(bytes.len());
-                let mut decompressor = XzDecoder::new(bytes);
-                decompressor.read_to_end(&mut output)?;
-                Ok(output)
-            }
-            CompressionType::SNAPPY => {
-                let mut output = Vec::with_capacity(bytes.len());
-                let mut decompressor = snap::read::FrameDecoder::new(bytes);
-                decompressor.read_to_end(&mut output)?;
-                Ok(output)
-            }
-            CompressionType::GZIP => {
-                let mut output = Vec::with_capacity(bytes.len());
-                let mut decompressor = flate2::read::GzDecoder::new(bytes);
-                decompressor.read_to_end(&mut output)?;
-                Ok(output)
-            }
-            CompressionType::BZIP2 => {
-                let mut output = Vec::with_capacity(bytes.len() * 8);
-                let mut decompressor = bzip2::read::BzDecoder::new(bytes);
-                decompressor.read_to_end(&mut output).map_err(|err| {
-                    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
-                })?;
-                Ok(output)
-            }
-            #[cfg(feature = "openzl")]
-            CompressionType::OpenZL => rust_openzl::decompress_serial(bytes)
-                .map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        err.to_string(),
-                    )
-                }),
-            #[cfg(not(feature = "openzl"))]
-            CompressionType::OpenZL => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "OpenZL decompression requires the `openzl` feature",
-            )),
-            CompressionType::Rans => {
-                rans::decompress(bytes, MAX_DECOMPRESS_SIZE)
-            }
-            CompressionType::RansOrder2 => Err(order2_lane_required()),
-            CompressionType::RLE => decompress_rle(bytes),
-            CompressionType::DeltaU32 => decompress_delta_u32(bytes),
-        }?;
-
+        let decompressed = decoder::decode_owned(self, bytes)?;
         self.pre_compression_transform.reverse_owned(decompressed)
-    }
-
-    fn decompress_codec_into(
-        &self,
-        bytes: &[u8],
-        output: &mut Vec<u8>,
-        maximum_output_len: Option<usize>,
-    ) -> Result<(), std::io::Error>
-    {
-        match self.compression_type {
-            CompressionType::ZSTD => {
-                output.clear();
-                if let Some(maximum) = maximum_output_len {
-                    if output.capacity() > maximum {
-                        *output = Vec::with_capacity(maximum);
-                    } else if output.capacity() < maximum {
-                        output.try_reserve_exact(maximum).map_err(|reason| {
-                            io::Error::new(
-                                io::ErrorKind::OutOfMemory,
-                                format!(
-                                    "unable to reserve bounded Zstd output: {reason}"
-                                ),
-                            )
-                        })?;
-                    }
-                }
-                with_zstd_decompressor(
-                    self.compression_dict.as_deref(),
-                    |decompressor| {
-                        decompressor
-                            .decompress_to_buffer(bytes, output)
-                            .map(|_| ())
-                    },
-                )?;
-            }
-            CompressionType::NONE => {
-                if maximum_output_len
-                    .is_some_and(|maximum| bytes.len() > maximum)
-                {
-                    output.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "uncompressed output exceeds its expected bound",
-                    ));
-                }
-                output.clear();
-                output.extend_from_slice(bytes);
-            }
-            CompressionType::LZ4 => {
-                let (uncompressed_size, payload) = lz4_uncompressed_size(bytes)
-                    .map_err(|err| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid LZ4 size prefix: {err}"),
-                        )
-                    })?;
-                if uncompressed_size > MAX_DECOMPRESS_SIZE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "LZ4 block exceeds the decompression safety limit",
-                    ));
-                }
-                if maximum_output_len
-                    .is_some_and(|maximum| uncompressed_size > maximum)
-                {
-                    output.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "LZ4 output exceeds its expected bound",
-                    ));
-                }
-
-                output.clear();
-                output.resize(uncompressed_size, 0);
-                let decoded_len =
-                    match lz4_decompress_into(payload, output.as_mut_slice()) {
-                        Ok(decoded_len) => decoded_len,
-                        Err(err) => {
-                            output.clear();
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "unable to decompress LZ4 block: {err}"
-                                ),
-                            ));
-                        }
-                    };
-                if decoded_len != uncompressed_size {
-                    output.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "LZ4 decoded length does not match its size prefix",
-                    ));
-                }
-            }
-            CompressionType::BROTLI => {
-                read_decompressor_into(
-                    brotli::Decompressor::new(bytes, bytes.len()),
-                    output,
-                    maximum_output_len,
-                    "Brotli",
-                )?;
-            }
-            CompressionType::XZ => {
-                read_decompressor_into(
-                    XzDecoder::new(bytes),
-                    output,
-                    maximum_output_len,
-                    "XZ",
-                )?;
-            }
-            CompressionType::SNAPPY => {
-                read_decompressor_into(
-                    snap::read::FrameDecoder::new(bytes),
-                    output,
-                    maximum_output_len,
-                    "Snappy",
-                )?;
-            }
-            CompressionType::GZIP => {
-                read_decompressor_into(
-                    flate2::read::GzDecoder::new(bytes),
-                    output,
-                    maximum_output_len,
-                    "Gzip",
-                )?;
-            }
-            CompressionType::BZIP2 => {
-                read_decompressor_into(
-                    bzip2::read::BzDecoder::new(bytes),
-                    output,
-                    maximum_output_len,
-                    "Bzip2",
-                )?;
-            }
-            #[cfg(feature = "openzl")]
-            CompressionType::OpenZL => {
-                if let Some(maximum) = maximum_output_len
-                    && openzl_decompressed_size(bytes)? > maximum
-                {
-                    output.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "OpenZL output exceeds its expected bound",
-                    ));
-                }
-                *output =
-                    rust_openzl::decompress_serial(bytes).map_err(|err| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            err.to_string(),
-                        )
-                    })?;
-            }
-            #[cfg(not(feature = "openzl"))]
-            CompressionType::OpenZL => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "OpenZL decompression requires the `openzl` feature",
-                ));
-            }
-            CompressionType::RansOrder2 => return Err(order2_lane_required()),
-            CompressionType::Rans => {
-                *output = rans::decompress(
-                    bytes,
-                    maximum_output_len.unwrap_or(MAX_DECOMPRESS_SIZE),
-                )?;
-            }
-            CompressionType::RLE => {
-                decompress_rle_into(bytes, output, maximum_output_len)?;
-            }
-            CompressionType::DeltaU32 => {
-                decompress_delta_u32_into(bytes, output, maximum_output_len)?;
-            }
-        }
-
-        if maximum_output_len.is_some_and(|maximum| output.len() > maximum) {
-            output.clear();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decompressed output exceeds its expected bound",
-            ));
-        }
-
-        Ok(())
     }
 
     fn maximum_pre_transform_len(
@@ -2707,57 +2393,7 @@ impl CompressionConfig
     ) -> io::Result<()>
     {
         let maximum = self.maximum_pre_transform_len(expected_decoded_len)?;
-        let initial_capacity = match self.compression_type {
-            CompressionType::ZSTD => maximum,
-            CompressionType::LZ4 => {
-                let (lz4_len, _) =
-                    lz4_uncompressed_size(bytes).map_err(|err| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid LZ4 size prefix: {err}"),
-                        )
-                    })?;
-                if lz4_len > maximum {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "LZ4 pre-transform block exceeds its expected bound",
-                    ));
-                }
-                lz4_len
-            }
-            CompressionType::NONE => {
-                if bytes.len() > maximum {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "uncompressed pre-transform block exceeds its expected bound",
-                    ));
-                }
-                bytes.len()
-            }
-            _ => 0,
-        };
-
-        output.clear();
-        if output.capacity() < initial_capacity {
-            output
-                .try_reserve_exact(initial_capacity)
-                .map_err(|reason| {
-                    io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        format!(
-                            "unable to reserve pre-transform buffer: {reason}"
-                        ),
-                    )
-                })?;
-        }
-        self.decompress_codec_into(bytes, output, Some(maximum))?;
-        if output.len() > maximum {
-            output.clear();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "pre-transform block exceeds its expected bound",
-            ));
-        }
+        decoder::decode_into(self, bytes, output, Some(maximum))?;
         if self.pre_compression_transform == CompressionTransform::None
             && output.len() != expected_decoded_len
         {
@@ -2912,7 +2548,7 @@ impl CompressionConfig
         output: &mut Vec<u8>,
     ) -> Result<(), std::io::Error>
     {
-        self.decompress_codec_into(bytes, output, None)?;
+        decoder::decode_into(self, bytes, output, None)?;
 
         if !matches!(self.pre_compression_transform, CompressionTransform::None)
         {
@@ -3424,18 +3060,19 @@ mod tests
     #[test]
     pub fn roundtrip_rle()
     {
+        let config = CompressionConfig::new().with_compression_type(CompressionType::RLE);
         let input = vec![
             1u8, 1, 1, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8,
             9,
         ];
         let compressed = compress_rle(&input);
-        let decoded = decompress_rle(&compressed).expect("RLE decode failed");
+        let decoded = config.decompress(&compressed).expect("RLE decode failed");
         assert_eq!(decoded, input);
 
         let ascii_data =
             b"ACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTN".to_vec();
         let compressed = compress_rle(&ascii_data);
-        let decoded = decompress_rle(&compressed).expect("RLE decode failed");
+        let decoded = config.decompress(&compressed).expect("RLE decode failed");
         assert_eq!(decoded, ascii_data);
     }
 
@@ -3450,12 +3087,11 @@ mod tests
 
         let compressed =
             compress_delta_u32(&input).expect("DeltaU32 compress failed");
-        let decoded =
-            decompress_delta_u32(&compressed).expect("DeltaU32 decode failed");
-        assert_eq!(decoded, input);
-
         let config = CompressionConfig::new()
             .with_compression_type(CompressionType::DeltaU32);
+        let decoded = config.decompress(&compressed).expect("DeltaU32 decode failed");
+        assert_eq!(decoded, input);
+
         let roundtrip = config
             .decompress(&config.compress(&input).unwrap())
             .expect("DeltaU32 config roundtrip failed");
@@ -3556,6 +3192,23 @@ mod tests
 
         assert_eq!(output.as_ptr(), decoded_ptr);
         assert_eq!(output, b"decoded block contents");
+    }
+
+    #[test]
+    fn bounded_decode_matches_owned_decode_without_reallocating()
+    {
+        let input = b"ACGTNacgtnACGTNacgtn";
+        for kind in [CompressionType::NONE, CompressionType::LZ4, CompressionType::ZSTD] {
+            let config = CompressionConfig::new().with_compression_type(kind);
+            let frame = config.compress(input).unwrap();
+            assert_eq!(config.decompress(&frame).unwrap(), input);
+            let mut output = Vec::with_capacity(input.len());
+            let original_allocation = output.as_ptr();
+            config.decompress_known_len_into(&frame, input.len(), &mut output).unwrap();
+            assert_eq!(output, input);
+            assert_eq!(output.as_ptr(), original_allocation);
+            assert!(config.decompress_known_len_into(&frame, input.len() - 1, &mut output).is_err());
+        }
     }
 
     #[test]
@@ -3822,7 +3475,7 @@ mod tests
         }
 
         let mut output = b"stale caller output".to_vec();
-        let error = read_decompressor_into(
+        let error = decoder::read_decompressor_into(
             PartialThenCorrupt {
                 emitted_partial_output: false,
             },
