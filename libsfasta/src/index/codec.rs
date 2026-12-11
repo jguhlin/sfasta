@@ -1,7 +1,4 @@
-use std::{
-    cmp::Ordering,
-    io::{self, Write},
-};
+use std::{cmp::Ordering, io};
 
 const MAX_PREFIX_LEN: usize = u16::MAX as usize;
 const FRONT_CODED_RESTART_MAGIC: &[u8; 4] = b"FRSC";
@@ -397,14 +394,6 @@ fn read_full_key<'a>(
     Ok(key)
 }
 
-// The encoder owns these rows until it writes the footer.
-struct FrontCodedRestartPoint
-{
-    entry_index: u32,
-    entry_offset: u32,
-    key: Vec<u8>,
-}
-
 fn decode_front_coded_entry_in_place(
     bytes: &[u8],
     cursor: &mut usize,
@@ -476,145 +465,125 @@ where
     I: IntoIterator<Item = (K, u32)>,
     K: AsRef<[u8]>,
 {
-    let mut out = Vec::new();
-    let pairs: Vec<(Vec<u8>, u32)> = entries
-        .into_iter()
-        .map(|(k, v)| (k.as_ref().to_vec(), v))
-        .collect();
+    let pairs: Vec<_> = entries.into_iter().collect();
+    let count = u32::try_from(pairs.len())
+        .map_err(|_| invalid_input("front-coded page has too many entries"))?;
+    let mut out = count.to_le_bytes().to_vec();
+    if pairs.is_empty() {
+        return Ok(out);
+    }
 
-    write_u32(
-        &mut out,
-        u32::try_from(pairs.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "front-coded page has too many entries",
-            )
-        })?,
-    )?;
-    let mut first = true;
-    let mut entry_index = 0u32;
-    let mut prev: Vec<u8> = Vec::new();
-    let mut restart_points: Vec<FrontCodedRestartPoint> = Vec::new();
-
-    let interval = restart_interval.filter(|x| *x > 0);
-    for (key_bytes, value) in pairs {
-        let force_full = interval.as_ref().is_some_and(|interval| {
-            (entry_index as usize).is_multiple_of(*interval)
-        });
-        let write_full = first || force_full;
-
-        if write_full {
-            let len = u16::try_from(key_bytes.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded key too long",
-                )
-            })?;
-            if write_full {
-                restart_points.push(FrontCodedRestartPoint {
-                    entry_index,
-                    entry_offset: u32::try_from(out.len()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "front-coded restart offset overflow",
-                        )
-                    })?,
-                    key: key_bytes.clone(),
-                });
-                write_u16(&mut out, len)?;
-                out.extend_from_slice(&key_bytes);
-            }
+    let mut footer = RestartFooter::new(restart_interval, pairs.len())?;
+    let mut previous = &[][..];
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        let key = key.as_ref();
+        if index == 0 || footer.is_restart(index) {
+            footer.record(index as u32, out.len(), key)?;
+            write_full_key(&mut out, key)?;
         } else {
-            let prefix_len =
-                common_prefix_len(&prev, &key_bytes).min(MAX_PREFIX_LEN);
-            let suffix_len = key_bytes.len().saturating_sub(prefix_len);
-
-            write_u16(
-                &mut out,
-                u16::try_from(prefix_len).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded prefix too large",
-                    )
-                })?,
-            )?;
-            write_u16(
-                &mut out,
-                u16::try_from(suffix_len).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded suffix too large",
-                    )
-                })?,
-            )?;
-            out.extend_from_slice(&key_bytes[prefix_len..]);
+            write_prefixed_key(&mut out, previous, key)?;
         }
-
-        write_u32(&mut out, value)?;
-        prev = key_bytes;
-        entry_index = entry_index.saturating_add(1);
-        first = false;
+        out.extend_from_slice(&value.to_le_bytes());
+        previous = key;
     }
-
-    if let Some(interval) = interval
-        && !restart_points.is_empty()
-    {
-        if interval <= 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "front-coded restart interval must be >= 2",
-            ));
-        }
-
-        let mut meta = Vec::new();
-        write_u16(
-            &mut meta,
-            u16::try_from(interval).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded restart interval too large",
-                )
-            })?,
-        )?;
-        write_u32(
-            &mut meta,
-            u32::try_from(restart_points.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded restart count too large",
-                )
-            })?,
-        )?;
-        for point in &restart_points {
-            write_u32(&mut meta, point.entry_index)?;
-            write_u32(&mut meta, point.entry_offset)?;
-            write_u16(
-                &mut meta,
-                u16::try_from(point.key.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded restart key too long",
-                    )
-                })?,
-            )?;
-            meta.extend_from_slice(&point.key);
-        }
-
-        out.write_all(&meta)?;
-        out.write_all(FRONT_CODED_RESTART_MAGIC)?;
-        out.extend_from_slice(
-            &u32::try_from(meta.len())
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded restart metadata too large",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-    }
-
+    footer.append_to(&mut out)?;
     Ok(out)
+}
+
+struct RestartFooter
+{
+    interval: Option<usize>,
+    metadata: Vec<u8>,
+}
+
+impl RestartFooter
+{
+    fn new(interval: Option<usize>, count: usize) -> io::Result<Self>
+    {
+        let interval = interval.filter(|&interval| interval != 0);
+        let mut metadata = Vec::new();
+        if let Some(interval) = interval {
+            if interval < 2 {
+                return Err(invalid_input(
+                    "front-coded restart interval must be >= 2",
+                ));
+            }
+            let encoded_interval = u16::try_from(interval).map_err(|_| {
+                invalid_input("front-coded restart interval too large")
+            })?;
+            let rows = count.div_ceil(interval) as u32;
+            metadata.extend_from_slice(&encoded_interval.to_le_bytes());
+            metadata.extend_from_slice(&rows.to_le_bytes());
+        }
+        Ok(Self { interval, metadata })
+    }
+
+    fn is_restart(&self, index: usize) -> bool
+    {
+        self.interval
+            .is_some_and(|interval| index.is_multiple_of(interval))
+    }
+
+    fn record(
+        &mut self,
+        index: u32,
+        offset: usize,
+        key: &[u8],
+    ) -> io::Result<()>
+    {
+        if self.interval.is_some() {
+            let offset = u32::try_from(offset).map_err(|_| {
+                invalid_input("front-coded restart offset overflow")
+            })?;
+            self.metadata.extend_from_slice(&index.to_le_bytes());
+            self.metadata.extend_from_slice(&offset.to_le_bytes());
+            write_full_key(&mut self.metadata, key)?;
+        }
+        Ok(())
+    }
+
+    fn append_to(self, out: &mut Vec<u8>) -> io::Result<()>
+    {
+        if !self.metadata.is_empty() {
+            let len = u32::try_from(self.metadata.len()).map_err(|_| {
+                invalid_input("front-coded restart metadata too large")
+            })?;
+            out.extend_from_slice(&self.metadata);
+            out.extend_from_slice(FRONT_CODED_RESTART_MAGIC);
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+fn write_full_key(out: &mut Vec<u8>, key: &[u8]) -> io::Result<()>
+{
+    let len = u16::try_from(key.len())
+        .map_err(|_| invalid_input("front-coded key too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(key);
+    Ok(())
+}
+
+fn write_prefixed_key(
+    out: &mut Vec<u8>,
+    previous: &[u8],
+    key: &[u8],
+) -> io::Result<()>
+{
+    let prefix = common_prefix_len(previous, key).min(MAX_PREFIX_LEN);
+    let suffix = &key[prefix..];
+    let len = u16::try_from(suffix.len())
+        .map_err(|_| invalid_input("front-coded suffix too large"))?;
+    out.extend_from_slice(&(prefix as u16).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(suffix);
+    Ok(())
+}
+
+fn invalid_input(message: &'static str) -> io::Error
+{
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn common_prefix_len(a: &[u8], b: &[u8]) -> usize
@@ -625,18 +594,6 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize
         i += 1;
     }
     i
-}
-
-fn write_u16(out: &mut Vec<u8>, value: u16) -> io::Result<()>
-{
-    out.extend_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
-fn write_u32(out: &mut Vec<u8>, value: u32) -> io::Result<()>
-{
-    out.extend_from_slice(&value.to_le_bytes());
-    Ok(())
 }
 
 fn read_u16(offset: &mut usize, bytes: &[u8]) -> Option<u16>

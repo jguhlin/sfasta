@@ -1,7 +1,6 @@
 use super::{
     Key, Value,
     codec::{
-        encode_front_coded_string_u32,
         encode_front_coded_string_u32_with_restart,
     },
     compression::{CompressionConfig, CompressionTransform, CompressionType},
@@ -188,33 +187,12 @@ where
     }
 
     /// Enables front-coded leaf pages for `Vec<u8> -> u32` mappings.
-    pub fn with_front_coded_string_u32_leaves(mut self) -> Self
+    pub fn with_front_coded_string_u32_leaves(self) -> Self
     where
         K: AsRef<[u8]>,
         V: Into<u32> + Copy,
     {
-        let serializer = move |keys: &[K], values: &[V]| {
-            if keys.len() != values.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "leaf key/value length mismatch",
-                ));
-            }
-
-            let mut pairs = Vec::with_capacity(keys.len());
-            for (key, value) in keys.iter().zip(values.iter()) {
-                pairs.push((key.as_ref().to_vec(), (*value).into()));
-            }
-
-            let mut buf = encode_front_coded_string_u32(pairs)?;
-            buf.insert(0, 0x46);
-            Ok(buf)
-        };
-
-        self.leaf_serializer =
-            LeafSerializer::FrontCodedStringU32(Box::new(serializer));
-        self.front_coded_leaves = true;
-        self
+        self.with_front_coded_string_u32_leaves_with_restart(0)
     }
 
     /// Enables front-coded leaf pages with a custom restart interval.
@@ -234,15 +212,11 @@ where
                 ));
             }
 
-            let mut pairs = Vec::with_capacity(keys.len());
-            for (key, value) in keys.iter().zip(values.iter()) {
-                pairs.push((key.as_ref().to_vec(), (*value).into()));
-            }
-
-            let mut buf = encode_front_coded_string_u32_with_restart(
-                pairs,
-                Some(interval),
-            )?;
+            let pairs = keys.iter().zip(values).map(|(key, value)| {
+                (key.as_ref(), (*value).into())
+            });
+            let mut buf =
+                encode_front_coded_string_u32_with_restart(pairs, Some(interval))?;
             buf.insert(0, 0x46);
             Ok(buf)
         };
