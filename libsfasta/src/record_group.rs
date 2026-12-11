@@ -1487,6 +1487,72 @@ fn add_accounted_bytes(total: &mut u64, value: u64) -> io::Result<()>
     Ok(())
 }
 
+struct GroupPayloadHeader {
+    payload_end: u64,
+    ids_len: u64,
+    headers_len: u64,
+    sequences_len: u64,
+    qualities_len: u64,
+    metadata_len: u64,
+    sequence_chunk_count: usize,
+    quality_chunk_count: usize,
+}
+
+impl GroupPayloadHeader {
+    fn read(
+        input: &mut (impl Read + Seek),
+        group: &GroupMeta,
+    ) -> io::Result<Self> {
+        let payload_end = group
+            .payload_offset
+            .checked_add(group.payload_len)
+            .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record-group payload range overflow",
+            )
+        })?;
+        if group.payload_len < GROUP_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record-group header exceeds its payload",
+            ));
+        }
+
+        input.seek(SeekFrom::Start(group.payload_offset))?;
+        expect_magic(input, GROUP_MAGIC)?;
+        let record_count = read_u32(input)?;
+        let ids_len = read_u64(input)?;
+        let headers_len = read_u64(input)?;
+        let sequences_len = read_u64(input)?;
+        let qualities_len = read_u64(input)?;
+        let metadata_len = read_u64(input)?;
+        let sequence_metadata_len = read_u64(input)?;
+        let sequence_chunk_count = read_u32(input)?;
+        let quality_chunk_count = read_u32(input)?;
+        if record_count != group.record_count
+            || sequences_len != u64::from(group.sequences_len)
+            || sequence_metadata_len != u64::from(group.sequence_metadata_len)
+            || sequence_chunk_count != group.sequence_chunk_count
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record-group header does not match its table row",
+            ));
+        }
+        Ok(Self {
+            payload_end,
+            ids_len,
+            headers_len,
+            sequences_len,
+            qualities_len,
+            metadata_len,
+            sequence_chunk_count: sequence_chunk_count as usize,
+            quality_chunk_count: quality_chunk_count as usize,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CompressedLaneAccounting
 {
@@ -1610,6 +1676,77 @@ where
         payload_bytes: compressed_bytes,
         uncompressed_bytes,
     })
+}
+
+fn account_group_payload(
+    input: &mut (impl Read + Seek),
+    group: &GroupMeta,
+) -> io::Result<RecordGroupSizeAccounting> {
+    let header = GroupPayloadHeader::read(input, group)?;
+    let end = header.payload_end;
+    let ids = account_compressed_lane(input, end, "ID")?;
+    let headers = account_compressed_lane(input, end, "header")?;
+    let metadata = account_compressed_lane(input, end, "metadata")?;
+    let sequence_metadata =
+        account_compressed_lane(input, end, "sequence metadata")?;
+    if sequence_metadata.payload_offset != group.sequence_metadata_offset
+        || sequence_metadata.compressed_bytes
+            != u64::from(group.sequence_metadata_compressed_len)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group sequence metadata does not match its table row",
+        ));
+    }
+    let sequences = account_chunked_lane(
+        input,
+        header.sequence_chunk_count,
+        end,
+        "sequence",
+    )?;
+    if sequences.uncompressed_bytes != header.sequences_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group sequence chunks do not cover their lane",
+        ));
+    }
+    let qualities = account_chunked_lane(
+        input,
+        header.quality_chunk_count,
+        end,
+        "quality",
+    )?;
+    if qualities.uncompressed_bytes != header.qualities_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group quality chunks do not cover their lane",
+        ));
+    }
+    if input.stream_position()? != end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group payload length does not match its lanes",
+        ));
+    }
+    let accounting = RecordGroupSizeAccounting {
+        group_header_bytes: GROUP_HEADER_BYTES,
+        ids_bytes: ids.total_bytes,
+        headers_bytes: headers.total_bytes,
+        record_metadata_bytes: metadata.total_bytes,
+        sequence_metadata_bytes: sequence_metadata.total_bytes,
+        sequence_chunk_metadata_bytes: sequences.metadata_bytes,
+        sequence_payload_bytes: sequences.payload_bytes,
+        quality_chunk_metadata_bytes: qualities.metadata_bytes,
+        quality_payload_bytes: qualities.payload_bytes,
+        ..RecordGroupSizeAccounting::default()
+    };
+    if accounting.group_payload_bytes()? != group.payload_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group payload accounting does not reconcile",
+        ));
+    }
+    Ok(accounting)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1740,6 +1877,32 @@ impl RecordGroupStore
     where
         R: Read + Seek,
     {
+        let mut accounting = self.directory_accounting()?;
+        for group in &self.groups {
+            accounting.add_group(&account_group_payload(input, group)?)?;
+        }
+        accounting.accounted_bytes = accounting.component_bytes()?;
+        accounting.residual_bytes = self
+            .total_bytes
+            .checked_sub(accounting.accounted_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record-group components exceed the section size",
+                )
+            })?;
+        if let Some(expected) = self.persisted_accounting
+            && accounting != expected
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "exact record-group accounting does not match the persisted summary",
+            ));
+        }
+        Ok(accounting)
+    }
+
+    fn directory_accounting(&self) -> io::Result<RecordGroupSizeAccounting> {
         let group_table_bytes = u64::try_from(self.groups.len())
             .ok()
             .and_then(|count| count.checked_mul(GROUP_TABLE_ROW_BYTES))
@@ -1814,180 +1977,6 @@ impl RecordGroupStore
             }
         }
 
-        for group in &self.groups {
-            let payload_end = group
-                .payload_offset
-                .checked_add(group.payload_len)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group payload range overflow",
-                    )
-                })?;
-            input.seek(SeekFrom::Start(group.payload_offset))?;
-            expect_magic(input, GROUP_MAGIC)?;
-            let record_count = read_u32(input)?;
-            let _ids_len = read_u64(input)?;
-            let _headers_len = read_u64(input)?;
-            let sequences_len = read_u64(input)?;
-            let qualities_len = read_u64(input)?;
-            let _record_metadata_len = read_u64(input)?;
-            let sequence_metadata_len = read_u64(input)?;
-            let sequence_chunk_count = read_u32(input)? as usize;
-            let quality_chunk_count = read_u32(input)? as usize;
-
-            let expected_header_end = group
-                .payload_offset
-                .checked_add(GROUP_HEADER_BYTES)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group header range overflow",
-                    )
-                })?;
-            if input.stream_position()? != expected_header_end
-                || expected_header_end > payload_end
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group header exceeds its payload",
-                ));
-            }
-            if record_count != group.record_count
-                || sequences_len != u64::from(group.sequences_len)
-                || sequence_metadata_len
-                    != u64::from(group.sequence_metadata_len)
-                || sequence_chunk_count != group.sequence_chunk_count as usize
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group header does not match its table row",
-                ));
-            }
-
-            let ids = account_compressed_lane(input, payload_end, "ID")?;
-            let headers =
-                account_compressed_lane(input, payload_end, "header")?;
-            let record_metadata =
-                account_compressed_lane(input, payload_end, "metadata")?;
-            let sequence_metadata = account_compressed_lane(
-                input,
-                payload_end,
-                "sequence metadata",
-            )?;
-            if sequence_metadata.payload_offset
-                != group.sequence_metadata_offset
-                || sequence_metadata.compressed_bytes
-                    != u64::from(group.sequence_metadata_compressed_len)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group sequence metadata does not match its table row",
-                ));
-            }
-
-            let sequences = account_chunked_lane(
-                input,
-                sequence_chunk_count,
-                payload_end,
-                "sequence",
-            )?;
-            if sequences.uncompressed_bytes != sequences_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group sequence chunks do not cover their lane",
-                ));
-            }
-            let qualities = account_chunked_lane(
-                input,
-                quality_chunk_count,
-                payload_end,
-                "quality",
-            )?;
-            if qualities.uncompressed_bytes != qualities_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group quality chunks do not cover their lane",
-                ));
-            }
-            if input.stream_position()? != payload_end {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload length does not match its lanes",
-                ));
-            }
-
-            let accounted_group_bytes = checked_sum_bytes(&[
-                GROUP_HEADER_BYTES,
-                ids.total_bytes,
-                headers.total_bytes,
-                record_metadata.total_bytes,
-                sequence_metadata.total_bytes,
-                sequences.metadata_bytes,
-                sequences.payload_bytes,
-                qualities.metadata_bytes,
-                qualities.payload_bytes,
-            ])?;
-            if accounted_group_bytes != group.payload_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload accounting does not reconcile",
-                ));
-            }
-
-            add_accounted_bytes(
-                &mut accounting.group_header_bytes,
-                GROUP_HEADER_BYTES,
-            )?;
-            add_accounted_bytes(&mut accounting.ids_bytes, ids.total_bytes)?;
-            add_accounted_bytes(
-                &mut accounting.headers_bytes,
-                headers.total_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.record_metadata_bytes,
-                record_metadata.total_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.sequence_metadata_bytes,
-                sequence_metadata.total_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.sequence_chunk_metadata_bytes,
-                sequences.metadata_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.sequence_payload_bytes,
-                sequences.payload_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.quality_chunk_metadata_bytes,
-                qualities.metadata_bytes,
-            )?;
-            add_accounted_bytes(
-                &mut accounting.quality_payload_bytes,
-                qualities.payload_bytes,
-            )?;
-        }
-
-        accounting.accounted_bytes = accounting.component_bytes()?;
-        accounting.residual_bytes = self
-            .total_bytes
-            .checked_sub(accounting.accounted_bytes)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group components exceed the section size",
-                )
-            })?;
-        if let Some(expected) = self.persisted_accounting
-            && accounting != expected
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "exact record-group accounting does not match the persisted summary",
-            ));
-        }
         Ok(accounting)
     }
 
@@ -4006,35 +3995,24 @@ impl RecordGroupStore
         }
 
         let meta = &self.groups[group_index];
-        input.seek(SeekFrom::Start(meta.payload_offset))?;
-        expect_magic(input, GROUP_MAGIC)?;
-        let record_count = read_u32(input)? as usize;
-        validate_len(record_count, meta.record_count as usize)?;
-        let ids_len = read_usize(input, "ID lane length")?;
-        let headers_len = read_usize(input, "header lane length")?;
-        let sequences_len = read_usize(input, "sequence lane length")?;
-        let qualities_len = read_usize(input, "quality lane length")?;
-        let metadata_len = read_usize(input, "metadata lane length")?;
-        let _sequence_metadata_len =
-            read_usize(input, "sequence metadata lane length")?;
-        let sequence_chunk_count = read_u32(input)? as usize;
-        let quality_chunk_count = read_u32(input)? as usize;
+        let header = GroupPayloadHeader::read(input, meta)?;
+        let record_count = meta.record_count as usize;
+        let ids_len = lane_len(header.ids_len, "ID lane length")?;
+        let headers_len = lane_len(header.headers_len, "header lane length")?;
+        let sequences_len =
+            lane_len(header.sequences_len, "sequence lane length")?;
+        let qualities_len =
+            lane_len(header.qualities_len, "quality lane length")?;
+        let metadata_len =
+            lane_len(header.metadata_len, "metadata lane length")?;
         let ids = read_compressed_lane(input, &self.codecs.ids, ids_len)?;
         let headers =
             read_compressed_lane(input, &self.codecs.headers, headers_len)?;
         let metadata =
             read_compressed_lane(input, &self.codecs.metadata, metadata_len)?;
         skip_compressed_lane(input)?;
-        let sequence_chunks = read_chunk_table(input, sequence_chunk_count)?;
-        let payload_end = meta
-            .payload_offset
-            .checked_add(meta.payload_len)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload range overflow",
-                )
-            })?;
+        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count)?;
+        let payload_end = header.payload_end;
         let sequence_payload_start = input.stream_position()?;
         let sequence_payload_end = validate_chunk_layout(
             &sequence_chunks,
@@ -4043,7 +4021,7 @@ impl RecordGroupStore
             payload_end,
         )?;
         input.seek(SeekFrom::Start(sequence_payload_end))?;
-        let quality_chunks = read_chunk_table(input, quality_chunk_count)?;
+        let quality_chunks = read_chunk_table(input, header.quality_chunk_count)?;
         let quality_payload_start = input.stream_position()?;
         let quality_payload_end = validate_chunk_layout(
             &quality_chunks,
@@ -4278,18 +4256,16 @@ impl RecordGroupStore
         R: Read + Seek,
     {
         let meta = &self.groups[group_index];
-        input.seek(SeekFrom::Start(meta.payload_offset))?;
-        expect_magic(input, GROUP_MAGIC)?;
-        let record_count = read_u32(input)? as usize;
-        let ids_len = read_usize(input, "ID lane length")?;
-        let headers_len = read_usize(input, "header lane length")?;
-        let sequences_len = read_usize(input, "sequence lane length")?;
-        let qualities_len = read_usize(input, "quality lane length")?;
-        let metadata_len = read_usize(input, "metadata lane length")?;
-        let _sequence_metadata_len =
-            read_usize(input, "sequence metadata lane length")?;
-        let sequence_chunk_count = read_u32(input)? as usize;
-        let quality_chunk_count = read_u32(input)? as usize;
+        let header = GroupPayloadHeader::read(input, meta)?;
+        let record_count = meta.record_count as usize;
+        let ids_len = lane_len(header.ids_len, "ID lane length")?;
+        let headers_len = lane_len(header.headers_len, "header lane length")?;
+        let sequences_len =
+            lane_len(header.sequences_len, "sequence lane length")?;
+        let qualities_len =
+            lane_len(header.qualities_len, "quality lane length")?;
+        let metadata_len =
+            lane_len(header.metadata_len, "metadata lane length")?;
         let ids = read_compressed_lane(input, &self.codecs.ids, ids_len)?;
         let headers =
             read_compressed_lane(input, &self.codecs.headers, headers_len)?;
@@ -4308,16 +4284,8 @@ impl RecordGroupStore
             qualities_len,
         )?;
 
-        let sequence_chunks = read_chunk_table(input, sequence_chunk_count)?;
-        let payload_end = meta
-            .payload_offset
-            .checked_add(meta.payload_len)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload range overflow",
-                )
-            })?;
+        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count)?;
+        let payload_end = header.payload_end;
         let sequence_payload_start = input.stream_position()?;
         let sequence_payload_end = validate_chunk_layout(
             &sequence_chunks,
@@ -4333,7 +4301,7 @@ impl RecordGroupStore
         )?;
         debug_assert_eq!(input.stream_position()?, sequence_payload_end);
 
-        let quality_chunks = read_chunk_table(input, quality_chunk_count)?;
+        let quality_chunks = read_chunk_table(input, header.quality_chunk_count)?;
         let quality_payload_start = input.stream_position()?;
         let quality_payload_end = validate_chunk_layout(
             &quality_chunks,
@@ -6621,7 +6589,12 @@ fn read_u64<R: Read>(input: &mut R) -> io::Result<u64>
 
 fn read_usize<R: Read>(input: &mut R, description: &str) -> io::Result<usize>
 {
-    usize::try_from(read_u64(input)?).map_err(|_| {
+    lane_len(read_u64(input)?, description)
+}
+
+fn lane_len(value: u64, description: &str) -> io::Result<usize>
+{
+    usize::try_from(value).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("record-group {description} exceeds platform limits"),
@@ -7347,6 +7320,41 @@ mod tests
                 .expect("sum record-group components"),
             store.total_bytes()
         );
+    }
+
+    #[test]
+    fn fastq_export_rejects_a_group_count_inconsistent_with_the_directory() {
+        let mut input = Cursor::new(Vec::new());
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None);
+        writer
+            .push(
+                &mut input,
+                RecordGroupRecord {
+                    id: b"read".to_vec(),
+                    sequence: b"ACGT".to_vec(),
+                    qualities: Some(b"IIII".to_vec()),
+                    ..RecordGroupRecord::default()
+                },
+            )
+            .unwrap();
+        let offset = writer.finish(&mut input).unwrap();
+        let mut store =
+            RecordGroupStore::from_reader(&mut input, offset).unwrap();
+        let group_count_field =
+            store.groups[0].payload_offset as usize + GROUP_MAGIC.len();
+        input.get_mut()[group_count_field..group_count_field + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+
+        let mut output = Vec::new();
+        let error = store
+            .write_fastq_range(&mut input, &mut output, 0, 1)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "record-group header does not match its table row"
+        );
+        assert!(output.is_empty());
     }
 
     #[test]

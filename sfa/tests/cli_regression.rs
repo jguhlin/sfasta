@@ -395,37 +395,37 @@ fn cli_early_failure_preserves_destination_and_leaves_no_temporary_file()
 
     let malformed_input = dir.join("malformed.fastq");
     let malformed_output = dir.join("malformed.sfasta");
-    fs::write(
-        &malformed_input,
-        b"@valid\nACGT\n+\nIIII\n@truncated\nACGT\n+\nII\n",
-    )
-    .expect("write malformed FASTQ");
-    fs::write(&malformed_output, b"keep this destination")
-        .expect("write malformed-output sentinel");
-    let stderr = run_err({
-        let mut cmd = Command::new(sfa_bin());
-        cmd.arg("convert")
-            .arg("--threads")
-            .arg("2")
-            .arg("--output")
-            .arg(malformed_output.as_os_str())
-            .arg("--temp-dir")
-            .arg(staging_dir.as_os_str())
-            .arg(malformed_input.as_os_str());
-        cmd
-    });
-    assert!(stderr.contains("Unable to convert"));
-    assert!(stderr.contains("unable to parse FASTA/Q record"));
-    assert_eq!(
-        fs::read(&malformed_output).expect("read malformed-output sentinel"),
-        b"keep this destination"
-    );
-    assert_eq!(
-        fs::read_dir(&staging_dir)
-            .expect("read staging dir after failed conversion")
-            .count(),
-        0
-    );
+    for valid_records in [1, 2049] {
+        let mut fastq = b"@valid\nACGT\n+\nIIII\n".repeat(valid_records);
+        fastq.extend_from_slice(b"@truncated\nACGT\n+\nII\n");
+        fs::write(&malformed_input, fastq).expect("write malformed FASTQ");
+        fs::write(&malformed_output, b"keep this destination")
+            .expect("write malformed-output sentinel");
+        let stderr = run_err({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("convert")
+                .arg("--threads")
+                .arg("2")
+                .arg("--output")
+                .arg(malformed_output.as_os_str())
+                .arg("--temp-dir")
+                .arg(staging_dir.as_os_str())
+                .arg(malformed_input.as_os_str());
+            cmd
+        });
+        assert!(stderr.contains("Unable to convert"));
+        assert!(stderr.contains("unable to parse FASTA/Q record"));
+        assert_eq!(
+            fs::read(&malformed_output).expect("read malformed-output sentinel"),
+            b"keep this destination"
+        );
+        assert_eq!(
+            fs::read_dir(&staging_dir)
+                .expect("read staging dir after failed conversion")
+                .count(),
+            0
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

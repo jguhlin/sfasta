@@ -785,33 +785,40 @@ where
     })
 }
 
-fn parse_header_with_profile<R>(
-    input: &mut R,
-) -> io::Result<(
-    CompressionProfileKind,
-    DirectoryOnDisk,
-    Parameters,
-    Metadata,
-    Vec<CompressionProfile>,
-)>
-where
-    R: Read + Seek,
-{
-    let profile = read_profile_id(input)?;
-    let directory = read_directory_on_disk(input)?;
-    let parameters = read_parameters(input)?;
-    let metadata = read_metadata(input)?;
+struct ParsedArchiveHeader {
+    compression_profile: CompressionProfileKind,
+    directory: DirectoryOnDisk,
+    parameters: Parameters,
+    metadata: Metadata,
+    profiles: Vec<CompressionProfile>,
+}
 
-    let compression_profiles = read_profile_table(input)
-        .unwrap_or_else(|_| vec![CompressionProfile::preset_default()]);
+impl ParsedArchiveHeader {
+    fn read<R: Read + Seek>(input: &mut R) -> io::Result<Self> {
+        Ok(Self {
+            compression_profile: read_profile_id(input)?,
+            directory: read_directory_on_disk(input)?,
+            parameters: read_parameters(input)?,
+            metadata: read_metadata(input)?,
+            profiles: read_profile_table(input)
+                .unwrap_or_else(|_| vec![CompressionProfile::preset_default()]),
+        })
+    }
 
-    Ok((
-        profile,
-        directory,
-        parameters,
-        metadata,
-        compression_profiles,
-    ))
+    fn active_profile(&self) -> std::borrow::Cow<'_, CompressionProfile> {
+        self.profiles
+            .get(usize::from(self.compression_profile.to_u8()))
+            .or_else(|| self.profiles.first())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| {
+                std::borrow::Cow::Owned(CompressionProfile::preset_default())
+            })
+    }
+
+    fn record_group_offset(&self) -> Option<u64> {
+        (self.directory.seqlocs_loc == 0 && self.directory.sequences_loc != 0)
+            .then_some(self.directory.sequences_loc)
+    }
 }
 
 fn inspect_block_store<R>(
@@ -948,12 +955,17 @@ pub fn inspect_sfasta_file_exact<P: AsRef<std::path::Path>>(
 fn inspect_sfasta_file_with_mode(
     path: &std::path::Path,
     exact_record_groups: bool,
-) -> Result<SfastaFileStats, String>
-{
-    let file_bytes = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    let mut input = std::io::BufReader::new(
-        std::fs::File::open(path).map_err(|e| e.to_string())?,
-    );
+) -> Result<SfastaFileStats, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    inspect_open_sfasta(file, exact_record_groups)
+}
+
+fn inspect_open_sfasta(
+    file: std::fs::File,
+    exact_record_groups: bool,
+) -> Result<SfastaFileStats, String> {
+    let file_bytes = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut input = std::io::BufReader::new(file);
 
     let mut magic = [0u8; 6];
     input.read_exact(&mut magic).map_err(|e| e.to_string())?;
@@ -969,38 +981,27 @@ fn inspect_sfasta_file_with_mode(
         ));
     }
 
-    let (
-        compression_profile,
-        directory,
-        parameters,
-        _metadata,
-        compression_profiles,
-    ) = parse_header_with_profile(&mut input).map_err(|e| {
-        format!("Unsupported SFASTA header layout for version 1: {e}")
+    let header = ParsedArchiveHeader::read(&mut input).map_err(|error| {
+        format!("Unsupported SFASTA header layout for version 1: {error}")
     })?;
-
+    let directory = &header.directory;
     directory.sanity_check(file_bytes)?;
-    let header_bytes = input.stream_position().map_err(|e| e.to_string())?;
+    let header_bytes =
+        input.stream_position().map_err(|error| error.to_string())?;
+    let active_profile = header.active_profile();
+    let record_group_offset = header.record_group_offset();
 
-    let default_profile = CompressionProfile::preset_default();
-    let active_profile = compression_profiles
-        .get(usize::from(compression_profile.to_u8()))
-        .or_else(|| compression_profiles.first())
-        .unwrap_or(&default_profile);
-
-    let is_record_group_file =
-        directory.seqlocs_loc == 0 && directory.sequences_loc > 0;
-
-    let sequences = if directory.sequences_loc > 0 && !is_record_group_file {
-        let offset = directory.sequences_loc;
-        Some(inspect_block_store(
-            &mut input,
-            offset,
-            &active_profile.data.sequence,
-        )?)
-    } else {
-        None
-    };
+    let sequences =
+        if directory.sequences_loc > 0 && record_group_offset.is_none() {
+            let offset = directory.sequences_loc;
+            Some(inspect_block_store(
+                &mut input,
+                offset,
+                &active_profile.data.sequence,
+            )?)
+        } else {
+            None
+        };
 
     let ids = if directory.ids_loc > 0 {
         let offset = directory.ids_loc;
@@ -1057,14 +1058,14 @@ fn inspect_sfasta_file_with_mode(
             page_target_records: store.page_target_records(),
             restart_interval: store.restart_interval(),
             compression: store.compression_config().clone(),
-            fixed_layouts: store.fixed_layout_stats(parameters.block_size),
+            fixed_layouts: store
+                .fixed_layout_stats(header.parameters.block_size),
         })
     } else {
         None
     };
 
-    let record_groups = if is_record_group_file {
-        let offset = directory.sequences_loc;
+    let record_groups = if let Some(offset) = record_group_offset {
         let store = RecordGroupStore::from_reader(&mut input, offset)
             .map_err(|e| e.to_string())?;
         let accounting = if exact_record_groups {
@@ -1164,7 +1165,7 @@ fn inspect_sfasta_file_with_mode(
     Ok(SfastaFileStats {
         file_bytes,
         version,
-        compression_profile,
+        compression_profile: header.compression_profile,
         header_bytes,
         sequences,
         ids,
@@ -5165,222 +5166,167 @@ impl<'sfa> SfastaParser<'sfa>
         Self::open_from_buffer(reader)
     }
 
-    // NOTE: parallel load path can be revisited if needed.
     /// Open an `.sfasta` reader from any `Read + Seek` buffer.
-    pub fn open_from_buffer<R>(mut in_buf: R) -> Result<Sfasta<'sfa>, String>
+    pub fn open_from_buffer<R>(mut input: R) -> Result<Sfasta<'sfa>, String>
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
     {
-        // Confirm buffer is a reasonable size. 128 is random but maybe
-        // acceptable size...
-        let buffer_length = in_buf
-            .seek(SeekFrom::End(0))
-            .map_err(|error| format!("Unable to determine SFASTA length: {error}"))?;
+        let buffer_length = input.seek(SeekFrom::End(0)).map_err(|error| {
+            format!("Unable to determine SFASTA length: {error}")
+        })?;
         if buffer_length < 128 {
-            return Result::Err(
-                "File is too small to be a valid SFASTA".to_string(),
-            );
+            return Err("File is too small to be a valid SFASTA".to_string());
         }
 
-        in_buf
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| format!("Unable to rewind SFASTA input: {error}"))?;
+        input.seek(SeekFrom::Start(0)).map_err(|error| {
+            format!("Unable to rewind SFASTA input: {error}")
+        })?;
+        let version = Self::read_open_preamble(&mut input)?;
+        let header =
+            ParsedArchiveHeader::read(&mut input).map_err(|error| {
+                format!(
+                    "Unsupported SFASTA header layout for version 1: {error}"
+                )
+            })?;
+        header
+            .directory
+            .sanity_check(buffer_length)
+            .map_err(|error| format!("Invalid SFASTA directory: {error}"))?;
 
-        let mut sfasta_marker: [u8; 6] = [0; 6];
-        match in_buf.read_exact(&mut sfasta_marker) {
-            Ok(_) => (),
-            Err(x) => return Result::Err(format!("Invalid file. {x}")),
+        let mut sfasta = Sfasta {
+            version,
+            compression_profile: header.compression_profile,
+            directory: header.directory.clone().into(),
+            parameters: Some(header.parameters.clone()),
+            ..Default::default()
         };
+        if let Some(offset) = header.record_group_offset() {
+            sfasta.record_groups = Some(
+                RecordGroupStore::from_reader(&mut input, offset).map_err(
+                    |error| {
+                        format!("Error reading SFASTA record groups: {error}")
+                    },
+                )?,
+            );
+        } else {
+            Self::load_legacy_stores(
+                &mut sfasta,
+                &mut input,
+                &header.active_profile(),
+            )?;
+        }
+        sfasta.metadata = Some(header.metadata);
+        sfasta.buf = Some(RwLock::new(Box::new(input)));
+        log::info!("File open complete");
+        Ok(sfasta)
+    }
 
-        log::info!("Sfasta marker present");
-
-        if sfasta_marker != "sfasta".as_bytes() {
-            return Result::Err(
+    fn read_open_preamble(input: &mut impl Read) -> Result<u64, String> {
+        let mut magic = [0; 6];
+        input
+            .read_exact(&mut magic)
+            .map_err(|error| format!("Invalid file. {error}"))?;
+        if &magic != b"sfasta" {
+            return Err(
                 "Invalid SFASTA Format. File is missing sfasta magic bytes."
                     .to_string(),
             );
         }
-
-        let version = match read_u64_le(&mut in_buf) {
-            Ok(x) => x,
-            Err(y) => {
-                return Err(format!("Error reading SFASTA version: {y}"));
-            }
-        };
+        let version = read_u64_le(input).map_err(|error| {
+            format!("Error reading SFASTA version: {error}")
+        })?;
         if version != SFASTA_FORMAT_VERSION {
-            return Result::Err(format!(
-                "Invalid SFASTA Format. File is version {} but this library only supports version 1",
-                version
+            return Err(format!(
+                "Invalid SFASTA Format. File is version {version} but this library only supports version {SFASTA_FORMAT_VERSION}"
             ));
         }
+        Ok(version)
+    }
 
-        let (
-            compression_profile,
-            directory,
-            parameters,
-            metadata,
-            compression_profiles,
-        ) = parse_header_with_profile(&mut in_buf).map_err(|x| {
-            format!("Unsupported SFASTA header layout for version 1: {x}")
-        })?;
-        let default_profile = CompressionProfile::preset_default();
-        let active_profile = compression_profiles
-            .get(usize::from(compression_profile.to_u8()))
-            .or_else(|| compression_profiles.first())
-            .unwrap_or(&default_profile);
+    fn load_legacy_stores<R: Read + Seek + Send + Sync + BufRead>(
+        sfasta: &mut Sfasta<'sfa>,
+        input: &mut R,
+        profile: &CompressionProfile,
+    ) -> Result<(), String> {
+        let directory = &sfasta.directory;
+        sfasta.index = directory
+            .index_loc
+            .map(|offset| {
+                IdIndex::from_buffer(input, offset.get()).map_err(|error| {
+                    format!("Error reading SFASTA id index: {error}")
+                })
+            })
+            .transpose()?;
 
-        // NOTE: with future versioned formats, parsing should be branched
-        // here. different things when we inevitabily introduce
-        // incompatabilities...
+        let offset = directory
+            .seqlocs_loc
+            .ok_or("Invalid SFASTA directory: missing SeqLocs section")?;
+        sfasta.seqlocs =
+            Some(SeqLocsStore::from_existing(offset.get(), input).map_err(
+                |error| format!("Error reading SFASTA seqlocs: {error}"),
+            )?);
 
-        let mut sfasta = Sfasta {
-            version,
-            compression_profile,
-            parameters: Some(parameters),
-            metadata: Some(metadata),
-            ..Default::default()
-        };
+        let offset = directory.sequences_loc.ok_or(
+            "Invalid SFASTA directory: missing sequence blocks section",
+        )?;
+        sfasta.sequenceblocks = Some(Self::load_legacy_blocks(
+            input,
+            offset.get(),
+            &profile.data.sequence,
+            "sequence",
+        )?);
+        sfasta.scoresblocks = directory
+            .scores_loc
+            .map(|offset| {
+                Self::load_legacy_blocks(
+                    input,
+                    offset.get(),
+                    &profile.data.quality,
+                    "score",
+                )
+            })
+            .transpose()?;
 
-        match directory.sanity_check(buffer_length) {
-            Ok(_) => (),
-            Err(x) => {
-                return Result::Err(format!("Invalid SFASTA directory: {x}"));
-            }
-        }
+        sfasta.headers = directory.headers_loc.map(|offset| {
+            StringBlockStore::from_buffer_with_compression_config(input, offset.get(), Some(&profile.data.headers))
+                .map_err(|error| format!("Error reading SFASTA headers - StringBlockStore: {error}"))
+        }).transpose()?;
+        sfasta.ids = directory
+            .ids_loc
+            .map(|offset| {
+                OrdinalIdStore::from_buffer(offset.get(), input).map_err(
+                    |error| format!("Error reading SFASTA ids: {error}"),
+                )
+            })
+            .transpose()?;
+        sfasta.masking = directory
+            .masking_loc
+            .map(|offset| {
+                Masking::from_buffer_with_compression_config(
+                    input,
+                    offset.get(),
+                    Some(&profile.data.masking),
+                )
+                .map_err(|error| {
+                    format!("Error reading SFASTA masking: {error}")
+                })
+            })
+            .transpose()?;
+        Ok(())
+    }
 
-        sfasta.directory = directory.into();
-
-        if sfasta.directory.seqlocs_loc.is_none()
-            && let Some(record_groups_loc) = sfasta.directory.sequences_loc
-        {
-            let record_groups = RecordGroupStore::from_reader(
-                &mut in_buf,
-                record_groups_loc.get(),
-            )
-            .map_err(|x| format!("Error reading SFASTA record groups: {x}"))?;
-            sfasta.record_groups = Some(record_groups);
-            sfasta.buf = Some(RwLock::new(Box::new(in_buf)));
-            log::info!("Record-group file open complete");
-            return Ok(sfasta);
-        }
-
-        log::info!("Loading Index");
-        if let Some(index_loc) = sfasta.directory.index_loc {
-            let index = IdIndex::from_buffer(&mut in_buf, index_loc.get())
-                .map_err(|x| format!("Error reading SFASTA id index: {x}"))?;
-            sfasta.index = Some(index);
-        } else {
-            sfasta.index = None;
-        }
-
-        let seqlocs_loc = sfasta.directory.seqlocs_loc.ok_or_else(|| {
-            "Invalid SFASTA directory: missing SeqLocs section".to_string()
-        })?;
-        log::info!("SeqLocs");
-        let seqlocs =
-            match SeqLocsStore::from_existing(seqlocs_loc.get(), &mut in_buf) {
-                Ok(x) => x,
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA seqlocs: {y}"
-                    ));
-                }
-            };
-        sfasta.seqlocs = Some(seqlocs);
-
-        let sequences_loc =
-            sfasta.directory.sequences_loc.ok_or_else(|| {
-                "Invalid SFASTA directory: missing sequence blocks section"
-                    .to_string()
-            })?;
-        let sequenceblocks =
-            BytesBlockStore::from_buffer_with_compression_config(
-                &mut in_buf,
-                sequences_loc.get(),
-                Some(&active_profile.data.sequence),
-            );
-
-        if sequenceblocks.is_err() {
-            return Result::Err(format!(
-                "Error reading SFASTA sequence blocks: {:?}",
-                sequenceblocks.err()
-            ));
-        }
-
-        sfasta.sequenceblocks = Some(sequenceblocks.unwrap());
-
-        if let Some(scores_loc) = sfasta.directory.scores_loc {
-            let scoresblocks =
-                BytesBlockStore::from_buffer_with_compression_config(
-                    &mut in_buf,
-                    scores_loc.get(),
-                    Some(&active_profile.data.quality),
-                );
-
-            if scoresblocks.is_err() {
-                return Result::Err(format!(
-                    "Error reading SFASTA score blocks: {:?}",
-                    scoresblocks.err()
-                ));
-            }
-
-            sfasta.scoresblocks = Some(scoresblocks.unwrap());
-        }
-
-        log::info!("Opening Headers");
-        if let Some(headers_loc) = sfasta.directory.headers_loc {
-            let headers =
-                match StringBlockStore::from_buffer_with_compression_config(
-                    &mut in_buf,
-                    headers_loc.get(),
-                    Some(&active_profile.data.headers),
-                ) {
-                    Ok(x) => x,
-                    Err(y) => {
-                        return Result::Err(format!(
-                            "Error reading SFASTA headers - StringBlockStore: {y}"
-                        ));
-                    }
-                };
-
-            sfasta.headers = Some(headers);
-        }
-
-        log::info!("Opening IDs");
-        if let Some(ids_loc) = sfasta.directory.ids_loc {
-            let ids =
-                match OrdinalIdStore::from_buffer(ids_loc.get(), &mut in_buf) {
-                    Ok(x) => x,
-                    Err(y) => {
-                        return Result::Err(format!(
-                            "Error reading SFASTA ids: {y}"
-                        ));
-                    }
-                };
-            sfasta.ids = Some(ids);
-        }
-
-        log::info!("Opening Masking");
-        if let Some(masking_loc) = sfasta.directory.masking_loc {
-            sfasta.masking = match Masking::from_buffer_with_compression_config(
-                &mut in_buf,
-                masking_loc.get(),
-                Some(&active_profile.data.masking),
-            ) {
-                Ok(x) => Some(x),
-                Err(y) => {
-                    return Result::Err(format!(
-                        "Error reading SFASTA masking: {y}"
-                    ));
-                }
-            };
-        }
-
-        log::info!("Storing buf");
-        sfasta.buf = Some(RwLock::new(Box::new(in_buf)));
-
-        log::info!("File open complete");
-        Ok(sfasta)
+    fn load_legacy_blocks<R: Read + Seek + Send + Sync + BufRead>(
+        input: &mut R,
+        offset: u64,
+        config: &CompressionConfig,
+        lane: &str,
+    ) -> Result<BytesBlockStore, String> {
+        BytesBlockStore::from_buffer_with_compression_config(
+            input,
+            offset,
+            Some(config),
+        )
+        .map_err(|error| format!("Error reading SFASTA {lane} blocks: {error}"))
     }
 
     /// Open a file and execute many ID lookups in parallel.
@@ -7681,6 +7627,22 @@ mod tests
         drop(new_session);
         drop(old_sessions);
         fs::remove_file(path).expect("remove replacement fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_uses_the_open_archive_across_path_replacement() {
+        let (original, _) = build_session_fastq_fixture("stats", 16, 7);
+        let path = persist_temp_sfasta(&original, "sfasta-stats-original");
+        let file = File::open(&path).unwrap();
+        let replacement =
+            persist_temp_sfasta(b"replacement", "sfasta-stats-replacement");
+        fs::rename(replacement, &path).unwrap();
+
+        let stats = inspect_open_sfasta(file, true).unwrap();
+        assert_eq!(stats.file_bytes, original.len() as u64);
+        assert_eq!(stats.record_groups.unwrap().entries, 16);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

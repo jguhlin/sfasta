@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 // Easy, high-performance conversion functions
-use needletail::parse_fastx_reader;
+use needletail::{parse_fastx_reader, parser::FastxReader};
 
 use std::{
     collections::{BTreeMap, BinaryHeap},
@@ -1414,41 +1414,7 @@ impl Converter
         if order2_quality {
             self.compression_profile_kind = CompressionProfileKind::Custom;
         }
-        let mut sfasta = Sfasta::default()
-            .conversion()
-            .block_size(self.compression_profile.block_size);
-
-        // Store masks as series of 0s and 1s... Vec<bool>
-        // Compression seems to take care of the size. bitvec! and vec! seem
-        // to have similar performance and on-disk storage
-        // requirements
-
-        sfasta.parameters.as_mut().unwrap().block_size =
-            self.compression_profile.block_size;
-
-        // Set dummy values for the directory
-        sfasta.directory.dummy();
-
-        if sfasta.metadata.is_none() {
-            sfasta.metadata = Some(Metadata::default());
-        }
-
-        // Write the metadata
-        if self.metadata.is_some() {
-            sfasta.metadata = self.metadata.clone();
-        }
-
-        // epoch time is fine...
-        let epoch_time =
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|reason| {
-                    io::Error::other(format!(
-                        "system clock is before the UNIX epoch: {reason}"
-                    ))
-                })?;
-
-        sfasta.metadata.as_mut().unwrap().date_created = epoch_time.as_secs();
+        let mut sfasta = self.prepare_archive_header()?;
 
         // Store the location of the directory so we can update it later...
         // It's right after the SFASTA and version identifier...
@@ -1468,43 +1434,99 @@ impl Converter
                     format!("unable to parse FASTA/Q input: {reason}"),
                 )
             })?;
-        let mut buffered_records = Vec::new();
-        let mut sequence_sample = SequenceTransformSample::default();
+        let (buffered_records, sequence_sample) =
+            self.sample_records(&mut *reader)?;
+        let mut record_groups = self.prepare_record_group_writer(
+            &buffered_records,
+            sequence_sample,
+            representative_model,
+            order2_quality,
+        )?;
+        let mut record_group_pipeline = RecordGroupConversionPipeline::new(
+            self.threads,
+            self.compression_profile.record_groups.group_target_bytes,
+            record_groups.encoder(),
+        );
+        for record in buffered_records {
+            record_group_pipeline.push(
+                &mut record_groups,
+                &mut out_fh,
+                record,
+            )?;
+        }
+        while let Some(record) =
+            read_conversion_record(&mut *reader, self.identifiers)?
+        {
+            record_group_pipeline.push(
+                &mut record_groups,
+                &mut out_fh,
+                record,
+            )?;
+        }
+        let record_groups_location =
+            record_group_pipeline.finish(record_groups, &mut out_fh)?;
 
-        while !sequence_sample.should_stop() {
-            let Some(next) = reader.next() else {
+        sfasta.directory.sequences_loc =
+            NonZeroU64::new(record_groups_location);
+
+        // Go to the beginning, and write the location of the index
+
+        out_fh.seek(SeekFrom::Start(directory_location))?;
+
+        // Here we re-write the directory information at the start of the
+        // file, allowing for easy jumps to important areas while
+        // keeping everything in a single file
+
+        self.write_headers(&mut out_fh, &sfasta)?;
+
+        out_fh.flush()?;
+        Ok(out_fh)
+    }
+
+    fn prepare_archive_header(&self) -> io::Result<Sfasta<'static>> {
+        let mut sfasta = Sfasta::default()
+            .conversion()
+            .block_size(self.compression_profile.block_size);
+        sfasta.directory.dummy();
+
+        let mut metadata = self.metadata.clone().unwrap_or_default();
+        metadata.date_created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|reason| {
+                io::Error::other(format!(
+                    "system clock is before the UNIX epoch: {reason}"
+                ))
+            })?
+            .as_secs();
+        sfasta.metadata = Some(metadata);
+        Ok(sfasta)
+    }
+
+    fn sample_records(
+        &self,
+        reader: &mut dyn FastxReader,
+    ) -> io::Result<(Vec<RecordGroupRecord>, SequenceTransformSample)> {
+        let mut records = Vec::new();
+        let mut sample = SequenceTransformSample::default();
+        while !sample.should_stop() {
+            let Some(record) =
+                read_conversion_record(reader, self.identifiers)?
+            else {
                 break;
             };
-            match next {
-                Ok(record) => {
-                    let seq = record.seq();
-                    let (seqid, header) = if self.identifiers {
-                        let mut id = record.id().splitn(2, |x| *x == b' ');
-                        (
-                            id.next().unwrap_or_default().to_vec(),
-                            id.next().map(|x| x.to_vec()),
-                        )
-                    } else {
-                        (Vec::new(), None)
-                    };
-                    let qualities = record.qual().map(|x| x.to_vec());
-                    sequence_sample.observe(&seq);
-                    buffered_records.push(RecordGroupRecord {
-                        id: seqid,
-                        header,
-                        sequence: seq.to_vec(),
-                        qualities,
-                    });
-                }
-                Err(reason) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unable to parse FASTA/Q record: {reason}"),
-                    ));
-                }
-            }
+            sample.observe(&record.sequence);
+            records.push(record);
         }
+        Ok((records, sample))
+    }
 
+    fn prepare_record_group_writer(
+        &self,
+        buffered_records: &[RecordGroupRecord],
+        sequence_sample: SequenceTransformSample,
+        representative_model: Option<order2::Model>,
+        order2_quality: bool,
+    ) -> io::Result<RecordGroupWriter> {
         let transform = if self.raw_sequences {
             CompressionTransform::None
         } else {
@@ -1528,7 +1550,7 @@ impl Converter
                 == CompressionType::ZSTD
         {
             train_record_group_sequence_dictionary(
-                &buffered_records,
+                buffered_records,
                 usize::try_from(self.dict_samples).unwrap_or(usize::MAX),
                 self.dict_size as usize,
                 transform,
@@ -1559,72 +1581,40 @@ impl Converter
                 record_groups.with_experimental_order2_model(model)?;
         } else if order2_quality {
             record_groups = record_groups
-                .with_experimental_order2_qualities(&buffered_records)?;
+                .with_experimental_order2_qualities(buffered_records)?;
         }
-        let mut record_group_pipeline = RecordGroupConversionPipeline::new(
-            self.threads,
-            self.compression_profile.record_groups.group_target_bytes,
-            record_groups.encoder(),
-        );
-        for record in buffered_records {
-            record_group_pipeline.push(
-                &mut record_groups,
-                &mut out_fh,
-                record,
-            )?;
-        }
-        while let Some(next) = reader.next() {
-            match next {
-                Ok(record) => {
-                    let seq = record.seq();
-                    let (seqid, header) = if self.identifiers {
-                        let mut id = record.id().splitn(2, |x| *x == b' ');
-                        (
-                            id.next().unwrap_or_default().to_vec(),
-                            id.next().map(|x| x.to_vec()),
-                        )
-                    } else {
-                        (Vec::new(), None)
-                    };
-                    let qualities = record.qual().map(|x| x.to_vec());
-                    record_group_pipeline.push(
-                        &mut record_groups,
-                        &mut out_fh,
-                        RecordGroupRecord {
-                            id: seqid,
-                            header,
-                            sequence: seq.to_vec(),
-                            qualities,
-                        },
-                    )?;
-                }
-                Err(reason) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unable to parse FASTA/Q record: {reason}"),
-                    ));
-                }
-            }
-        }
-        let record_groups_location =
-            record_group_pipeline.finish(record_groups, &mut out_fh)?;
-
-        sfasta.directory.sequences_loc =
-            NonZeroU64::new(record_groups_location);
-
-        // Go to the beginning, and write the location of the index
-
-        out_fh.seek(SeekFrom::Start(directory_location))?;
-
-        // Here we re-write the directory information at the start of the
-        // file, allowing for easy jumps to important areas while
-        // keeping everything in a single file
-
-        self.write_headers(&mut out_fh, &sfasta)?;
-
-        out_fh.flush()?;
-        Ok(out_fh)
+        Ok(record_groups)
     }
+}
+
+fn read_conversion_record(
+    reader: &mut dyn FastxReader,
+    identifiers: bool,
+) -> io::Result<Option<RecordGroupRecord>> {
+    let Some(record) = reader.next() else {
+        return Ok(None);
+    };
+    let record = record.map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unable to parse FASTA/Q record: {reason}"),
+        )
+    })?;
+    let (id, header) = if identifiers {
+        let mut label = record.id().splitn(2, |byte| *byte == b' ');
+        (
+            label.next().unwrap_or_default().to_vec(),
+            label.next().map(<[u8]>::to_vec),
+        )
+    } else {
+        (Vec::new(), None)
+    };
+    Ok(Some(RecordGroupRecord {
+        id,
+        header,
+        sequence: record.seq().to_vec(),
+        qualities: record.qual().map(<[u8]>::to_vec),
+    }))
 }
 
 #[cfg(test)]
