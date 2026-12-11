@@ -3877,50 +3877,12 @@ impl SfastaReadSession
     where
         I: AsRef<str>,
     {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
-            let output =
-                self.get_sequence_bytes_by_ids_parallel(&unique, threads)?;
-            return Ok(scatter_cloned_results(&output, &scatter));
-        }
-        let requested_threads =
-            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(ids.len())
-            };
-        let strings = ids
-            .iter()
-            .map(|id| id.as_ref().to_string())
-            .collect::<Vec<_>>();
-        let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
-        if requested_threads == 1 {
-            return self
-                .coordinator
-                .sequence_bytes_by_ids(&mut self.coordinator_reader, &borrowed)
-                .map_err(|why| why.to_string());
-        }
-
-        let queries = strings.iter().cloned().enumerate().collect::<Vec<_>>();
-        let chunks = plan_record_group_id_chunks(
-            &mut self.coordinator,
-            &mut self.coordinator_reader,
-            &queries,
-            requested_threads,
-        )?;
-        if excessive_id_candidate_amplification(&chunks, ids.len()) {
-            return self
-                .coordinator
-                .sequence_bytes_by_ids(&mut self.coordinator_reader, &borrowed)
-                .map_err(|why| why.to_string());
-        }
-        let candidates = self.run_id_candidate_workers(
-            chunks,
+        self.read_whole_ids(
+            ids,
+            threads,
+            RecordGroupStore::sequence_bytes_by_ids,
             record_group_byte_candidate_worker,
-        )?;
-        Ok(merge_candidate_output(candidates, ids.len()))
+        )
     }
 
     /// Retrieve full records for many IDs in parallel.
@@ -3932,47 +3894,55 @@ impl SfastaReadSession
     where
         I: AsRef<str>,
     {
+        self.read_whole_ids(
+            ids,
+            threads,
+            RecordGroupStore::sequences_by_ids,
+            record_group_candidate_worker,
+        )
+    }
+
+    fn read_whole_ids<I: AsRef<str>, T: Clone + Send + 'static>(
+        &mut self,
+        ids: &[I],
+        threads: usize,
+        serial: impl Fn(&mut RecordGroupStore, &mut SfastaSessionReader, &[&str]) -> io::Result<Vec<Option<T>>>,
+        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>)
+            -> Result<Vec<(usize, u32, Option<T>)>, String>,
+    ) -> Result<Vec<Option<T>>, String> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         if let Some((unique, scatter)) = deduplicate_id_inputs(ids) {
-            let output = self.get_sequence_by_ids_parallel(&unique, threads)?;
+            let output = self.read_unique_ids(&unique, threads, serial, worker)?;
             return Ok(scatter_cloned_results(&output, &scatter));
         }
-        let requested_threads =
-            if threads == 0 || ids.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(ids.len())
-            };
-        let strings = ids
-            .iter()
-            .map(|id| id.as_ref().to_string())
-            .collect::<Vec<_>>();
-        let borrowed = strings.iter().map(String::as_str).collect::<Vec<_>>();
-        if requested_threads == 1 {
-            return self
-                .coordinator
-                .sequences_by_ids(&mut self.coordinator_reader, &borrowed)
-                .map_err(|why| why.to_string());
-        }
+        let ids = ids.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        self.read_unique_ids(&ids, threads, serial, worker)
+    }
 
-        let queries = strings.iter().cloned().enumerate().collect::<Vec<_>>();
-        let chunks = plan_record_group_id_chunks(
-            &mut self.coordinator,
-            &mut self.coordinator_reader,
-            &queries,
-            requested_threads,
-        )?;
-        if excessive_id_candidate_amplification(&chunks, ids.len()) {
-            return self
-                .coordinator
-                .sequences_by_ids(&mut self.coordinator_reader, &borrowed)
-                .map_err(|why| why.to_string());
+    fn read_unique_ids<T: Send + 'static>(
+        &mut self,
+        ids: &[&str],
+        threads: usize,
+        serial: impl Fn(&mut RecordGroupStore, &mut SfastaSessionReader, &[&str]) -> io::Result<Vec<Option<T>>>,
+        worker: fn(SfastaSessionReader, RecordGroupStore, Vec<RecordGroupCandidateQuery>)
+            -> Result<Vec<(usize, u32, Option<T>)>, String>,
+    ) -> Result<Vec<Option<T>>, String> {
+        let threads = id_batch_threads(ids.len(), threads);
+        if threads > 1 {
+            let chunks = plan_record_group_id_chunks(
+                &mut self.coordinator, &mut self.coordinator_reader, ids, threads,
+            )?;
+            if !excessive_id_candidate_amplification(&chunks, ids.len()) {
+                let candidates = self.run_candidate_workers(
+                    chunks, worker, "record-group worker panicked",
+                )?;
+                return Ok(merge_candidate_output(candidates, ids.len()));
+            }
         }
-        let candidates = self
-            .run_id_candidate_workers(chunks, record_group_candidate_worker)?;
-        Ok(merge_candidate_output(candidates, ids.len()))
+        serial(&mut self.coordinator, &mut self.coordinator_reader, ids)
+            .map_err(|why| why.to_string())
     }
 
     /// Retrieve ID-addressed subsequences in parallel.
@@ -3985,53 +3955,16 @@ impl SfastaReadSession
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let requested_threads =
-            if threads == 0 || requests.len() < PARALLEL_ID_MIN_BATCH {
-                1
-            } else {
-                threads.min(requests.len())
-            };
-        let owned = requests
-            .iter()
-            .map(|request| (request.id.to_string(), request.start, request.end))
-            .collect::<Vec<_>>();
+        let requested_threads = id_batch_threads(requests.len(), threads);
         if requested_threads == 1 {
-            let borrowed = owned
-                .iter()
-                .map(|(id, start, end)| (id.as_str(), *start, *end))
-                .collect::<Vec<_>>();
-            return self
-                .coordinator
-                .sequence_windows_by_ids(
-                    &mut self.coordinator_reader,
-                    &borrowed,
-                )
-                .map_err(|why| why.to_string());
+            return self.read_id_windows_serial(requests);
         }
-
-        let id_queries = owned
-            .iter()
-            .enumerate()
-            .map(|(index, (id, _, _))| (index, id.clone()))
-            .collect::<Vec<_>>();
+        let ids = requests.iter().map(|request| request.id).collect::<Vec<_>>();
         let chunks = plan_record_group_id_chunks(
-            &mut self.coordinator,
-            &mut self.coordinator_reader,
-            &id_queries,
-            requested_threads,
+            &mut self.coordinator, &mut self.coordinator_reader, &ids, requested_threads,
         )?;
         if excessive_id_candidate_amplification(&chunks, requests.len()) {
-            let borrowed = owned
-                .iter()
-                .map(|(id, start, end)| (id.as_str(), *start, *end))
-                .collect::<Vec<_>>();
-            return self
-                .coordinator
-                .sequence_windows_by_ids(
-                    &mut self.coordinator_reader,
-                    &borrowed,
-                )
-                .map_err(|why| why.to_string());
+            return self.read_id_windows_serial(requests);
         }
         let chunks = chunks
             .into_iter()
@@ -4039,13 +3972,13 @@ impl SfastaReadSession
                 chunk
                     .into_iter()
                     .map(|query| {
-                        let (_, start, end) = &owned[query.output_index];
+                        let request = requests[query.output_index];
                         RecordGroupSliceCandidateQuery {
                             output_index: query.output_index,
                             id: query.id,
                             ordinal: query.ordinal,
-                            start: *start,
-                            end: *end,
+                            start: request.start,
+                            end: request.end,
                         }
                     })
                     .collect::<Vec<_>>()
@@ -4053,8 +3986,20 @@ impl SfastaReadSession
             .collect::<Vec<_>>();
         let chunks =
             rebalance_record_group_slice_chunks(chunks, requested_threads);
-        let candidates = self.run_slice_candidate_workers(chunks)?;
+        let candidates = self.run_candidate_workers(
+            chunks, record_group_slice_candidate_worker, "record-group slice worker panicked",
+        )?;
         Ok(merge_candidate_output(candidates, requests.len()))
+    }
+
+    fn read_id_windows_serial(
+        &mut self,
+        requests: &[SequenceSliceRequest<'_>],
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let borrowed = requests.iter().map(|request| (request.id, request.start, request.end))
+            .collect::<Vec<_>>();
+        self.coordinator.sequence_windows_by_ids(&mut self.coordinator_reader, &borrowed)
+            .map_err(|why| why.to_string())
     }
 
     /// Retrieve ordinal-addressed subsequences in parallel without
@@ -4106,14 +4051,15 @@ impl SfastaReadSession
         Ok(output)
     }
 
-    fn run_id_candidate_workers<T: Send + 'static>(
+    fn run_candidate_workers<Q: Send + 'static, T: Send + 'static>(
         &self,
-        chunks: Vec<Vec<RecordGroupCandidateQuery>>,
+        chunks: Vec<Vec<Q>>,
         worker: fn(
             SfastaSessionReader,
             RecordGroupStore,
-            Vec<RecordGroupCandidateQuery>,
+            Vec<Q>,
         ) -> Result<Vec<(usize, u32, Option<T>)>, String>,
+        panic_message: &str,
     ) -> Result<Vec<(usize, Option<T>)>, String>
     {
         let chunks = chunks
@@ -4143,46 +4089,7 @@ impl SfastaReadSession
         for handle in handles {
             let mut batch = handle
                 .join()
-                .map_err(|_| "record-group worker panicked".to_string())??;
-            candidates.append(&mut batch);
-        }
-        Ok(merge_exact_candidate_results(candidates))
-    }
-
-    fn run_slice_candidate_workers(
-        &self,
-        chunks: Vec<Vec<RecordGroupSliceCandidateQuery>>,
-    ) -> Result<Vec<(usize, Option<Vec<u8>>)>, String>
-    {
-        let chunks = chunks
-            .into_iter()
-            .filter(|chunk| !chunk.is_empty())
-            .collect::<Vec<_>>();
-        if chunks.is_empty() {
-            return Ok(Vec::new());
-        }
-        if chunks.len() == 1 {
-            return record_group_slice_candidate_worker(
-                self.worker_reader.clone(),
-                self.coordinator.fresh_worker(),
-                chunks.into_iter().next().unwrap(),
-            )
-            .map(merge_exact_candidate_results);
-        }
-
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let reader = self.worker_reader.clone();
-            let store = self.coordinator.fresh_worker();
-            handles.push(std::thread::spawn(move || {
-                record_group_slice_candidate_worker(reader, store, chunk)
-            }));
-        }
-        let mut candidates = Vec::new();
-        for handle in handles {
-            let mut batch = handle.join().map_err(|_| {
-                "record-group slice worker panicked".to_string()
-            })??;
+                .map_err(|_| panic_message.to_string())??;
             candidates.append(&mut batch);
         }
         Ok(merge_exact_candidate_results(candidates))
@@ -4193,6 +4100,14 @@ impl SfastaReadSession
     {
         self.coordinator
             .shares_static_metadata_with(&self.coordinator.fresh_worker())
+    }
+}
+
+fn id_batch_threads(query_count: usize, threads: usize) -> usize {
+    if query_count < PARALLEL_ID_MIN_BATCH {
+        1
+    } else {
+        threads.clamp(1, query_count)
     }
 }
 
@@ -4214,7 +4129,7 @@ fn merge_candidate_output<T>(
 /// matters most when an archive itself contains duplicate IDs:
 /// without it, a batch can produce `query duplicates * archive
 /// duplicates` candidate decodes.
-fn deduplicate_id_inputs<I>(ids: &[I]) -> Option<(Vec<String>, Vec<usize>)>
+fn deduplicate_id_inputs<I>(ids: &[I]) -> Option<(Vec<&str>, Vec<usize>)>
 where
     I: AsRef<str>,
 {
@@ -4228,7 +4143,7 @@ where
             None => {
                 let index = unique.len();
                 positions.insert(id, index);
-                unique.push(id.to_string());
+                unique.push(id);
                 index
             }
         };
@@ -5317,7 +5232,9 @@ fn record_group_id_chunks(
     };
     let chunks = {
         let mut buf = sfasta.buf.as_ref().unwrap().write().unwrap();
-        plan_record_group_id_chunks(&mut store, &mut *buf, queries, threads)?
+        let ids = queries.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>();
+        plan_record_group_id_chunks(&mut store, &mut *buf, &ids, threads)?
+
     };
 
     Ok(Some(RecordGroupChunkPlan { store, chunks }))
@@ -5326,18 +5243,14 @@ fn record_group_id_chunks(
 fn plan_record_group_id_chunks<R>(
     store: &mut RecordGroupStore,
     input: &mut R,
-    queries: &[(usize, String)],
+    ids: &[&str],
     threads: usize,
 ) -> Result<Vec<Vec<RecordGroupCandidateQuery>>, String>
 where
     R: Read + Seek,
 {
-    let strings = queries
-        .iter()
-        .map(|(_, id)| id.as_str())
-        .collect::<Vec<_>>();
     let hits = store
-        .lookup_query_hits_by_group(input, &strings)
+        .lookup_query_hits_by_group(input, ids)
         .map_err(|why| why.to_string())?;
 
     let mut by_group: HashMap<usize, Vec<RecordGroupCandidateQuery>> =
@@ -5348,11 +5261,10 @@ where
         ordinal,
     } in hits
     {
-        let (original_index, id) = &queries[query_index];
         by_group.entry(group_index).or_default().push(
             RecordGroupCandidateQuery {
-                output_index: *original_index,
-                id: id.clone(),
+                output_index: query_index,
+                id: ids[query_index].to_owned(),
                 ordinal,
             },
         );
@@ -6501,6 +6413,43 @@ mod tests
         drop(shared_mmap);
         drop(shared_pread);
         fs::remove_file(path).expect("remove session parity fixture");
+    }
+
+    #[test]
+    fn id_batches_match_across_worker_threshold()
+    {
+        let (encoded, ids) = build_session_fastq_fixture("threshold", 96, 7);
+        let path = persist_temp_sfasta(&encoded, "sfasta-id-worker-threshold");
+        let mut session = SfastaReadSession::open_pread(&path).unwrap();
+        for count in [63, 64, 65] {
+            let mut queries = ids[..count - 1]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            queries.extend([ids[0].as_str(), "missing"]);
+            let windows = queries
+                .iter()
+                .enumerate()
+                .map(|(index, id)| SequenceSliceRequest {
+                    id,
+                    start: (index % 16) as u32,
+                    end: (index % 16 + 7) as u32,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                session.get_sequence_by_ids_parallel(&queries, 4).unwrap(),
+                session.get_sequence_by_ids_parallel(&queries, 1).unwrap(),
+            );
+            assert_eq!(
+                session.get_sequence_bytes_by_ids_parallel(&queries, 4).unwrap(),
+                session.get_sequence_bytes_by_ids_parallel(&queries, 1).unwrap(),
+            );
+            assert_eq!(
+                session.get_sequence_slices_by_ids_parallel(&windows, 4).unwrap(),
+                session.get_sequence_slices_by_ids_parallel(&windows, 1).unwrap(),
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
