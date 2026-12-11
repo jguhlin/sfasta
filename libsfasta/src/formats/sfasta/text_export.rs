@@ -1,6 +1,6 @@
 use super::{
-    BytesBlockStore, Loc, Masking, OrdinalIdStore, SeqLoc, SeqLocsStore,
-    Sfasta, StringBlockStore,
+    BytesBlockStore, Masking, OrdinalIdStore, SeqLoc, SeqLocsStore, Sfasta,
+    StringBlockStore, legacy_windows::append_fixed_span,
 };
 use std::io::{Read, Seek, Write};
 
@@ -227,32 +227,6 @@ impl LegacyTextOutput<'_>
     }
 }
 
-fn append_fixed_span<R>(
-    store: &mut BytesBlockStore,
-    input: &mut R,
-    block_size: u32,
-    mut logical_offset: u64,
-    mut remaining: u32,
-    out: &mut Vec<u8>,
-) -> Result<(), &'static str>
-where
-    R: Read + Seek + Send + Sync,
-{
-    let block_size_u64 = u64::from(block_size);
-    while remaining > 0 {
-        let block = u32::try_from(logical_offset / block_size_u64)
-            .map_err(|_| "fixed block overflow")?;
-        let block_start = u32::try_from(logical_offset % block_size_u64)
-            .map_err(|_| "fixed block start overflow")?;
-        let available = block_size.saturating_sub(block_start);
-        let take = remaining.min(available);
-        store.append_loc(input, &Loc::new(block, block_start, take), out);
-        logical_offset = logical_offset.saturating_add(u64::from(take));
-        remaining = remaining.saturating_sub(take);
-    }
-    Ok(())
-}
-
 fn append_sequence_from_seqloc_parts<R>(
     store: &mut BytesBlockStore,
     masking: Option<&mut Masking>,
@@ -338,7 +312,7 @@ mod tests
 {
     use super::*;
     use crate::{
-        datatypes::{OrdinalIdStoreBuilder, SeqLocsStoreBuilder},
+        datatypes::{Loc, OrdinalIdStoreBuilder, SeqLocsStoreBuilder},
         index::{fixed_width::OffsetOnly, paged_array::PagedArrayBuilder},
         libcompression::{
             CompressionConfig, CompressionType, write_compression_config,
@@ -356,8 +330,14 @@ mod tests
             .write_all(&(payload.len() as u32).to_le_bytes())
             .unwrap();
         input.write_all(payload).unwrap();
-        let mut offsets = PagedArrayBuilder::<OffsetOnly>::new(1);
+        let second_block = input.position();
+        input
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        input.write_all(payload).unwrap();
+        let mut offsets = PagedArrayBuilder::<OffsetOnly>::new(2);
         offsets.push(OffsetOnly::new(0));
+        offsets.push(OffsetOnly::new(second_block));
         let offsets_pos = offsets.write_to_disk(&mut input).unwrap();
         let block_header = input.position();
         let codec = CompressionConfig::new()
@@ -461,5 +441,44 @@ mod tests
             store.write_fasta_range(&mut actual, 5, 5, 0),
             Err("line length must be greater than 0"),
         );
+    }
+
+    #[test]
+    fn legacy_subsequences_span_fixed_blocks_and_variable_locations()
+    {
+        let mut store = legacy_reads();
+        let mut variable = SeqLoc::new();
+        variable.add_locs(
+            &[],
+            &[Loc::new(0, 0, 2), Loc::new(1, 2, 3)],
+            &[Loc::new(0, 21, 6)],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            store
+                .sequence_slice_bytes_from_seqloc(&variable, 1, 7)
+                .unwrap()
+                .unwrap(),
+            b"CGTn"
+        );
+
+        let mut fixed = SeqLoc::new();
+        fixed.set_fixed_layout(0, 0, 0, 10, 0, 0);
+        let mut input = store.buf.as_ref().unwrap().write().unwrap();
+        let mut bytes = Vec::new();
+        super::super::legacy_windows::append_sequence_window(
+            store.sequenceblocks.as_mut().unwrap(),
+            &mut *input,
+            5,
+            &fixed,
+            3,
+            8,
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"TNACG");
     }
 }
