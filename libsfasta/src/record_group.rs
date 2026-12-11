@@ -27,7 +27,10 @@ mod fixed_windows;
 mod lane;
 pub(crate) mod order2;
 mod ordinal_lengths;
+mod projection;
 mod section_reader;
+
+use projection::decode_full_group_record;
 
 use accounting_summary::{
     RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES, write_accounting_summary,
@@ -2499,150 +2502,17 @@ impl RecordGroupStore
     where
         R: Read + Seek,
     {
-        if ordinal as u64 >= self.record_count {
-            return Ok(None);
-        }
-
-        if !(include_id || include_header || include_sequence || include_scores)
-        {
-            return Ok(Some(Sequence {
-                id: None,
-                header: None,
-                sequence: None,
-                scores: None,
-                offset: 0,
-            }));
-        }
-
-        let group_idx = self.group_index_for_ordinal(ordinal)?;
-        let first_ordinal = self.groups[group_idx].first_ordinal;
-        let sequence_codec = self.codecs.sequences.clone();
-        let quality_codec = self.codecs.qualities.clone();
-
-        let mut sequence_chunk_cache =
-            std::mem::take(&mut self.decoded_sequence_chunks);
-        let mut quality_chunk_cache =
-            std::mem::take(&mut self.decoded_quality_chunks);
-        let mut compressed_scratch =
-            std::mem::take(&mut self.compressed_scratch);
-
-        let result = if include_header || include_scores {
-            (|| {
-                let group = self.load_group_core(input, group_idx)?;
-                let local = (ordinal - first_ordinal) as usize;
-                let meta = group.records[local];
-                let id = include_id.then(|| {
-                    slice(&group.ids, meta.id_start, meta.id_len).to_vec()
-                });
-                let header =
-                    (include_header && meta.header_len != 0).then(|| {
-                        slice(
-                            &group.headers,
-                            meta.header_start,
-                            meta.header_len,
-                        )
-                        .to_vec()
-                    });
-                let sequence = if include_sequence {
-                    sequence_chunk_cache
-                        .prepare(group_idx, group.sequence_chunks.len());
-                    Some(read_lane_range_cached(
-                        input,
-                        &sequence_codec,
-                        &group.sequence_chunks,
-                        meta.sequence_start,
-                        meta.sequence_len,
-                        &mut sequence_chunk_cache,
-                        &mut compressed_scratch,
-                    )?)
-                } else {
-                    None
-                };
-                let scores = if include_scores && meta.quality_len != 0 {
-                    quality_chunk_cache
-                        .prepare(group_idx, group.quality_chunks.len());
-                    Some(read_lane_range_cached(
-                        input,
-                        &quality_codec,
-                        &group.quality_chunks,
-                        meta.quality_start,
-                        meta.quality_len,
-                        &mut quality_chunk_cache,
-                        &mut compressed_scratch,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Some(Sequence {
-                    id,
-                    header,
-                    sequence,
-                    scores,
-                    offset: 0,
-                }))
-            })()
-        } else if include_id {
-            (|| {
-                let group =
-                    self.load_group_id_sequence_core(input, group_idx)?;
-                let local = (ordinal - first_ordinal) as usize;
-                let meta = group.records[local];
-                let id = Some(
-                    slice(&group.ids, meta.id_start, meta.id_len).to_vec(),
-                );
-                let sequence = if include_sequence {
-                    sequence_chunk_cache
-                        .prepare(group_idx, group.sequence_chunks.len());
-                    Some(read_lane_range_cached(
-                        input,
-                        &sequence_codec,
-                        &group.sequence_chunks,
-                        meta.sequence_start,
-                        meta.sequence_len,
-                        &mut sequence_chunk_cache,
-                        &mut compressed_scratch,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Some(Sequence {
-                    id,
-                    header: None,
-                    sequence,
-                    scores: None,
-                    offset: 0,
-                }))
-            })()
-        } else {
-            (|| {
-                let group = self.load_group_sequence_core(input, group_idx)?;
-                let local = (ordinal - first_ordinal) as usize;
-                let meta = group.record(local);
-                sequence_chunk_cache
-                    .prepare(group_idx, group.sequence_chunks.len());
-                let sequence = read_lane_range_cached(
-                    input,
-                    &sequence_codec,
-                    &group.sequence_chunks,
-                    meta.sequence_start,
-                    meta.sequence_len,
-                    &mut sequence_chunk_cache,
-                    &mut compressed_scratch,
-                )?;
-                Ok(Some(Sequence {
-                    id: None,
-                    header: None,
-                    sequence: Some(sequence),
-                    scores: None,
-                    offset: 0,
-                }))
-            })()
-        };
-
-        self.decoded_sequence_chunks = sequence_chunk_cache;
-        self.decoded_quality_chunks = quality_chunk_cache;
-        self.compressed_scratch = compressed_scratch;
-        result
+        projection::read(
+            self,
+            input,
+            ordinal,
+            projection::Fields {
+                id: include_id,
+                header: include_header,
+                sequence: include_sequence,
+                scores: include_scores,
+            },
+        )
     }
 
     pub fn sequence_bytes_by_ordinal<R>(
@@ -5742,55 +5612,6 @@ fn validate_chunk_layout(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_full_group_record<R>(
-    input: &mut R,
-    sequence_codec: &CompressionConfig,
-    quality_codec: &QualityCodec,
-    group_index: usize,
-    group: &GroupCore,
-    meta: RecordMeta,
-    sequence_cache: &mut DecodedLaneCache,
-    quality_cache: &mut DecodedLaneCache,
-    compressed_scratch: &mut Vec<u8>,
-) -> io::Result<Sequence>
-where
-    R: Read + Seek,
-{
-    sequence_cache.prepare(group_index, group.sequence_chunks.len());
-    let sequence = read_lane_range_cached(
-        input,
-        sequence_codec,
-        &group.sequence_chunks,
-        meta.sequence_start,
-        meta.sequence_len,
-        sequence_cache,
-        compressed_scratch,
-    )?;
-    let scores = if meta.quality_len == 0 {
-        None
-    } else {
-        quality_cache.prepare(group_index, group.quality_chunks.len());
-        Some(read_lane_range_cached(
-            input,
-            quality_codec,
-            &group.quality_chunks,
-            meta.quality_start,
-            meta.quality_len,
-            quality_cache,
-            compressed_scratch,
-        )?)
-    };
-    Ok(Sequence {
-        id: Some(slice(&group.ids, meta.id_start, meta.id_len).to_vec()),
-        header: (meta.header_len != 0).then(|| {
-            slice(&group.headers, meta.header_start, meta.header_len).to_vec()
-        }),
-        sequence: Some(sequence),
-        scores,
-        offset: 0,
-    })
-}
-
 struct StreamingSequenceChunks<'a, R>
 {
     input: &'a mut R,
@@ -6447,6 +6268,93 @@ mod tests
             self.seek_calls = self.seek_calls.saturating_add(1);
             self.inner.seek(position)
         }
+    }
+
+    fn projection_fixture(record: RecordGroupRecord) -> (CountingCursor, RecordGroupStore)
+    {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None);
+        writer.push(&mut bytes, record).unwrap();
+        let offset = writer.finish(&mut bytes).unwrap();
+        let mut input = CountingCursor::new(bytes.into_inner());
+        let store = RecordGroupStore::from_reader(&mut input, offset).unwrap();
+        (input, store)
+    }
+
+    #[test]
+    fn record_projection_matches_requested_fields_and_frame_reads()
+    {
+        let record = RecordGroupRecord {
+            id: b"read".to_vec(),
+            header: Some(b"details".to_vec()),
+            sequence: b"ACGT".to_vec(),
+            qualities: Some(b"####".to_vec()),
+        };
+        for bits in 0..16 {
+            let id = bits & 1 != 0;
+            let header = bits & 2 != 0;
+            let sequence = bits & 4 != 0;
+            let scores = bits & 8 != 0;
+            let (mut input, mut store) = projection_fixture(record.clone());
+            if header || scores {
+                store.load_group_core(&mut input, 0).unwrap();
+            } else if id {
+                store.load_group_id_sequence_core(&mut input, 0).unwrap();
+            } else if sequence {
+                store.load_group_sequence_core(&mut input, 0).unwrap();
+            }
+            input.reset_counts();
+            let result = store.sequence_by_ordinal_projected(
+                &mut input, 0, id, header, sequence, scores,
+            ).unwrap().unwrap();
+            assert_eq!(result, Sequence {
+                id: id.then(|| record.id.clone()),
+                header: header.then(|| record.header.clone().unwrap()),
+                sequence: sequence.then(|| record.sequence.clone()),
+                scores: scores.then(|| record.qualities.clone().unwrap()),
+                offset: 0,
+            });
+            assert_eq!(input.read_calls, usize::from(sequence) + usize::from(scores));
+            assert_eq!(!store.cache.is_empty(), header || scores);
+        }
+    }
+
+    #[test]
+    fn projection_distinguishes_absent_records_empty_fields_and_decode_errors()
+    {
+        let (mut input, mut store) = projection_fixture(RecordGroupRecord {
+            id: b"empty".to_vec(),
+            header: Some(Vec::new()),
+            sequence: Vec::new(),
+            qualities: None,
+        });
+        assert_eq!(store.sequence_by_ordinal_projected(
+            &mut input, 1, true, true, true, true,
+        ).unwrap(), None);
+        let record = store.sequence_by_ordinal(&mut input, 0).unwrap().unwrap();
+        assert_eq!(record.header, None);
+        assert_eq!(record.scores, None);
+        assert_eq!(record.sequence, Some(Vec::new()));
+
+        let (mut input, mut store) = projection_fixture(RecordGroupRecord {
+            id: b"read".to_vec(),
+            sequence: b"ACGT".to_vec(),
+            qualities: Some(b"####".to_vec()),
+            ..RecordGroupRecord::default()
+        });
+        store.load_group_core(&mut input, 0).unwrap();
+        store.sequence_by_ordinal_projected(&mut input, 0, false, true, true, false).unwrap();
+        let before = store.decoded_sequence_chunks.decoded_bytes;
+        assert!(before > 0);
+        input.fail_next_read();
+        assert!(store.sequence_by_ordinal(&mut input, 0).is_err());
+        assert_eq!(store.decoded_sequence_chunks.decoded_bytes, before);
+        input.reset_counts();
+        assert_eq!(
+            store.sequence_by_ordinal(&mut input, 0).unwrap().unwrap().scores,
+            Some(b"####".to_vec()),
+        );
+        assert_eq!(input.read_calls, 1);
     }
 
     fn sequence_record(len: u32) -> RecordMeta
