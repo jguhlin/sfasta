@@ -82,461 +82,432 @@ fn main()
     }
 }
 
-fn real_main() -> Result<(), String>
-{
-    let mut args = std::env::args().skip(1);
-    let path = PathBuf::from(args.next().ok_or_else(|| usage().to_string())?);
-    let count = parse_arg::<usize>(args.next(), "count")?;
-    let window_len = parse_arg::<u32>(args.next(), "window length")?;
-    let seed = parse_arg::<u64>(args.next(), "seed")?;
-    let threads = parse_arg::<usize>(args.next(), "threads")?;
-    let mode = args.next().ok_or_else(|| usage().to_string())?;
-    let options = parse_optional_args(args)?;
-    let repeats = options.repeats;
-    let backend = options.backend;
-    if count == 0 || window_len == 0 || repeats == 0 {
-        return Err(usage().to_string());
+fn real_main() -> Result<(), String> {
+    let benchmark = Benchmark::parse()?;
+    let mode = BenchmarkMode::parse(&benchmark.name)?;
+    let backend = benchmark.options.backend;
+    let repeats = benchmark.options.repeats;
+    match mode {
+        BenchmarkMode::Open => {
+            benchmark.require_generated_requests("open")?;
+            open_benchmark(&benchmark.path, &benchmark.name, repeats, backend)
+        }
+        BenchmarkMode::Sample(order) => {
+            benchmark.require_generated_requests("sample")?;
+            sample_benchmark(&benchmark, order)
+        }
+        BenchmarkMode::Lookup(kind, order) => {
+            let batches = benchmark.prepare_batches(order, 1)?;
+            run_lookup_batches(&benchmark, kind, &batches, false, true)
+        }
+        BenchmarkMode::Stream { kind, order, cold } => {
+            stream_benchmark(&benchmark, kind, order, cold)
+        }
     }
-
-    if mode.starts_with("stream-") || mode.starts_with("cold-stream-") {
-        return stream_benchmark(
-            &path, count, window_len, seed, threads, &mode, &options,
-        );
-    }
-
-    if mode.starts_with("open-") {
-        if options.requests_path.is_some() {
-            return Err("open mode cannot be combined with --requests".into());
-        }
-        if !mode.ends_with("-sorted") && !mode.ends_with("-shuffled") {
-            return Err(format!("unknown mode {mode}\n{}", usage()));
-        }
-        return open_benchmark(&path, &mode, repeats, backend);
-    }
-
-    if mode.starts_with("sample-") {
-        if options.requests_path.is_some() {
-            return Err("sample mode cannot be combined with --requests".into());
-        }
-        return sample_benchmark(
-            &path, count, window_len, seed, &mode, repeats, backend,
-        );
-    }
-
-    let mut requests = if let Some(requests_path) = options.requests_path {
-        load_requests(&requests_path, count, window_len)?
-    } else {
-        let mut sampler = open_sfasta(&path, backend)?;
-        let requests = sampler
-            .sample_windows_by_length(count, window_len, window_len, seed)
-            .map_err(str::to_string)?;
-        require_request_count(&requests, count)?;
-        requests
-    };
-    if mode.ends_with("-sorted") {
-        requests.sort_unstable_by_key(|request| {
-            (request.ordinal, request.start, request.end)
-        });
-    } else if !mode.ends_with("-shuffled") {
-        return Err(format!("unknown mode {mode}\n{}", usage()));
-    }
-
-    let mut warm_reader = mode
-        .starts_with("warm-batch")
-        .then(|| open_sfasta(&path, backend))
-        .transpose()?;
-    let mut warm_fixed_reader = (mode.starts_with("warm-packed")
-        || mode.starts_with("warm-physical"))
-    .then(|| open_sfasta(&path, backend))
-    .transpose()?;
-    let fixed_requests = requests
-        .iter()
-        .map(|request| (request.ordinal, request.start))
-        .collect::<Vec<_>>();
-    let mut reference = None;
-    for iteration in 0..repeats {
-        let start = Instant::now();
-        if mode.starts_with("warm-physical-") {
-            let batch = warm_fixed_reader
-                .as_mut()
-                .expect("warm fixed reader")
-                .get_fixed_sequence_windows_by_ordinals_physical(
-                    &fixed_requests,
-                    window_len,
-                    b'N',
-                )?;
-            let elapsed = start.elapsed();
-            let (digest, bytes) =
-                digest_physical_fixed_results(&requests, &batch);
-            black_box(&batch);
-            println!(
-                "iteration={iteration} mode={mode} backend={} count={} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
-                backend.name(),
-                requests.len(),
-                elapsed.as_secs_f64() * 1_000.0
-            );
-            continue;
-        }
-        if mode.starts_with("warm-packed-") {
-            let batch = warm_fixed_reader
-                .as_mut()
-                .expect("warm fixed reader")
-                .get_fixed_sequence_windows_by_ordinals(
-                    &fixed_requests,
-                    window_len,
-                    b'N',
-                )?;
-            let elapsed = start.elapsed();
-            let (digest, bytes) = digest_fixed_results(&requests, &batch);
-            black_box(&batch);
-            println!(
-                "iteration={iteration} mode={mode} backend={} count={} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
-                backend.name(),
-                requests.len(),
-                elapsed.as_secs_f64() * 1_000.0
-            );
-            continue;
-        }
-        if mode.starts_with("physical-") {
-            let mut reader = open_sfasta(&path, backend)?;
-            let batch = reader
-                .get_fixed_sequence_windows_by_ordinals_physical(
-                    &fixed_requests,
-                    window_len,
-                    b'N',
-                )?;
-            let elapsed = start.elapsed();
-            let (digest, bytes) =
-                digest_physical_fixed_results(&requests, &batch);
-            if let Some(expected) = reference {
-                if expected != (digest, bytes) {
-                    return Err(
-                        "non-deterministic result across repeats".into()
-                    );
-                }
-            } else {
-                reference = Some((digest, bytes));
-            }
-            black_box(&batch);
-            println!(
-                "iteration={iteration} mode={mode} backend={} count={} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
-                backend.name(),
-                requests.len(),
-                elapsed.as_secs_f64() * 1_000.0
-            );
-            continue;
-        }
-        if mode.starts_with("packed-") {
-            let mut reader = open_sfasta(&path, backend)?;
-            let batch = reader.get_fixed_sequence_windows_by_ordinals(
-                &fixed_requests,
-                window_len,
-                b'N',
-            )?;
-            let elapsed = start.elapsed();
-            let (digest, bytes) = digest_fixed_results(&requests, &batch);
-            if let Some(expected) = reference {
-                if expected != (digest, bytes) {
-                    return Err(
-                        "non-deterministic result across repeats".into()
-                    );
-                }
-            } else {
-                reference = Some((digest, bytes));
-            }
-            black_box(&batch);
-            println!(
-                "iteration={iteration} mode={mode} backend={} count={} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
-                backend.name(),
-                requests.len(),
-                elapsed.as_secs_f64() * 1_000.0
-            );
-            continue;
-        }
-        let sequences = match mode.as_str() {
-            "scalar-shuffled" | "scalar-sorted" => {
-                scalar_windows(&path, &requests, backend)?
-            }
-            "batch-shuffled" | "batch-sorted" => {
-                let mut reader = open_sfasta(&path, backend)?;
-                reader.get_sequence_slices_by_ordinals(&requests)?
-            }
-            "warm-batch-shuffled" | "warm-batch-sorted" => warm_reader
-                .as_mut()
-                .expect("warm reader")
-                .get_sequence_slices_by_ordinals(&requests)?,
-            "parallel-shuffled" | "parallel-sorted" => {
-                require_buffered_parallel_backend(backend, &mode)?;
-                SfastaParser::get_sequence_slices_by_ordinals_parallel(
-                    &path, &requests, threads,
-                )?
-            }
-            _ => return Err(format!("unknown mode {mode}\n{}", usage())),
-        };
-        let elapsed = start.elapsed();
-        let (digest, bytes) = digest_results(&requests, &sequences);
-        if let Some(expected) = reference {
-            if expected != (digest, bytes) {
-                return Err("non-deterministic result across repeats".into());
-            }
-        } else {
-            reference = Some((digest, bytes));
-        }
-        black_box(&sequences);
-        println!(
-            "iteration={iteration} mode={mode} backend={} count={} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
-            backend.name(),
-            requests.len(),
-            elapsed.as_secs_f64() * 1_000.0
-        );
-    }
-    Ok(())
 }
 
-struct RequestBatch
-{
-    slices: Vec<OrdinalSequenceSliceRequest>,
-    fixed: Vec<(u32, u32)>,
-}
-
-fn stream_benchmark(
-    path: &Path,
+struct Benchmark {
+    path: PathBuf,
     count: usize,
     window_len: u32,
     seed: u64,
     threads: usize,
-    mode: &str,
-    options: &RunOptions,
-) -> Result<(), String>
-{
-    let repeats = options.repeats;
-    let backend = options.backend;
-    let cold = mode.starts_with("cold-");
-    let stream_mode = mode
-        .strip_prefix("cold-")
-        .unwrap_or(mode)
-        .strip_prefix("stream-")
-        .ok_or_else(|| format!("unknown stream mode {mode}"))?;
-    let sorted = stream_mode.ends_with("-sorted");
-    if !sorted && !stream_mode.ends_with("-shuffled") {
-        return Err(format!("unknown stream mode {mode}"));
-    }
-    let operation = stream_mode
-        .strip_suffix(if sorted { "-sorted" } else { "-shuffled" })
-        .unwrap();
+    name: String,
+    options: RunOptions,
+}
 
-    let mut batches = Vec::with_capacity(repeats);
-    let manifest_requests = options
-        .requests_path
-        .as_deref()
-        .map(|path| load_requests(path, count, window_len))
-        .transpose()?;
-    let mut sampler = if manifest_requests.is_none() {
-        Some(open_sfasta(path, backend)?)
-    } else {
-        None
-    };
-    for iteration in 0..repeats {
-        let mut slices = if let Some(requests) = &manifest_requests {
-            requests.clone()
-        } else {
-            let iteration_seed =
-                seed.wrapping_add((iteration as u64).wrapping_mul(0x9e37_79b9));
-            sampler
-                .as_mut()
-                .unwrap()
-                .sample_windows_by_length(
-                    count,
-                    window_len,
-                    window_len,
-                    iteration_seed,
-                )
-                .map_err(str::to_string)?
+impl Benchmark {
+    fn parse() -> Result<Self, String> {
+        let mut args = std::env::args().skip(1);
+        let benchmark = Self {
+            path: PathBuf::from(
+                args.next().ok_or_else(|| usage().to_string())?,
+            ),
+            count: parse_arg(args.next(), "count")?,
+            window_len: parse_arg(args.next(), "window length")?,
+            seed: parse_arg(args.next(), "seed")?,
+            threads: parse_arg(args.next(), "threads")?,
+            name: args.next().ok_or_else(|| usage().to_string())?,
+            options: parse_optional_args(args)?,
         };
-        require_request_count(&slices, count)?;
-        if sorted {
-            slices.sort_unstable_by_key(|request| {
+        if benchmark.count == 0
+            || benchmark.window_len == 0
+            || benchmark.options.repeats == 0
+        {
+            return Err(usage().to_string());
+        }
+        Ok(benchmark)
+    }
+
+    fn require_generated_requests(
+        &self,
+        operation: &str,
+    ) -> Result<(), String> {
+        if self.options.requests_path.is_some() {
+            return Err(format!(
+                "{operation} mode cannot be combined with --requests"
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_batches(
+        &self,
+        order: RequestOrder,
+        count: usize,
+    ) -> Result<Vec<RequestBatch>, String> {
+        if let Some(path) = &self.options.requests_path {
+            let requests = load_requests(path, self.count, self.window_len)?;
+            let batch = RequestBatch::prepare(requests, order);
+            return Ok(vec![batch; count]);
+        }
+
+        let mut sampler = open_sfasta(&self.path, self.options.backend)?;
+        (0..count)
+            .map(|iteration| {
+                let seed = self
+                    .seed
+                    .wrapping_add((iteration as u64).wrapping_mul(0x9e37_79b9));
+                let requests = sampler
+                    .sample_windows_by_length(
+                        self.count,
+                        self.window_len,
+                        self.window_len,
+                        seed,
+                    )
+                    .map_err(str::to_string)?;
+                require_request_count(&requests, self.count)?;
+                Ok(RequestBatch::prepare(requests, order))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestOrder {
+    Sorted,
+    Shuffled,
+}
+
+impl RequestOrder {
+    fn apply(self, requests: &mut [OrdinalSequenceSliceRequest]) {
+        if let Self::Sorted = self {
+            requests.sort_unstable_by_key(|request| {
                 (request.ordinal, request.start, request.end)
             });
         }
+    }
+}
+
+enum BenchmarkMode {
+    Open,
+    Sample(RequestOrder),
+    Lookup(LookupKind, RequestOrder),
+    Stream {
+        kind: LookupKind,
+        order: RequestOrder,
+        cold: bool,
+    },
+}
+
+impl BenchmarkMode {
+    fn parse(name: &str) -> Result<Self, String> {
+        let (operation, order) = match name.rsplit_once('-') {
+            Some((operation, "sorted")) => (operation, RequestOrder::Sorted),
+            Some((operation, "shuffled")) => {
+                (operation, RequestOrder::Shuffled)
+            }
+            _ => return Err(format!("unknown mode {name}\n{}", usage())),
+        };
+        if operation == "open" || operation.starts_with("open-") {
+            return Ok(Self::Open);
+        }
+        if operation == "sample" || operation.starts_with("sample-") {
+            return Ok(Self::Sample(order));
+        }
+        if let Some(operation) = operation.strip_prefix("cold-stream-") {
+            return Self::stream(operation, order, true);
+        }
+        if let Some(operation) = operation.strip_prefix("stream-") {
+            return Self::stream(operation, order, false);
+        }
+
+        let kind = match operation {
+            "scalar" => LookupKind::Scalar,
+            "batch" => LookupKind::Open(WindowFormat::Batch),
+            "warm-batch" => LookupKind::Keep(WindowFormat::Batch, None),
+            "parallel" => LookupKind::Parallel,
+            "packed" => LookupKind::Open(WindowFormat::Packed),
+            "warm-packed" => LookupKind::Keep(WindowFormat::Packed, None),
+            "physical" => LookupKind::Open(WindowFormat::Physical),
+            "warm-physical" => LookupKind::Keep(WindowFormat::Physical, None),
+            label if label.starts_with("warm-packed-") => {
+                LookupKind::Keep(WindowFormat::Packed, None)
+            }
+            label if label.starts_with("warm-physical-") => {
+                LookupKind::Keep(WindowFormat::Physical, None)
+            }
+            label if label.starts_with("packed-") => {
+                LookupKind::Open(WindowFormat::Packed)
+            }
+            label if label.starts_with("physical-") => {
+                LookupKind::Open(WindowFormat::Physical)
+            }
+            _ => return Err(format!("unknown mode {name}\n{}", usage())),
+        };
+        Ok(Self::Lookup(kind, order))
+    }
+
+    fn stream(
+        operation: &str,
+        order: RequestOrder,
+        cold: bool,
+    ) -> Result<Self, String> {
+        let kind = match operation {
+            "packed" => LookupKind::Open(WindowFormat::Packed),
+            "persistent-packed" => LookupKind::Keep(WindowFormat::Packed, None),
+            "persistent-packed-cache0" => {
+                LookupKind::Keep(WindowFormat::Packed, Some(0))
+            }
+            "persistent-packed-cache64" => {
+                LookupKind::Keep(WindowFormat::Packed, Some(64 << 20))
+            }
+            "persistent-packed-cache256" => {
+                LookupKind::Keep(WindowFormat::Packed, Some(256 << 20))
+            }
+            "physical" => LookupKind::Open(WindowFormat::Physical),
+            "persistent-physical" => {
+                LookupKind::Keep(WindowFormat::Physical, None)
+            }
+            "parallel" => LookupKind::Parallel,
+            "pool" => LookupKind::Pool,
+            _ => return Err(format!("unknown stream operation {operation}")),
+        };
+        Ok(Self::Stream { kind, order, cold })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WindowFormat {
+    Batch,
+    Packed,
+    Physical,
+}
+
+enum LookupKind {
+    Scalar,
+    Open(WindowFormat),
+    Keep(WindowFormat, Option<usize>),
+    Parallel,
+    Pool,
+}
+
+enum LookupRunner {
+    Scalar,
+    Open(WindowFormat),
+    Keep(WindowFormat, Box<Sfasta<'static>>),
+    Parallel,
+    Pool(PersistentPool),
+}
+
+impl LookupRunner {
+    fn new(benchmark: &Benchmark, kind: LookupKind) -> Result<Self, String> {
+        let path = &benchmark.path;
+        let backend = benchmark.options.backend;
+        match kind {
+            LookupKind::Scalar => Ok(Self::Scalar),
+            LookupKind::Open(format) => Ok(Self::Open(format)),
+            LookupKind::Keep(format, cache) => {
+                let mut reader = open_sfasta(path, backend)?;
+                if let Some(bytes) = cache {
+                    reader.set_decoded_lane_cache_max_bytes(bytes);
+                }
+                Ok(Self::Keep(format, Box::new(reader)))
+            }
+            LookupKind::Parallel => {
+                require_buffered_parallel_backend(backend, &benchmark.name)?;
+                Ok(Self::Parallel)
+            }
+            LookupKind::Pool => Ok(Self::Pool(PersistentPool::new(
+                path,
+                benchmark.threads,
+                backend,
+            )?)),
+        }
+    }
+
+    fn measure(
+        &mut self,
+        benchmark: &Benchmark,
+        batch: &RequestBatch,
+    ) -> Result<((u64, usize), std::time::Duration), String> {
+        let start = Instant::now();
+        let result = match self {
+            Self::Scalar => WindowResults::Batch(scalar_windows(
+                &benchmark.path,
+                &batch.slices,
+                benchmark.options.backend,
+            )?),
+            Self::Open(format) => {
+                let mut reader =
+                    open_sfasta(&benchmark.path, benchmark.options.backend)?;
+                let result =
+                    format.read(&mut reader, batch, benchmark.window_len)?;
+                if matches!(format, WindowFormat::Batch) {
+                    drop(reader);
+                    result
+                } else {
+                    // Packed and physical modes historically stop the timer
+                    // with the one-shot reader still alive.
+                    let elapsed = start.elapsed();
+                    return Ok((result.digest(&batch.slices), elapsed));
+                }
+            }
+            Self::Keep(format, reader) => {
+                format.read(reader, batch, benchmark.window_len)?
+            }
+            Self::Parallel => WindowResults::Batch(
+                SfastaParser::get_sequence_slices_by_ordinals_parallel(
+                    &benchmark.path,
+                    &batch.slices,
+                    benchmark.threads,
+                )?,
+            ),
+            Self::Pool(pool) => WindowResults::Batch(pool.run(&batch.slices)?),
+        };
+        let elapsed = start.elapsed();
+        Ok((result.digest(&batch.slices), elapsed))
+    }
+}
+
+impl WindowFormat {
+    fn read(
+        self,
+        reader: &mut Sfasta<'_>,
+        batch: &RequestBatch,
+        window_len: u32,
+    ) -> Result<WindowResults, String> {
+        Ok(match self {
+            Self::Batch => WindowResults::Batch(
+                reader.get_sequence_slices_by_ordinals(&batch.slices)?,
+            ),
+            Self::Packed => WindowResults::Packed(
+                reader.get_fixed_sequence_windows_by_ordinals(
+                    &batch.fixed,
+                    window_len,
+                    b'N',
+                )?,
+            ),
+            Self::Physical => WindowResults::Physical(
+                reader.get_fixed_sequence_windows_by_ordinals_physical(
+                    &batch.fixed,
+                    window_len,
+                    b'N',
+                )?,
+            ),
+        })
+    }
+}
+
+enum WindowResults {
+    Batch(Vec<Option<Vec<u8>>>),
+    Packed(FixedWindowBatch),
+    Physical(PhysicalFixedWindowBatch),
+}
+
+impl WindowResults {
+    fn digest(self, requests: &[OrdinalSequenceSliceRequest]) -> (u64, usize) {
+        let result = match &self {
+            Self::Batch(results) => digest_results(requests, results),
+            Self::Packed(results) => digest_fixed_results(requests, results),
+            Self::Physical(results) => {
+                digest_physical_fixed_results(requests, results)
+            }
+        };
+        black_box(&self);
+        result
+    }
+}
+
+#[derive(Clone)]
+struct RequestBatch {
+    slices: Vec<OrdinalSequenceSliceRequest>,
+    fixed: Vec<(u32, u32)>,
+}
+
+impl RequestBatch {
+    fn prepare(
+        mut slices: Vec<OrdinalSequenceSliceRequest>,
+        order: RequestOrder,
+    ) -> Self {
+        order.apply(&mut slices);
         let fixed = slices
             .iter()
             .map(|request| (request.ordinal, request.start))
             .collect();
-        batches.push(RequestBatch { slices, fixed });
+        Self { slices, fixed }
     }
-    drop(sampler);
+}
 
-    let mut persistent_reader = matches!(
-        operation,
-        "persistent-packed"
-            | "persistent-packed-cache0"
-            | "persistent-packed-cache64"
-            | "persistent-packed-cache256"
-            | "persistent-physical"
+fn stream_benchmark(
+    benchmark: &Benchmark,
+    kind: LookupKind,
+    order: RequestOrder,
+    cold: bool,
+) -> Result<(), String> {
+    let batches =
+        benchmark.prepare_batches(order, benchmark.options.repeats)?;
+    run_lookup_batches(
+        benchmark,
+        kind,
+        &batches,
+        cold,
+        benchmark.options.requests_path.is_some(),
     )
-    .then(|| open_sfasta(path, backend))
-    .transpose()?;
-    if let Some(reader) = persistent_reader.as_mut() {
-        if operation == "persistent-packed-cache0" {
-            reader.set_decoded_lane_cache_max_bytes(0);
-        } else if operation == "persistent-packed-cache64" {
-            reader.set_decoded_lane_cache_max_bytes(64 * 1024 * 1024);
-        } else if operation == "persistent-packed-cache256" {
-            reader.set_decoded_lane_cache_max_bytes(256 * 1024 * 1024);
-        }
-    }
-    let mut pool = (operation == "pool")
-        .then(|| PersistentPool::new(path, threads, backend))
-        .transpose()?;
+}
 
-    for (iteration, batch) in batches.iter().enumerate() {
+fn run_lookup_batches(
+    benchmark: &Benchmark,
+    kind: LookupKind,
+    batches: &[RequestBatch],
+    cold: bool,
+    fixed_requests: bool,
+) -> Result<(), String> {
+    let mut runner = LookupRunner::new(benchmark, kind)?;
+    let mut reference = None;
+    for (iteration, batch) in batches
+        .iter()
+        .cycle()
+        .take(benchmark.options.repeats)
+        .enumerate()
+    {
         if cold {
-            evict_file_pages(path)?;
+            evict_file_pages(&benchmark.path)?;
         }
-        let start = Instant::now();
-        match operation {
-            "packed" => {
-                let mut reader = open_sfasta(path, backend)?;
-                let output = reader.get_fixed_sequence_windows_by_ordinals(
-                    &batch.fixed,
-                    window_len,
-                    b'N',
-                )?;
-                let elapsed = start.elapsed();
-                let result = digest_fixed_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            "persistent-packed"
-            | "persistent-packed-cache0"
-            | "persistent-packed-cache64"
-            | "persistent-packed-cache256" => {
-                let output = persistent_reader
-                    .as_mut()
-                    .unwrap()
-                    .get_fixed_sequence_windows_by_ordinals(
-                        &batch.fixed,
-                        window_len,
-                        b'N',
-                    )?;
-                let elapsed = start.elapsed();
-                let result = digest_fixed_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            "physical" => {
-                let mut reader = open_sfasta(path, backend)?;
-                let output = reader
-                    .get_fixed_sequence_windows_by_ordinals_physical(
-                        &batch.fixed,
-                        window_len,
-                        b'N',
-                    )?;
-                let elapsed = start.elapsed();
-                let result =
-                    digest_physical_fixed_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            "persistent-physical" => {
-                let output = persistent_reader
-                    .as_mut()
-                    .unwrap()
-                    .get_fixed_sequence_windows_by_ordinals_physical(
-                        &batch.fixed,
-                        window_len,
-                        b'N',
-                    )?;
-                let elapsed = start.elapsed();
-                let result =
-                    digest_physical_fixed_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            "parallel" => {
-                require_buffered_parallel_backend(backend, mode)?;
-                let output =
-                    SfastaParser::get_sequence_slices_by_ordinals_parallel(
-                        path,
-                        &batch.slices,
-                        threads,
-                    )?;
-                let elapsed = start.elapsed();
-                let result = digest_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            "pool" => {
-                let output = pool.as_mut().unwrap().run(&batch.slices)?;
-                let elapsed = start.elapsed();
-                let result = digest_results(&batch.slices, &output);
-                black_box(output);
-                print_stream_result(
-                    iteration,
-                    mode,
-                    batch.slices.len(),
-                    result,
-                    elapsed,
-                    backend,
-                );
-                continue;
-            }
-            _ => return Err(format!("unknown stream operation {operation}")),
+        let (result, elapsed) = runner.measure(benchmark, batch)?;
+        if fixed_requests && *reference.get_or_insert(result) != result {
+            return Err("non-deterministic result across repeats".into());
         }
+        print_lookup_result(
+            iteration,
+            &benchmark.name,
+            batch.slices.len(),
+            result,
+            elapsed,
+            benchmark.options.backend,
+        );
     }
     Ok(())
 }
 
-fn print_stream_result(
+fn print_lookup_result(
     iteration: usize,
     mode: &str,
     count: usize,
     (digest, bytes): (u64, usize),
     elapsed: std::time::Duration,
     backend: IoBackend,
-)
-{
+) {
     println!(
         "iteration={iteration} mode={mode} backend={} count={count} bytes={bytes} digest={digest:016x} elapsed_ms={:.3}",
         backend.name(),
@@ -549,8 +520,7 @@ fn open_benchmark(
     mode: &str,
     repeats: usize,
     backend: IoBackend,
-) -> Result<(), String>
-{
+) -> Result<(), String> {
     let mut reference = None;
     for iteration in 0..repeats {
         let start = Instant::now();
@@ -583,50 +553,39 @@ fn open_benchmark(
 }
 
 fn sample_benchmark(
-    path: &Path,
-    count: usize,
-    window_len: u32,
-    seed: u64,
-    mode: &str,
-    repeats: usize,
-    backend: IoBackend,
-) -> Result<(), String>
-{
-    let sorted = mode.ends_with("-sorted");
-    if !sorted && !mode.ends_with("-shuffled") {
-        return Err(format!("unknown mode {mode}\n{}", usage()));
-    }
-
+    benchmark: &Benchmark,
+    order: RequestOrder,
+) -> Result<(), String> {
+    let backend = benchmark.options.backend;
     // Open is intentionally outside the timer: this mode isolates
     // `sample_windows_by_length`, including its variable-length metadata
     // scan.
-    let mut reader = open_sfasta(path, backend)?;
-    for iteration in 0..repeats {
-        let iteration_seed =
-            seed.wrapping_add((iteration as u64).wrapping_mul(0x9e37_79b9));
+    let mut reader = open_sfasta(&benchmark.path, backend)?;
+    for iteration in 0..benchmark.options.repeats {
+        let iteration_seed = benchmark
+            .seed
+            .wrapping_add((iteration as u64).wrapping_mul(0x9e37_79b9));
         let start = Instant::now();
         let mut requests = reader
             .sample_windows_by_length(
-                count,
-                window_len,
-                window_len,
+                benchmark.count,
+                benchmark.window_len,
+                benchmark.window_len,
                 iteration_seed,
             )
             .map_err(str::to_string)?;
         let elapsed = start.elapsed();
-        require_request_count(&requests, count)?;
-        if sorted {
-            requests.sort_unstable_by_key(|request| {
-                (request.ordinal, request.start, request.end)
-            });
-        }
+        require_request_count(&requests, benchmark.count)?;
+        order.apply(&mut requests);
         let digest = digest_requests(&requests);
         black_box(&requests);
-        println!(
-            "iteration={iteration} mode={mode} backend={} count={} bytes=0 digest={digest:016x} elapsed_ms={:.3}",
-            backend.name(),
+        print_lookup_result(
+            iteration,
+            &benchmark.name,
             requests.len(),
-            elapsed.as_secs_f64() * 1_000.0
+            (digest, 0),
+            elapsed,
+            backend,
         );
     }
     Ok(())

@@ -393,6 +393,17 @@ fn cli_early_failure_preserves_destination_and_leaves_no_temporary_file()
     assert!(stderr.contains("--threads must be at least 1"));
     assert!(!zero_thread_output.exists());
 
+    let mut cmd = Command::new(sfa_bin());
+    cmd.args(["convert", "--parse-buffer-kb", "0", "--output"])
+        .arg(&output)
+        .arg("--temp-dir")
+        .arg(&staging_dir)
+        .arg(&same_path);
+    let stderr = run_err(cmd);
+    assert!(stderr.contains("--parse-buffer-kb must be at least 1"));
+    assert_eq!(fs::read(&output).unwrap(), b"existing destination");
+    assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
+
     let malformed_input = dir.join("malformed.fastq");
     let malformed_output = dir.join("malformed.sfasta");
     for valid_records in [1, 2049] {

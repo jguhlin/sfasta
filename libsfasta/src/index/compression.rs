@@ -2994,9 +2994,14 @@ where
             "previous-two quality model exceeds its size bound",
         ));
     }
-    let mut compression_dict = vec![0u8; compression_dict_len];
-    if compression_dict_len > 0 {
-        input.read_exact(&mut compression_dict)?;
+    let mut compression_dict = Vec::new();
+    let mut payload = input.take(compression_dict_len as u64);
+    payload.read_to_end(&mut compression_dict)?;
+    if payload.limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated compression dictionary",
+        ));
     }
 
     Ok(CompressionConfig {
@@ -4175,6 +4180,48 @@ mod tests
             .expect("RNA masked transform");
         assert!(rna.len() * 2 < dna.len());
         assert_eq!(unpack_nucleotides_2bit_masked_rna(&rna).unwrap(), input);
+    }
+
+    #[test]
+    fn compression_dictionary_reads_exactly_its_declared_bytes() {
+        let plain = CompressionConfig::new();
+        let dictionary = plain
+            .clone()
+            .with_compression_dict(Some(b"dictionary".to_vec()));
+        let mut encoded = Vec::new();
+        write_compression_config(&mut encoded, &plain).unwrap();
+        write_compression_config(&mut encoded, &dictionary).unwrap();
+        write_compression_config(&mut encoded, &plain).unwrap();
+        let mut source = encoded.as_slice();
+        for config in [plain.clone(), dictionary, plain] {
+            assert_eq!(read_compression_config(&mut source).unwrap(), config);
+        }
+        assert!(source.is_empty());
+    }
+
+    #[test]
+    fn truncated_compression_dictionary_returns_eof() {
+        struct SmallReads<'a>(&'a [u8]);
+
+        impl Read for SmallReads<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                assert!(
+                    output.len() <= 4096,
+                    "unexpected large read for a short input"
+                );
+                self.0.read(output)
+            }
+        }
+
+        let mut encoded = Vec::new();
+        write_compression_config(&mut encoded, &CompressionConfig::new())
+            .unwrap();
+        let dictionary_length = 1024u32 * 1024;
+        encoded[3..7].copy_from_slice(&dictionary_length.to_le_bytes());
+        encoded.extend_from_slice(b"short dictionary");
+        let error =
+            read_compression_config(&mut SmallReads(&encoded)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
