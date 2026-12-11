@@ -808,6 +808,7 @@ fn encode_seqloc_page(
 fn decode_seqloc_page_all(
     page_bytes: &[u8],
     compression: &CompressionConfig,
+    expected_records: u32,
 ) -> Result<Vec<SeqLoc>, &'static str>
 {
     if page_bytes.len() < 4 {
@@ -831,13 +832,24 @@ fn decode_seqloc_page_all(
         _ => return Err("Invalid SeqLoc page magic"),
     }
 
-    let record_count = decode_u32_le(&raw, 4) as usize;
-    let _restart_interval = decode_u32_le(&raw, 8).max(1) as usize;
+    let record_count = decode_u32_le(&raw, 4);
+    if record_count != expected_records {
+        return Err("SeqLoc page record count does not match its directory");
+    }
+    let record_count = record_count as usize;
     let restart_count = decode_u32_le(&raw, 12) as usize;
-    let restart_start = SEQLOC_PAGE_HEADER_BYTES;
-    let restart_len = restart_count * 4;
-    let record_data_start = restart_start + restart_len;
-    if raw.len() < record_data_start {
+    let record_data_start = restart_count
+        .checked_mul(4)
+        .and_then(|size| SEQLOC_PAGE_HEADER_BYTES.checked_add(size))
+        .ok_or("SeqLoc restart table size overflow")?;
+    let available_record_bytes = raw
+        .len()
+        .checked_sub(record_data_start)
+        .ok_or("SeqLoc page truncated")?;
+    if record_count
+        > available_record_bytes
+            / (SEQLOC_PAGE_RECORD_LEN_BYTES + SEQLOC_HEADER_V1_BYTES)
+    {
         return Err("SeqLoc page truncated");
     }
 
@@ -1229,6 +1241,152 @@ pub struct FixedLayoutStats
     pub avoided_loc_bytes: u64,
 }
 
+fn invalid_seqloc(message: &'static str) -> std::io::Error
+{
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn read_seqloc_compression(
+    input: &mut impl Read,
+) -> std::io::Result<(CompressionConfig, u32)>
+{
+    let marker = read_u32_le(input)?;
+    let (compression_type, compression_level, next_marker) =
+        if marker == SEQLOC_COMPRESSION_MAGIC {
+            let mut codec = [0; 2];
+            input.read_exact(&mut codec)?;
+            let compression_type = compression_type_from_code(codec[0])
+                .ok_or_else(|| {
+                    invalid_seqloc("Invalid SeqLoc compression codec")
+                })?;
+            (
+                compression_type,
+                i8::from_le_bytes([codec[1]]),
+                read_u32_le(input)?,
+            )
+        } else {
+            (CompressionType::ZSTD, 1, marker)
+        };
+    Ok((
+        CompressionConfig {
+            compression_type,
+            compression_level,
+            pre_compression_transform: CompressionTransform::None,
+            compression_dict: None,
+        },
+        next_marker,
+    ))
+}
+
+fn read_fixed_layouts<R: Read>(
+    input: &mut std::io::Take<R>,
+    marker: u32,
+) -> std::io::Result<(Vec<FixedRecordLayout>, u32)>
+{
+    if marker != FIXED_LAYOUTS_MAGIC {
+        return Ok((Vec::new(), marker));
+    }
+
+    let count = read_u32_le(input)?;
+    if u64::from(count) * FIXED_LAYOUT_ENTRY_BYTES as u64 > input.limit() {
+        return Err(invalid_seqloc(
+            "SeqLoc fixed layouts exceed their section",
+        ));
+    }
+    let mut layouts = Vec::new();
+    layouts.try_reserve_exact(count as usize).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
+    })?;
+    for _ in 0..count {
+        layouts.push(FixedRecordLayout {
+            sequence_len: read_u32_le(input)?,
+            scores_len: read_u32_le(input)?,
+            sequence_base_offset: read_u64_le(input)?,
+            scores_base_offset: read_u64_le(input)?,
+            record_count: read_u32_le(input)?,
+        });
+    }
+    Ok((layouts, read_u32_le(input)?))
+}
+
+struct SeqLocPageDirectory
+{
+    pages: Vec<SeqLocPageMeta>,
+    count: u32,
+    page_target_records: usize,
+    restart_interval: usize,
+}
+
+fn read_seqloc_directory<R: Read>(
+    input: &mut std::io::Take<R>,
+    marker: u32,
+) -> std::io::Result<SeqLocPageDirectory>
+{
+    if marker != SEQLOC_PAGE_DIR_MAGIC {
+        return Err(invalid_seqloc("Invalid SeqLoc page directory magic"));
+    }
+    let page_count = read_u32_le(input)?;
+    let count = read_u32_le(input)?;
+    let page_target_records = read_u32_le(input)?.max(1) as usize;
+    let restart_interval = read_u32_le(input)?.max(1) as usize;
+    let table_size = u64::from(page_count) * SEQLOC_PAGE_DIR_ENTRY_BYTES as u64;
+    let payload_len =
+        input.limit().checked_sub(table_size).ok_or_else(|| {
+            invalid_seqloc("SeqLoc page directory exceeds its section")
+        })?;
+
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(page_count as usize)
+        .map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
+        })?;
+    let mut next_ordinal = 0u32;
+    for _ in 0..page_count {
+        let page = SeqLocPageMeta {
+            first_ordinal: read_u32_le(input)?,
+            record_count: read_u32_le(input)?,
+            page_offset: read_u64_le(input)?,
+            page_len: read_u32_le(input)?,
+        };
+        next_ordinal =
+            validate_directory_page(&page, next_ordinal, payload_len)?;
+        pages.push(page);
+    }
+    if next_ordinal != count {
+        return Err(invalid_seqloc(
+            "SeqLoc pages do not cover the directory count",
+        ));
+    }
+    Ok(SeqLocPageDirectory {
+        pages,
+        count,
+        page_target_records,
+        restart_interval,
+    })
+}
+
+fn validate_directory_page(
+    page: &SeqLocPageMeta,
+    next_ordinal: u32,
+    payload_len: u64,
+) -> std::io::Result<u32>
+{
+    if page.record_count == 0 || page.first_ordinal != next_ordinal {
+        return Err(invalid_seqloc("SeqLoc page ordinals are not contiguous"));
+    }
+    let end = page
+        .page_offset
+        .checked_add(u64::from(page.page_len))
+        .ok_or_else(|| invalid_seqloc("SeqLoc page offset overflow"))?;
+    if page.page_len < 4 || end > payload_len {
+        return Err(invalid_seqloc("SeqLoc page exceeds its payload"));
+    }
+    next_ordinal
+        .checked_add(page.record_count)
+        .ok_or_else(|| invalid_seqloc("SeqLoc ordinal count overflow"))
+}
+
 impl SeqLocsStore
 {
     fn spans_for_range(base_offset: u64, len: u32, block_size: u32) -> u64
@@ -1266,168 +1424,49 @@ impl SeqLocsStore
     where
         R: Read + Seek + BufRead,
     {
-        in_buf
-            .seek(SeekFrom::Start(pos))
-            .map_err(|e| e.to_string())?;
+        Self::open(pos, in_buf).map_err(|error| error.to_string())
+    }
 
-        let mut length = [0u8; LENGTH_PREFIX_BYTES];
-        in_buf.read_exact(&mut length).map_err(|e| e.to_string())?;
-        let payload_len = u64::from_le_bytes(length);
-        let payload_start = pos.saturating_add(LENGTH_PREFIX_BYTES as u64);
+    fn open<R: Read + Seek>(pos: u64, input: &mut R) -> std::io::Result<Self>
+    {
+        let stream_len = input.seek(SeekFrom::End(0))?;
+        input.seek(SeekFrom::Start(pos))?;
+        let payload_len = read_u64_le(input)?;
+        let payload_end = pos
+            .checked_add(LENGTH_PREFIX_BYTES as u64)
+            .and_then(|start| start.checked_add(payload_len))
+            .filter(|end| *end <= stream_len)
+            .ok_or_else(|| {
+                invalid_seqloc("SeqLoc section exceeds the input")
+            })?;
 
-        let mut config = CompressionConfig {
-            compression_type: CompressionType::ZSTD,
-            compression_level: 1,
-            pre_compression_transform: CompressionTransform::None,
-            compression_dict: None,
-        };
-        let raw_payload_start = payload_start;
-        let mut actual_payload_start = payload_start;
-
-        if payload_len >= SEQLOC_COMPRESSION_METADATA_BYTES as u64 {
-            in_buf
-                .seek(SeekFrom::Start(payload_start))
-                .map_err(|e| e.to_string())?;
-
-            let mut metadata = [0u8; SEQLOC_COMPRESSION_METADATA_BYTES];
-            in_buf
-                .read_exact(&mut metadata)
-                .map_err(|e| e.to_string())?;
-
-            let magic = u32::from_le_bytes([
-                metadata[0],
-                metadata[1],
-                metadata[2],
-                metadata[3],
-            ]);
-
-            if magic == SEQLOC_COMPRESSION_MAGIC {
-                let codec = compression_type_from_code(metadata[4]);
-                if let Some(compression_type) = codec {
-                    config = CompressionConfig {
-                        compression_type,
-                        compression_level: i8::from_le_bytes([metadata[5]]),
-                        pre_compression_transform: CompressionTransform::None,
-                        compression_dict: None,
-                    };
-                    actual_payload_start = actual_payload_start.saturating_add(
-                        SEQLOC_COMPRESSION_METADATA_BYTES as u64,
-                    );
-                }
-            }
-        }
-
-        in_buf
-            .seek(SeekFrom::Start(actual_payload_start))
-            .map_err(|e| e.to_string())?;
-        let fixed_layouts_magic = decode_u32_le(
-            &{
-                let mut header = [0u8; 8];
-                in_buf.read_exact(&mut header).map_err(|e| e.to_string())?;
-                header
-            },
-            0,
-        );
-        let fixed_layout_count = if fixed_layouts_magic == FIXED_LAYOUTS_MAGIC {
-            in_buf
-                .seek(SeekFrom::Start(actual_payload_start + 4))
-                .map_err(|e| e.to_string())?;
-            let mut count = [0u8; 4];
-            in_buf.read_exact(&mut count).map_err(|e| e.to_string())?;
-            u32::from_le_bytes(count)
-        } else {
-            0
-        };
-        let mut fixed_layouts = Vec::with_capacity(fixed_layout_count as usize);
-        let fixed_layouts_len = if fixed_layouts_magic == FIXED_LAYOUTS_MAGIC {
-            in_buf
-                .seek(SeekFrom::Start(actual_payload_start + 8))
-                .map_err(|e| e.to_string())?;
-            for _ in 0..fixed_layout_count {
-                let sequence_len =
-                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
-                let scores_len =
-                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
-                let sequence_base_offset =
-                    read_u64_le(in_buf).map_err(|e| e.to_string())?;
-                let scores_base_offset =
-                    read_u64_le(in_buf).map_err(|e| e.to_string())?;
-                let record_count =
-                    read_u32_le(in_buf).map_err(|e| e.to_string())?;
-                fixed_layouts.push(FixedRecordLayout {
-                    sequence_len,
-                    scores_len,
-                    sequence_base_offset,
-                    scores_base_offset,
-                    record_count,
-                });
-            }
-            u64::try_from(FIXED_LAYOUT_HEADER_BYTES).unwrap()
-                + (u64::from(fixed_layout_count)
-                    * u64::try_from(FIXED_LAYOUT_ENTRY_BYTES).unwrap())
-        } else {
-            0
-        };
-
-        actual_payload_start =
-            actual_payload_start.saturating_add(fixed_layouts_len);
-
-        let compression_metadata_len = actual_payload_start
-            .saturating_sub(raw_payload_start)
-            .saturating_sub(fixed_layouts_len);
-        let after_fixed_layouts = actual_payload_start;
-        let page_dir_magic = read_u32_le(in_buf).map_err(|e| e.to_string())?;
-        if page_dir_magic != SEQLOC_PAGE_DIR_MAGIC {
-            return Err("Invalid SeqLoc page directory magic".to_string());
-        }
-        let page_count = read_u32_le(in_buf).map_err(|e| e.to_string())?;
-        let entry_count = read_u32_le(in_buf).map_err(|e| e.to_string())?;
-        let _page_target_records =
-            read_u32_le(in_buf).map_err(|e| e.to_string())? as usize;
-        let _restart_interval =
-            read_u32_le(in_buf).map_err(|e| e.to_string())? as usize;
-        let mut pages = Vec::with_capacity(page_count as usize);
-        for _ in 0..page_count {
-            pages.push(SeqLocPageMeta {
-                first_ordinal: read_u32_le(in_buf)
-                    .map_err(|e| e.to_string())?,
-                record_count: read_u32_le(in_buf).map_err(|e| e.to_string())?,
-                page_offset: read_u64_le(in_buf).map_err(|e| e.to_string())?,
-                page_len: read_u32_le(in_buf).map_err(|e| e.to_string())?,
-            });
-        }
-        let page_index_len = u64::try_from(SEQLOC_PAGE_DIR_HEADER_BYTES)
-            .unwrap()
-            + (u64::from(page_count)
-                * u64::try_from(SEQLOC_PAGE_DIR_ENTRY_BYTES).unwrap());
-
-        let payload_data_len = payload_len
-            .saturating_sub(compression_metadata_len)
-            .saturating_sub(fixed_layouts_len);
-        let page_data_len = payload_data_len.saturating_sub(page_index_len);
-        let page_data_start =
-            after_fixed_layouts.saturating_add(page_index_len);
-
-        let store = SeqLocsStore {
+        let mut section = input.take(payload_len);
+        let (compression, marker) = read_seqloc_compression(&mut section)?;
+        let before_layouts = section.limit();
+        let compression_metadata_len = payload_len - before_layouts - 4;
+        let (fixed_layouts, marker) = read_fixed_layouts(&mut section, marker)?;
+        let before_pages = section.limit();
+        let fixed_layouts_len = before_layouts - before_pages;
+        let directory = read_seqloc_directory(&mut section, marker)?;
+        let page_data_len = section.limit();
+        Ok(Self {
             location: pos,
-            page_data_start,
+            page_data_start: payload_end - page_data_len,
             page_data_len,
             compression_metadata_len,
             fixed_layouts_len,
             fixed_layouts,
-            page_index_len,
-            pages,
-            page_target_records: _page_target_records.max(1),
-            restart_interval: _restart_interval.max(1),
-            count: entry_count as usize,
+            page_index_len: before_pages - page_data_len + 4,
+            pages: directory.pages,
+            page_target_records: directory.page_target_records,
+            restart_interval: directory.restart_interval,
+            count: directory.count as usize,
             preloaded: false,
             preloaded_data: Vec::new(),
             cached_page_index: None,
             cached_page_records: Vec::new(),
-            compression: config,
-        };
-
-        Ok(store)
+            compression,
+        })
     }
 
     /// Load up all SeqLocs from a file
@@ -1443,39 +1482,12 @@ impl SeqLocsStore
         }
 
         log::info!("Prefetching SeqLocs");
-        self.preloaded_data.clear();
-
-        self.preloaded_data.reserve(self.count);
-
+        let mut records = Vec::new();
         for page in &self.pages {
-            let mut data = vec![0u8; page.page_len as usize];
-            let data_offset = self.page_data_start + page.page_offset;
-            in_buf
-                .seek(SeekFrom::Start(data_offset))
-                .map_err(|_| "Unable to seek seqloc payload")?;
-            in_buf
-                .read_exact(&mut data)
-                .map_err(|_| "Unable to read seqloc payload")?;
-
-            let mut page_records =
-                decode_seqloc_page_all(&data, &self.compression)
-                    .map_err(|_| "Unable to decode seqloc page")?;
-            for seqloc in &mut page_records {
-                if let Some(layout_id) = seqloc.fixed_layout_id {
-                    let layout = self
-                        .fixed_layouts
-                        .get(layout_id as usize)
-                        .ok_or("Invalid fixed layout id")?;
-                    seqloc.resolve_fixed_layout(
-                        layout_id,
-                        seqloc.fixed_record_index,
-                        layout,
-                    );
-                }
-            }
-            self.preloaded_data.extend(page_records);
+            records.extend(self.read_page_records(in_buf, page)?);
         }
 
+        self.preloaded_data = records;
         self.preloaded = true;
         Ok(())
     }
@@ -1539,35 +1551,46 @@ impl SeqLocsStore
             .pages
             .get(page_index)
             .ok_or("Unable to decode seqloc page")?;
+        let records = self.read_page_records(in_buf, page)?;
+        self.cached_page_records = records;
+        self.cached_page_index = Some(page_index);
+        Ok(())
+    }
+
+    fn read_page_records<R: Read + Seek>(
+        &self,
+        input: &mut R,
+        page: &SeqLocPageMeta,
+    ) -> Result<Vec<SeqLoc>, &'static str>
+    {
         let mut data = vec![0u8; page.page_len as usize];
-
-        let data_offset = self.page_data_start + page.page_offset;
-        in_buf
-            .seek(SeekFrom::Start(data_offset))
+        let offset = self.page_data_start + page.page_offset;
+        input
+            .seek(SeekFrom::Start(offset))
             .map_err(|_| "Unable to seek seqloc payload")?;
-
-        in_buf
+        input
             .read_exact(&mut data)
             .map_err(|_| "Unable to read seqloc payload")?;
-
-        self.cached_page_records =
-            decode_seqloc_page_all(&data, &self.compression)
+        let mut records =
+            decode_seqloc_page_all(&data, &self.compression, page.record_count)
                 .map_err(|_| "Unable to decode seqloc page")?;
-        for seqloc in &mut self.cached_page_records {
-            if let Some(layout_id) = seqloc.fixed_layout_id {
+        for record in &mut records {
+            if let Some(layout_id) = record.fixed_layout_id {
                 let layout = self
                     .fixed_layouts
                     .get(layout_id as usize)
                     .ok_or("Invalid fixed layout id")?;
-                seqloc.resolve_fixed_layout(
+                if record.fixed_record_index >= layout.record_count {
+                    return Err("Invalid fixed layout record index");
+                }
+                record.resolve_fixed_layout(
                     layout_id,
-                    seqloc.fixed_record_index,
+                    record.fixed_record_index,
                     layout,
                 );
             }
         }
-        self.cached_page_index = Some(page_index);
-        Ok(())
+        Ok(records)
     }
 
     pub fn page_records_from_ordinal<R>(
@@ -1579,7 +1602,11 @@ impl SeqLocsStore
         R: Read + Seek,
     {
         if self.preloaded {
-            return Ok(Some((loc, &self.preloaded_data[loc as usize..])));
+            return Ok(self
+                .preloaded_data
+                .get(loc as usize..)
+                .filter(|page| !page.is_empty())
+                .map(|page| (loc, page)));
         }
         let Some(page_index) = self.page_index_for_ordinal(loc) else {
             return Ok(None);
@@ -2199,5 +2226,107 @@ mod tests
         assert_eq!(first.sequence_locs(4), vec![Loc::new(0, 0, 4)]);
         assert_eq!(middle.sequence_locs(4), vec![Loc::new(255, 0, 4)]);
         assert_eq!(last.sequence_locs(4), vec![Loc::new(299, 0, 4)]);
+    }
+    #[test]
+    fn optional_seqloc_sections_are_independent()
+    {
+        let record = SeqLoc::new();
+        let mut builder = SeqLocsStoreBuilder::new();
+        builder.add_to_index(record.clone());
+        let mut original = std::io::Cursor::new(Vec::new());
+        builder.write_to_buffer(&mut original).unwrap();
+        for (omit_compression, omit_layouts) in
+            [(true, false), (false, true), (true, true)]
+        {
+            let mut bytes = original.get_ref().clone();
+            if omit_layouts {
+                let start =
+                    LENGTH_PREFIX_BYTES + SEQLOC_COMPRESSION_METADATA_BYTES;
+                bytes.drain(start..start + FIXED_LAYOUT_HEADER_BYTES);
+            }
+            if omit_compression {
+                let start = LENGTH_PREFIX_BYTES;
+                bytes.drain(start..start + SEQLOC_COMPRESSION_METADATA_BYTES);
+            }
+            let len = (bytes.len() - LENGTH_PREFIX_BYTES) as u64;
+            bytes[..LENGTH_PREFIX_BYTES].copy_from_slice(&len.to_le_bytes());
+            let mut input = std::io::Cursor::new(bytes);
+            let mut store = SeqLocsStore::from_existing(0, &mut input).unwrap();
+            assert_eq!(
+                store.get_seqloc(&mut input, 0).unwrap(),
+                Some(record.clone())
+            );
+            store.get_all_seqlocs(&mut input).unwrap();
+            assert!(
+                store
+                    .page_records_from_ordinal(&mut input, 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_seqloc_directories_fail_during_open()
+    {
+        let mut builder = SeqLocsStoreBuilder::new();
+        builder.add_to_index(SeqLoc::new());
+        let mut original = std::io::Cursor::new(Vec::new());
+        builder.write_to_buffer(&mut original).unwrap();
+        let directory = LENGTH_PREFIX_BYTES
+            + SEQLOC_COMPRESSION_METADATA_BYTES
+            + FIXED_LAYOUT_HEADER_BYTES;
+        let first_page = directory + SEQLOC_PAGE_DIR_HEADER_BYTES;
+        for (offset, value) in [
+            (directory + 4, u32::MAX),
+            (directory + 8, 2),
+            (first_page, 1),
+            (first_page + 16, u32::MAX),
+        ] {
+            let mut bytes = original.get_ref().clone();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                SeqLocsStore::from_existing(
+                    0,
+                    &mut std::io::Cursor::new(bytes)
+                )
+                .is_err()
+            );
+        }
+        let bytes = original.into_inner();
+        assert!(
+            SeqLocsStore::from_existing(
+                0,
+                &mut std::io::Cursor::new(&bytes[..bytes.len() - 1])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_page_validation_preserves_the_cached_page()
+    {
+        let first = SeqLoc::new();
+        let mut broken = SeqLoc::new();
+        broken.set_fixed_layout(1, 0, 0, 5, 0, 0);
+        let mut builder =
+            SeqLocsStoreBuilder::new().with_page_target_records(1);
+        builder.add_to_index(first.clone());
+        builder.add_to_index(broken);
+        let mut input = std::io::Cursor::new(Vec::new());
+        builder.write_to_buffer(&mut input).unwrap();
+        let mut store = SeqLocsStore::from_existing(0, &mut input).unwrap();
+        assert_eq!(
+            store.get_seqloc(&mut input, 0).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            store.get_seqloc(&mut input, 1),
+            Err("Invalid fixed layout id")
+        );
+        assert_eq!(store.get_seqloc(&mut input, 0).unwrap(), Some(first));
+        assert!(store.get_all_seqlocs(&mut input).is_err());
+        assert!(!store.preloaded);
+        assert!(store.preloaded_data.is_empty());
     }
 }
