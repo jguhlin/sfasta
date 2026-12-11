@@ -1,5 +1,4 @@
 use super::{
-    COMPRESSED_LANE_PREFIX_BYTES, GROUP_HEADER_BYTES, GROUP_MAGIC,
     GROUP_TABLE_ROW_BYTES, GroupMeta, HASH_BUCKET_ROW_BYTES,
     HASH_ENTRY_ROW_BYTES, HASH_HEADER_BYTES, HASH_MAGIC, HashBucket,
     HashBuildRecord, HashEntryV5Row, MAGIC, MAX_RECORDS_PER_GROUP,
@@ -7,23 +6,31 @@ use super::{
     QualityCodec, RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES, RecordGroupCodecs,
     RecordGroupRecord, RecordGroupSizeAccounting, RecordMeta,
     VARIABLE_SEQUENCE_LEN, VERSION,
-    accounting_summary::write_accounting_summary, compress_quality_chunks,
-    compress_sequence_chunks, encode_hash_build_record, encode_hash_entry_v5,
-    encode_record_metadata, encode_sequence_metadata, encoded_chunk_accounting,
-    hash_bucket_count_for_entries, hash_build_bucket, hash_build_fingerprint,
-    order2, ordinal_lengths::OrdinalLengthIndexBuilder,
-    record_group_dictionary_bytes, should_write_ordinal_length_index,
-    write_chunked_lane, write_compressed_lane, write_u8, write_u32, write_u64,
+    accounting_summary::write_accounting_summary, encode_hash_build_record,
+    encode_hash_entry_v5, hash_bucket_count_for_entries, hash_build_bucket,
+    hash_build_fingerprint, order2, ordinal_lengths::OrdinalLengthIndexBuilder,
+    record_group_dictionary_bytes, should_write_ordinal_length_index, write_u8,
+    write_u32, write_u64,
 };
 use crate::{
     datatypes::RecordGroupCompressionProfile,
     libcompression::{CompressionTransform, write_compression_config},
 };
 use std::{
-    io::{self, Cursor, Seek, Write},
+    io::{self, Seek, Write},
     sync::Arc,
 };
 use xxhash_rust::xxh3::xxh3_64;
+
+mod encoder;
+
+use encoder::encode_prepared_record_group;
+#[cfg(test)]
+pub(super) use encoder::{
+    choose_sequence_chunk_target, compress_adaptive_record_aligned_chunks,
+    compress_quality_chunks, compress_record_aligned_chunks,
+    compress_sequence_chunks,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum EncodedOrdinalLengths
@@ -893,192 +900,4 @@ fn validate_lane_lengths(records: &[RecordGroupRecord])
     }
 
     Ok(lane_totals)
-}
-
-fn encode_prepared_record_group(
-    codecs: &RecordGroupCodecs,
-    profile: &RecordGroupCompressionProfile,
-    prepared: PreparedRecordGroup,
-    parallel_chunks: bool,
-) -> io::Result<EncodedRecordGroup>
-{
-    let PreparedRecordGroup {
-        group_index,
-        first_ordinal,
-        ids,
-        headers,
-        sequences,
-        qualities,
-        records,
-        ordinal_lengths,
-    } = prepared;
-    let record_count = u32::try_from(records.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "record group contains too many records",
-        )
-    })?;
-    if records.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot encode an empty record group",
-        ));
-    }
-
-    let sequence_chunks = compress_sequence_chunks(
-        codecs,
-        profile,
-        &records,
-        &sequences,
-        parallel_chunks,
-    )?;
-    let sequence_chunk_count =
-        u32::try_from(sequence_chunks.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "record-group has too many sequence chunks",
-            )
-        })?;
-    let quality_chunks = compress_quality_chunks(
-        codecs,
-        profile,
-        &records,
-        &qualities,
-        parallel_chunks,
-    )?;
-    let metadata = encode_record_metadata(&records);
-    if ordinal_lengths.count() != records.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ordinal-length descriptor count does not match its record group",
-        ));
-    }
-    let fixed_sequence_len =
-        ordinal_lengths.fixed_len().unwrap_or(VARIABLE_SEQUENCE_LEN);
-    let sequence_metadata = if fixed_sequence_len == VARIABLE_SEQUENCE_LEN {
-        encode_sequence_metadata(&records)
-    } else {
-        Vec::new()
-    };
-    let (sequence_chunk_metadata_bytes, sequence_payload_bytes) =
-        encoded_chunk_accounting(&sequence_chunks)?;
-    let (quality_chunk_metadata_bytes, quality_payload_bytes) =
-        encoded_chunk_accounting(&quality_chunks)?;
-
-    let mut output = Cursor::new(Vec::new());
-    output.write_all(GROUP_MAGIC)?;
-    write_u32(&mut output, record_count)?;
-    write_u64(&mut output, ids.len() as u64)?;
-    write_u64(&mut output, headers.len() as u64)?;
-    write_u64(&mut output, sequences.len() as u64)?;
-    write_u64(&mut output, qualities.len() as u64)?;
-    write_u64(&mut output, metadata.len() as u64)?;
-    write_u64(&mut output, sequence_metadata.len() as u64)?;
-    write_u32(&mut output, sequence_chunk_count)?;
-    write_u32(&mut output, quality_chunks.len() as u32)?;
-    let ids_compressed = write_compressed_lane(&mut output, &codecs.ids, &ids)?;
-    let headers_compressed =
-        write_compressed_lane(&mut output, &codecs.headers, &headers)?;
-    let record_metadata_compressed =
-        write_compressed_lane(&mut output, &codecs.metadata, &metadata)?;
-    let sequence_metadata_lane_offset = output.stream_position()?;
-    let sequence_metadata_compressed_len =
-        if fixed_sequence_len == VARIABLE_SEQUENCE_LEN {
-            write_compressed_lane(
-                &mut output,
-                &codecs.metadata,
-                &sequence_metadata,
-            )?
-        } else {
-            write_u64(&mut output, 0)?;
-            0
-        };
-    let sequence_metadata_offset = sequence_metadata_lane_offset
-        .checked_add(COMPRESSED_LANE_PREFIX_BYTES)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "record-group sequence metadata offset overflow",
-            )
-        })?;
-    write_chunked_lane(&mut output, sequence_chunks)?;
-    write_chunked_lane(&mut output, quality_chunks)?;
-
-    let mut accounting = RecordGroupSizeAccounting {
-        group_header_bytes: GROUP_HEADER_BYTES,
-        ids_bytes: COMPRESSED_LANE_PREFIX_BYTES
-            .checked_add(ids_compressed as u64)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ID lane size overflow",
-                )
-            })?,
-        headers_bytes: COMPRESSED_LANE_PREFIX_BYTES
-            .checked_add(headers_compressed as u64)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "header lane size overflow",
-                )
-            })?,
-        record_metadata_bytes: COMPRESSED_LANE_PREFIX_BYTES
-            .checked_add(record_metadata_compressed as u64)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "record metadata lane size overflow",
-                )
-            })?,
-        sequence_metadata_bytes: COMPRESSED_LANE_PREFIX_BYTES
-            .checked_add(sequence_metadata_compressed_len as u64)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "sequence metadata lane size overflow",
-                )
-            })?,
-        sequence_chunk_metadata_bytes,
-        sequence_payload_bytes,
-        quality_chunk_metadata_bytes,
-        quality_payload_bytes,
-        ..RecordGroupSizeAccounting::default()
-    };
-    accounting.accounted_bytes = accounting.group_payload_bytes()?;
-    let encoded_payload_len =
-        u64::try_from(output.get_ref().len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "record-group payload length exceeds u64",
-            )
-        })?;
-    if accounting.accounted_bytes != encoded_payload_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "encoded record-group accounting does not reconcile",
-        ));
-    }
-
-    Ok(EncodedRecordGroup {
-        group_index,
-        first_ordinal,
-        record_count,
-        payload: output.into_inner(),
-        sequences_len: sequences.len() as u32,
-        sequence_metadata_len: sequence_metadata.len() as u32,
-        sequence_metadata_offset,
-        sequence_metadata_compressed_len: u32::try_from(
-            sequence_metadata_compressed_len,
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "compressed sequence metadata exceeds the 32-bit size limit",
-            )
-        })?,
-        sequence_chunk_count,
-        fixed_sequence_len,
-        ordinal_lengths,
-        accounting,
-    })
 }
