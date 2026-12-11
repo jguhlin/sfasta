@@ -60,3 +60,41 @@ pub(crate) fn decompress_into(
     })?;
     reverse_buffer(config.pre_compression_transform, output)
 }
+
+/// Decode a fixed-width page whose configuration carries no
+/// transform.
+pub(crate) fn decompress_fixed_width_into(
+    config: &CompressionConfig,
+    bytes: &[u8],
+    expected_len: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+{
+    debug_assert_eq!(
+        config.pre_compression_transform,
+        super::CompressionTransform::None,
+    );
+    if !is_standard_zstd(config, bytes) {
+        return config.decompress_known_len_into(bytes, expected_len, output);
+    }
+
+    config.maximum_pre_transform_len(expected_len)?;
+    output.clear();
+    output
+        .try_reserve_exact(expected_len)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+    output.resize(expected_len, 0);
+    let decoded_len = ZSTD_STANDARD_DECOMPRESSOR.with_borrow_mut(|state| {
+        state.decode_with_dictionary(
+            config.compression_dict.as_deref(),
+            |decoder| decoder.decompress_to_buffer(bytes, &mut output[..]),
+        )
+    })?;
+    if decoded_len != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed page payload length does not match item_count",
+        ));
+    }
+    Ok(())
+}
