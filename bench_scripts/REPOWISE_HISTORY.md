@@ -25,6 +25,11 @@ under `target/repowise-audit/` in the local workspace.
 | 20 worker and reduction | `f85adbf` | `9be66a0` | Held | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
 | 20 reduction and per-query hit sort | `7fdfcd2` | `9be66a0` | Held | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
 | 20 worker and FASTA buffer reuse | `0c57fab` | `9be66a0` | Held | 0.64.0 / 48 | 6.04 | +0.02 | 7.62 | +0.01 |
+| 21 flat ID candidates | `e3a661d` | `c0448a7` | Held | 0.64.0 / 48 | 6.37 | +0.35 | 7.96 | +0.35 |
+| 21 flat candidates and group planner | `b19eb75` | `c0448a7` | Held | 0.64.0 / 48 | 6.37 | +0.35 | 7.96 | +0.35 |
+| 21 planner and shared byte decoder | `b74fad2` | `c0448a7` | Held | 0.64.0 / 48 | 6.38 | +0.36 | 7.96 | +0.35 |
+| 21 shared reader and all singleton buffers | `c35a5b0` | `c0448a7` | Held | 0.64.0 / 48 | 6.40 | +0.38 | 7.97 | +0.36 |
+| 21 shared reader and singleton sequence buffer | `6ff6121` | `c0448a7` | Held | 0.64.0 / 48 | 6.34 | +0.32 | 7.93 | +0.32 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -46,3 +51,25 @@ Both the landed worker revision and the FASTA candidate passed 327 tests,
 including seven FUSE tests. Thirteen timestamp-normalized archive cases and
 the full ONT FASTQ export matched the baseline for both revisions. Raw
 measurements and health reports are in `target/repowise-audit/pass20-bench/`.
+
+Pass 21 tested flat ID lookup and contiguous group assignment. Both were
+10.05–11.44% slower on one-thread ONT sequence-byte batches in confirmation
+runs. Routing whole-sequence byte reads through the ID-window decoder brought
+those batches within 1% on the initial two core sets. The shared-reader
+revision took 3.63–3.81% longer on one-thread FASTA conversion.
+
+Both buffer-reuse revisions recovered FASTA conversion time. The version
+that reused all singleton buffers cut it by 13.23–15.58% and peak RSS by
+12.98–14.51% versus the pass baseline. The sequence-only version cut time by
+13.84–17.47%. The combined builds were 4.00–5.17% slower than the baseline on
+one-thread ONT sequence-byte batches in two further confirmation runs.
+Direct comparisons with the shared-reader revision stayed within 1% on that
+workload. The shared reader itself was 4.46% and 4.82% slower on the same two
+core sets. The sequence-only revision also introduced a high-severity finding
+in `RecordGroupWriter`.
+
+Each candidate passed 327 tests, including seven FUSE tests. The extended
+fingerprint-collision test, 13 timestamp-normalized archive cases, and full
+ONT FASTQ output matched expectations. All five code candidates stayed on
+hold under the 1% performance guard. Raw reports are in
+`target/repowise-audit/pass21-bench/`.
