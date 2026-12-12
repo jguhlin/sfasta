@@ -232,30 +232,9 @@ impl BenchmarkMode {
             return Self::stream(operation, order, false);
         }
 
-        let kind = match operation {
-            "scalar" => LookupKind::Scalar,
-            "batch" => LookupKind::Open(WindowFormat::Batch),
-            "warm-batch" => LookupKind::Keep(WindowFormat::Batch, None),
-            "parallel" => LookupKind::Parallel,
-            "packed" => LookupKind::Open(WindowFormat::Packed),
-            "warm-packed" => LookupKind::Keep(WindowFormat::Packed, None),
-            "physical" => LookupKind::Open(WindowFormat::Physical),
-            "warm-physical" => LookupKind::Keep(WindowFormat::Physical, None),
-            label if label.starts_with("warm-packed-") => {
-                LookupKind::Keep(WindowFormat::Packed, None)
-            }
-            label if label.starts_with("warm-physical-") => {
-                LookupKind::Keep(WindowFormat::Physical, None)
-            }
-            label if label.starts_with("packed-") => {
-                LookupKind::Open(WindowFormat::Packed)
-            }
-            label if label.starts_with("physical-") => {
-                LookupKind::Open(WindowFormat::Physical)
-            }
-            _ => return Err(format!("unknown mode {name}\n{}", usage())),
-        };
-        Ok(Self::Lookup(kind, order))
+        LookupKind::parse(operation)
+            .map(|kind| Self::Lookup(kind, order))
+            .ok_or_else(|| format!("unknown mode {name}\n{}", usage()))
     }
 
     fn stream(
@@ -300,6 +279,34 @@ enum LookupKind {
     Keep(WindowFormat, Option<usize>),
     Parallel,
     Pool,
+}
+
+impl LookupKind {
+    fn parse(operation: &str) -> Option<Self> {
+        Some(match operation {
+            "scalar" => Self::Scalar,
+            "batch" => Self::Open(WindowFormat::Batch),
+            "warm-batch" => Self::Keep(WindowFormat::Batch, None),
+            "parallel" => Self::Parallel,
+            "packed" => Self::Open(WindowFormat::Packed),
+            "warm-packed" => Self::Keep(WindowFormat::Packed, None),
+            "physical" => Self::Open(WindowFormat::Physical),
+            "warm-physical" => Self::Keep(WindowFormat::Physical, None),
+            label if label.starts_with("warm-packed-") => {
+                Self::Keep(WindowFormat::Packed, None)
+            }
+            label if label.starts_with("warm-physical-") => {
+                Self::Keep(WindowFormat::Physical, None)
+            }
+            label if label.starts_with("packed-") => {
+                Self::Open(WindowFormat::Packed)
+            }
+            label if label.starts_with("physical-") => {
+                Self::Open(WindowFormat::Physical)
+            }
+            _ => return None,
+        })
+    }
 }
 
 enum LookupRunner {
@@ -602,49 +609,17 @@ fn load_requests(
     })?;
     let mut requests = Vec::with_capacity(count);
     for (line_index, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 2 {
-            return Err(format!(
-                "{}:{}: expected ordinal and start columns",
-                path.display(),
-                line_index + 1
-            ));
-        }
-        if fields[0].eq_ignore_ascii_case("ordinal")
-            && fields[1].eq_ignore_ascii_case("start")
-        {
+        let Some(request) = parse_request(line, window_len).map_err(|error| {
+            format!("{}:{}: {error}", path.display(), line_index + 1)
+        })?
+        else {
             continue;
-        }
-        let ordinal = fields[0].parse::<u32>().map_err(|error| {
-            format!(
-                "{}:{}: invalid ordinal: {error}",
-                path.display(),
-                line_index + 1
-            )
-        })?;
-        let start = fields[1].parse::<u32>().map_err(|error| {
-            format!(
-                "{}:{}: invalid start: {error}",
-                path.display(),
-                line_index + 1
-            )
-        })?;
-        let end = start.checked_add(window_len).ok_or_else(|| {
-            format!(
-                "{}:{}: start plus window length exceeds u32",
-                path.display(),
-                line_index + 1
-            )
-        })?;
-        requests.push(OrdinalSequenceSliceRequest {
-            ordinal,
-            start,
-            end,
-        });
+        };
+        requests.push(request);
         if requests.len() == count {
             break;
         }
@@ -657,6 +632,33 @@ fn load_requests(
         ));
     }
     Ok(requests)
+}
+
+fn parse_request(
+    line: &str,
+    window_len: u32,
+) -> Result<Option<OrdinalSequenceSliceRequest>, String> {
+    let mut fields = line.split_whitespace();
+    let (Some(ordinal), Some(start), None) =
+        (fields.next(), fields.next(), fields.next())
+    else {
+        return Err("expected ordinal and start columns".to_string());
+    };
+    if ordinal.eq_ignore_ascii_case("ordinal")
+        && start.eq_ignore_ascii_case("start")
+    {
+        return Ok(None);
+    }
+    let ordinal = ordinal
+        .parse::<u32>()
+        .map_err(|error| format!("invalid ordinal: {error}"))?;
+    let start = start
+        .parse::<u32>()
+        .map_err(|error| format!("invalid start: {error}"))?;
+    let end = start
+        .checked_add(window_len)
+        .ok_or_else(|| "start plus window length exceeds u32".to_string())?;
+    Ok(Some(OrdinalSequenceSliceRequest { ordinal, start, end }))
 }
 
 fn require_request_count(
