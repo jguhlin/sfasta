@@ -1877,6 +1877,43 @@ pub struct RecordGroupQueryHit
     pub ordinal: u32,
 }
 
+pub(crate) struct IdWindowHit<'a>
+{
+    pub(crate) group_index: usize,
+    pub(crate) ordinal: u32,
+    pub(crate) output_index: usize,
+    pub(crate) id: &'a str,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl IdSequenceGroupCore
+{
+    fn read_id_window(
+        &self,
+        input: &mut (impl Read + Seek),
+        codec: &CompressionConfig,
+        first_ordinal: u32,
+        hit: &IdWindowHit<'_>,
+        cache: &mut DecodedLaneCache,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<Option<Vec<u8>>>
+    {
+        let local = (hit.ordinal - first_ordinal) as usize;
+        let meta = self.records[local];
+        if slice(&self.ids, meta.id_start, meta.id_len) != hit.id.as_bytes() {
+            return Ok(None);
+        }
+        let start = hit.start.min(meta.sequence_len);
+        let end = hit.end.min(meta.sequence_len).max(start);
+        read_lane_range_cached(
+            input, codec, &self.sequence_chunks,
+            meta.sequence_start.saturating_add(start),
+            end - start, cache, scratch,
+        ).map(Some)
+    }
+}
+
 impl RecordGroupStore
 {
     /// Create a cheap worker-local store over the same validated
@@ -3217,133 +3254,59 @@ impl RecordGroupStore
         let ids = requests.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
         let candidates = self.lookup_candidate_ordinals(input, &ids)?;
         let mut hits = Vec::new();
-        for (query_idx, ordinals) in candidates.into_iter().enumerate() {
+        for (output_index, ordinals) in candidates.into_iter().enumerate() {
+            let (id, start, end) = requests[output_index];
             for ordinal in ordinals {
-                let (_, start, end) = requests[query_idx];
-                hits.push((
-                    self.group_index_for_ordinal(ordinal)?,
+                hits.push(IdWindowHit {
+                    group_index: self.group_index_for_ordinal(ordinal)?,
                     ordinal,
+                    output_index,
+                    id,
                     start,
                     end,
-                    query_idx,
-                ));
+                });
             }
         }
-        hits.sort_unstable_by_key(
-            |(group_idx, ordinal, start, end, query_idx)| {
-                (*group_idx, *ordinal, *start, *end, *query_idx)
-            },
-        );
-
-        let sequence_codec = self.codecs.sequences.clone();
-        let mut sequence_chunk_cache =
-            std::mem::take(&mut self.decoded_sequence_chunks);
-        let mut compressed_scratch =
-            std::mem::take(&mut self.compressed_scratch);
-        let result = (|| {
-            let mut out = vec![None; requests.len()];
-            let mut cursor = 0usize;
-            while cursor < hits.len() {
-                let group_idx = hits[cursor].0;
-                let first_ordinal = self.groups[group_idx].first_ordinal;
-                let core =
-                    self.load_group_id_sequence_core(input, group_idx)?;
-                sequence_chunk_cache
-                    .prepare(group_idx, core.sequence_chunks.len());
-
-                while cursor < hits.len() && hits[cursor].0 == group_idx {
-                    let (_, ordinal, start, end, query_idx) = hits[cursor];
-                    if out[query_idx].is_none() {
-                        let local = (ordinal - first_ordinal) as usize;
-                        let meta = core.records[local];
-                        if slice(&core.ids, meta.id_start, meta.id_len)
-                            == requests[query_idx].0.as_bytes()
-                        {
-                            let start = start.min(meta.sequence_len);
-                            let end = end.min(meta.sequence_len).max(start);
-                            out[query_idx] = Some(read_lane_range_cached(
-                                input,
-                                &sequence_codec,
-                                &core.sequence_chunks,
-                                meta.sequence_start.saturating_add(start),
-                                end.saturating_sub(start),
-                                &mut sequence_chunk_cache,
-                                &mut compressed_scratch,
-                            )?);
-                        }
-                    }
-                    cursor += 1;
-                }
-            }
-            Ok(out)
-        })();
-        self.decoded_sequence_chunks = sequence_chunk_cache;
-        self.compressed_scratch = compressed_scratch;
-        result
+        self.read_id_window_hits(input, hits, requests.len(), true)
     }
 
-    pub(crate) fn sequence_windows_by_id_candidates<R>(
+    pub(crate) fn read_id_window_hits(
         &mut self,
-        input: &mut R,
-        requests: &[(&str, u32, u32, u32)],
+        input: &mut (impl Read + Seek),
+        mut hits: Vec<IdWindowHit<'_>>,
+        output_len: usize,
+        reuse_cache: bool,
     ) -> io::Result<Vec<Option<Vec<u8>>>>
-    where
-        R: Read + Seek,
     {
-        let mut hits = Vec::with_capacity(requests.len());
-        for (query_idx, &(_, ordinal, start, end)) in
-            requests.iter().enumerate()
-        {
-            if u64::from(ordinal) < self.record_count {
-                hits.push((
-                    self.group_index_for_ordinal(ordinal)?,
-                    ordinal,
-                    start,
-                    end,
-                    query_idx,
-                ));
-            }
-        }
-        hits.sort_unstable_by_key(
-            |(group_idx, ordinal, start, end, query_idx)| {
-                (*group_idx, *ordinal, *start, *end, *query_idx)
-            },
-        );
-
-        let mut out = vec![None; requests.len()];
-        let sequence_codec = self.codecs.sequences.clone();
-        let mut compressed_scratch = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < hits.len() {
-            let group_idx = hits[cursor].0;
-            let first_ordinal = self.groups[group_idx].first_ordinal;
-            let core = self.load_group_id_sequence_core(input, group_idx)?;
-            let mut sequence_chunk_cache = DecodedLaneCache::default();
-            sequence_chunk_cache.prepare(group_idx, core.sequence_chunks.len());
-
-            while cursor < hits.len() && hits[cursor].0 == group_idx {
-                let (_, ordinal, start, end, query_idx) = hits[cursor];
-                let local = (ordinal - first_ordinal) as usize;
-                let meta = core.records[local];
-                if slice(&core.ids, meta.id_start, meta.id_len)
-                    == requests[query_idx].0.as_bytes()
-                {
-                    let start = start.min(meta.sequence_len);
-                    let end = end.min(meta.sequence_len).max(start);
-                    out[query_idx] = Some(read_lane_range_cached(
-                        input,
-                        &sequence_codec,
-                        &core.sequence_chunks,
-                        meta.sequence_start.saturating_add(start),
-                        end.saturating_sub(start),
-                        &mut sequence_chunk_cache,
-                        &mut compressed_scratch,
-                    )?);
+        hits.sort_unstable_by_key(|hit| {
+            (hit.group_index, hit.ordinal, hit.start, hit.end, hit.output_index)
+        });
+        let codec = self.codecs.sequences.clone();
+        let mut cache = std::mem::take(&mut self.decoded_sequence_chunks);
+        let mut scratch = std::mem::take(&mut self.compressed_scratch);
+        let result = (|| {
+            let mut output = vec![None; output_len];
+            for hits in hits.chunk_by(|left, right| left.group_index == right.group_index) {
+                let group_index = hits[0].group_index;
+                let first_ordinal = self.groups[group_index].first_ordinal;
+                let core = self.load_group_id_sequence_core(input, group_index)?;
+                cache.prepare(group_index, core.sequence_chunks.len());
+                for hit in hits {
+                    if output[hit.output_index].is_none() {
+                        output[hit.output_index] = core.read_id_window(
+                            input, &codec, first_ordinal, hit, &mut cache, &mut scratch,
+                        )?;
+                    }
                 }
-                cursor += 1;
+                if !reuse_cache {
+                    cache = DecodedLaneCache::default();
+                }
             }
-        }
-        Ok(out)
+            Ok(output)
+        })();
+        self.decoded_sequence_chunks = cache;
+        self.compressed_scratch = scratch;
+        result
     }
 
     pub fn sequence_window_by_ordinal<R>(

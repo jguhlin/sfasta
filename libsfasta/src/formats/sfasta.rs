@@ -16,7 +16,7 @@ use crate::{
     io::{MmapReader, PreadReader},
     libcompression::CompressionConfig,
     record_group::{
-        CompactOrdinalLengths, FixedWindowBatch, RecordGroupQueryHit,
+        CompactOrdinalLengths, FixedWindowBatch, IdWindowHit, RecordGroupQueryHit,
         RecordGroupStore,
     },
 };
@@ -62,6 +62,7 @@ fn advise_file(
 struct RecordGroupCandidateQuery
 {
     output_index: usize,
+    group_index: u32,
     ordinal: u32,
 }
 
@@ -4668,15 +4669,23 @@ fn record_group_slice_candidate_worker<R>(
 where
     R: Read + Seek,
 {
-    let requests = queries
+    let hits = queries
         .iter()
-        .map(|query| {
+        .enumerate()
+        .map(|(output_index, query)| {
             let window = windows[query.output_index];
-            (window.id, query.ordinal, window.start, window.end)
+            IdWindowHit {
+                group_index: query.group_index as usize,
+                ordinal: query.ordinal,
+                output_index,
+                id: window.id,
+                start: window.start,
+                end: window.end,
+            }
         })
         .collect::<Vec<_>>();
     let sequences = store
-        .sequence_windows_by_id_candidates(&mut input, &requests)
+        .read_id_window_hits(&mut input, hits, queries.len(), false)
         .map_err(|why| why.to_string())?;
     Ok(queries
         .into_iter()
@@ -4734,6 +4743,7 @@ where
         by_group.entry(group_index).or_default().push(
             RecordGroupCandidateQuery {
                 output_index: query_index,
+                group_index: group_index as u32,
                 ordinal,
             },
         );
@@ -6315,7 +6325,7 @@ mod tests
             })
             .collect::<Vec<_>>();
         let queries = (0..windows.len())
-            .map(|output_index| RecordGroupCandidateQuery { output_index, ordinal: 3 })
+            .map(|output_index| RecordGroupCandidateQuery { output_index, group_index: 0, ordinal: 3 })
             .collect();
         let chunks = rebalance_record_group_slice_chunks(vec![queries], &windows, 4);
 
