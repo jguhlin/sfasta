@@ -20,7 +20,29 @@ under `target/repowise-audit/` in the local workspace.
 | 19 reader pair | `3d1ed7d` | `4f9ddf1` | Landed | 0.64.0 / 48 | 5.97 | +0.01 | 7.59 | +0.01 |
 | 19 reader and sampling | `9be66a0` | `4f9ddf1` | Landed | 0.64.0 / 48 | 6.02 | +0.06 | 7.61 | +0.03 |
 | 19 reader and both FASTA changes | `ef5f415` | `4f9ddf1` | Held | 0.64.0 / 48 | 6.05 | +0.09 | 7.62 | +0.04 |
+| 20 calling-thread worker | `c0448a7` | `9be66a0` | Landed | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 20 direct result reduction | `ce77b2a` | `9be66a0` | Held | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 20 worker and reduction | `f85adbf` | `9be66a0` | Held | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 20 reduction and per-query hit sort | `7fdfcd2` | `9be66a0` | Held | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 20 worker and FASTA buffer reuse | `0c57fab` | `9be66a0` | Held | 0.64.0 / 48 | 6.04 | +0.02 | 7.62 | +0.01 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
 slower four-thread NovaSeq batches.
+
+Pass 20 ran one worker on the calling thread. Four-thread path-based batches
+took 2.68–4.06% less time on NovaSeq and 12.02–14.84% less on first-order ONT
+in two ten-pair confirmations. Guard workloads showed no repeatable slowdown
+above 1% after confirmation. The reduction variants produced no code-shape
+gain and did not establish a faster guarded reader.
+
+The FASTA buffer candidate cut conversion time by 12.46–15.46% and peak RSS
+by 12.97–15.67% versus the calling-thread revision. It stayed on hold after
+two higher-sample runs measured 1.83% and 2.80% slower reused-session NovaSeq
+batches versus the pass baseline. The corresponding same-binary controls
+were +0.02% and −0.22%. Other runs fell within 1%.
+
+Both the landed worker revision and the FASTA candidate passed 327 tests,
+including seven FUSE tests. Thirteen timestamp-normalized archive cases and
+the full ONT FASTQ export matched the baseline for both revisions. Raw
+measurements and health reports are in `target/repowise-audit/pass20-bench/`.
