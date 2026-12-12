@@ -1640,16 +1640,29 @@ impl GroupPayloadHeader {
         }
 
         input.seek(SeekFrom::Start(group.payload_offset))?;
-        expect_magic(input, GROUP_MAGIC)?;
-        let record_count = read_u32(input)?;
-        let ids_len = read_u64(input)?;
-        let headers_len = read_u64(input)?;
-        let sequences_len = read_u64(input)?;
-        let qualities_len = read_u64(input)?;
-        let metadata_len = read_u64(input)?;
-        let sequence_metadata_len = read_u64(input)?;
-        let sequence_chunk_count = read_u32(input)?;
-        let quality_chunk_count = read_u32(input)?;
+        let mut bytes = [0; GROUP_HEADER_BYTES as usize];
+        input.read_exact(&mut bytes)?;
+        if &bytes[..4] != GROUP_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid record-group payload magic",
+            ));
+        }
+        let word = |start| {
+            u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+        };
+        let length = |start| {
+            u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+        };
+        let record_count = word(4);
+        let ids_len = length(8);
+        let headers_len = length(16);
+        let sequences_len = length(24);
+        let qualities_len = length(32);
+        let metadata_len = length(40);
+        let sequence_metadata_len = length(48);
+        let sequence_chunk_count = word(56);
+        let quality_chunk_count = word(60);
         if record_count != group.record_count
             || sequences_len != u64::from(group.sequences_len)
             || sequence_metadata_len != u64::from(group.sequence_metadata_len)
@@ -3629,7 +3642,7 @@ impl RecordGroupStore
         let metadata =
             read_compressed_lane(input, &self.codecs.metadata, metadata_len)?;
         skip_compressed_lane(input)?;
-        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count)?;
+        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count, header.payload_end)?;
         let payload_end = header.payload_end;
         let sequence_payload_start = input.stream_position()?;
         let sequence_payload_end = validate_chunk_layout(
@@ -3639,7 +3652,7 @@ impl RecordGroupStore
             payload_end,
         )?;
         input.seek(SeekFrom::Start(sequence_payload_end))?;
-        let quality_chunks = read_chunk_table(input, header.quality_chunk_count)?;
+        let quality_chunks = read_chunk_table(input, header.quality_chunk_count, header.payload_end)?;
         let quality_payload_start = input.stream_position()?;
         let quality_payload_end = validate_chunk_layout(
             &quality_chunks,
@@ -3754,8 +3767,6 @@ impl RecordGroupStore
                 meta.sequences_len as usize,
             )?)
         };
-        let sequence_chunks =
-            read_chunk_table(input, meta.sequence_chunk_count as usize)?;
         let payload_end = meta
             .payload_offset
             .checked_add(meta.payload_len)
@@ -3765,6 +3776,8 @@ impl RecordGroupStore
                     "record-group payload range overflow",
                 )
             })?;
+        let sequence_chunks =
+            read_chunk_table(input, meta.sequence_chunk_count as usize, payload_end)?;
         validate_chunk_layout(
             &sequence_chunks,
             meta.sequences_len as usize,
@@ -3811,19 +3824,13 @@ impl RecordGroupStore
         }
 
         let meta = &self.groups[group_index];
-        input.seek(SeekFrom::Start(meta.payload_offset))?;
-        expect_magic(input, GROUP_MAGIC)?;
-        let record_count = read_u32(input)? as usize;
-        validate_len(record_count, meta.record_count as usize)?;
-        let ids_len = read_usize(input, "ID lane length")?;
-        let headers_len = read_usize(input, "header lane length")?;
-        let sequences_len = read_usize(input, "sequence lane length")?;
-        let qualities_len = read_usize(input, "quality lane length")?;
-        let metadata_len = read_usize(input, "metadata lane length")?;
-        let _sequence_metadata_len =
-            read_usize(input, "sequence metadata lane length")?;
-        let sequence_chunk_count = read_u32(input)? as usize;
-        let _quality_chunk_count = read_u32(input)? as usize;
+        let header = GroupPayloadHeader::read(input, meta)?;
+        let record_count = meta.record_count as usize;
+        let ids_len = lane_len(header.ids_len, "ID lane length")?;
+        let headers_len = lane_len(header.headers_len, "header lane length")?;
+        let sequences_len = lane_len(header.sequences_len, "sequence lane length")?;
+        let qualities_len = lane_len(header.qualities_len, "quality lane length")?;
+        let metadata_len = lane_len(header.metadata_len, "metadata lane length")?;
         let ids = read_compressed_lane(input, &self.codecs.ids, ids_len)?;
         skip_compressed_lane(input)?;
         let metadata =
@@ -3837,16 +3844,9 @@ impl RecordGroupStore
             sequences_len,
             qualities_len,
         )?;
-        let sequence_chunks = read_chunk_table(input, sequence_chunk_count)?;
-        let payload_end = meta
-            .payload_offset
-            .checked_add(meta.payload_len)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload range overflow",
-                )
-            })?;
+        let payload_end = header.payload_end;
+        let sequence_chunks =
+            read_chunk_table(input, header.sequence_chunk_count, payload_end)?;
         validate_chunk_layout(
             &sequence_chunks,
             sequences_len,
@@ -3902,7 +3902,7 @@ impl RecordGroupStore
             qualities_len,
         )?;
 
-        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count)?;
+        let sequence_chunks = read_chunk_table(input, header.sequence_chunk_count, header.payload_end)?;
         let payload_end = header.payload_end;
         let sequence_payload_start = input.stream_position()?;
         let sequence_payload_end = validate_chunk_layout(
@@ -3919,7 +3919,7 @@ impl RecordGroupStore
         )?;
         debug_assert_eq!(input.stream_position()?, sequence_payload_end);
 
-        let quality_chunks = read_chunk_table(input, header.quality_chunk_count)?;
+        let quality_chunks = read_chunk_table(input, header.quality_chunk_count, header.payload_end)?;
         let quality_payload_start = input.stream_position()?;
         let quality_payload_end = validate_chunk_layout(
             &quality_chunks,
@@ -3954,52 +3954,38 @@ impl RecordGroupStore
     }
 }
 
-fn read_chunk_table<R>(
-    input: &mut R,
+fn read_chunk_table(
+    input: &mut (impl Read + Seek),
     count: usize,
+    payload_limit: u64,
 ) -> io::Result<Vec<ChunkMeta>>
-where
-    R: Read + Seek,
 {
-    let mut lengths = Vec::with_capacity(count);
-    for _ in 0..count {
-        lengths.push((read_u32(input)?, read_u32(input)?));
-    }
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let table_start = input.stream_position()?;
+    let mut payload_offset = u64::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(CHUNK_TABLE_ROW_BYTES))
+        .and_then(|table_bytes| table_start.checked_add(table_bytes))
+        .filter(|&end| end <= payload_limit)
+        .ok_or_else(|| invalid("record-group chunk table exceeds its group"))?;
     let mut uncompressed_start = 0u64;
-    let mut payload_offset = input.stream_position()?;
-    let mut chunks = Vec::with_capacity(count);
-    for (uncompressed_len, compressed_len) in lengths {
-        chunks.push(ChunkMeta {
-            uncompressed_start: u32::try_from(uncompressed_start).map_err(
-                |_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group chunk coordinate exceeds u32",
-                    )
-                },
-            )?,
+    read_table_rows(input, count, CHUNK_TABLE_ROW_BYTES as usize, |row| {
+        let uncompressed_len = u32::from_le_bytes(row[..4].try_into().unwrap());
+        let compressed_len = u32::from_le_bytes(row[4..].try_into().unwrap());
+        let chunk = ChunkMeta {
+            uncompressed_start: u32::try_from(uncompressed_start)
+                .map_err(|_| invalid("record-group chunk coordinate exceeds u32"))?,
             uncompressed_len,
             payload_offset,
             compressed_len,
-        });
-        uncompressed_start = uncompressed_start
-            .checked_add(u64::from(uncompressed_len))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group chunk coordinate overflow",
-                )
-            })?;
+        };
+        uncompressed_start += u64::from(uncompressed_len);
         payload_offset = payload_offset
             .checked_add(u64::from(compressed_len))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group chunk payload offset overflow",
-                )
-            })?;
-    }
-    Ok(chunks)
+            .filter(|&end| end <= payload_limit)
+            .ok_or_else(|| invalid("record-group chunk payload exceeds its group"))?;
+        Ok(chunk)
+    })
 }
 
 fn validate_chunk_layout(
@@ -7264,6 +7250,31 @@ mod tests
                 Some(ordinal as u32),
             );
         }
+    }
+
+    #[test]
+    fn chunk_tables_validate_bounds_and_truncated_rows()
+    {
+        let bytes = [4, 0, 0, 0, 1, 0, 0, 0];
+        let mut input = Cursor::new(&bytes);
+        let chunks = read_chunk_table(&mut input, 1, 9).unwrap();
+        assert_eq!(input.position(), 8);
+        assert_eq!(chunks[0].payload_offset, 8);
+        assert_eq!(chunks[0].uncompressed_len, 4);
+        assert_eq!(read_chunk_table(&mut input, 0, 9).unwrap().len(), 0);
+
+        let mut truncated = Cursor::new(&bytes[..7]);
+        assert_eq!(
+            read_chunk_table(&mut truncated, 1, 9).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        let mut oversized = Cursor::new(&bytes);
+        assert_eq!(
+            read_chunk_table(&mut oversized, 1, 8).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert_eq!(read_chunk_table(&mut Cursor::new(&bytes), usize::MAX, 9)
+            .unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
