@@ -52,13 +52,14 @@ impl Table
         for &i in order.iter().take(unassigned) {
             frequencies[i] += 1;
         }
-        Self::from_frequencies(frequencies).expect("normalized quality counts")
+        Self::from_frequencies(frequencies.into_iter()).expect("normalized quality counts")
     }
 
-    fn from_frequencies(freq: impl IntoIterator<Item = u16>)
+    fn from_frequencies(freq: impl ExactSizeIterator<Item = u16>)
     -> io::Result<Self>
     {
-        let mut cumulative = vec![0];
+        let mut cumulative = Vec::with_capacity(freq.len() + 1);
+        cumulative.push(0);
         let mut sum = 0u32;
         for value in freq {
             sum += u32::from(value);
@@ -293,6 +294,14 @@ impl Model
 
     pub(super) fn from_config(config: &CompressionConfig) -> io::Result<Self>
     {
+        let packed = Self::model_payload(config)?;
+        let mut decoded = Vec::with_capacity(MAX_MODEL_BYTES);
+        model_compression().decompress_into(packed, &mut decoded)?;
+        Self::read_model(&decoded)
+    }
+
+    fn model_payload(config: &CompressionConfig) -> io::Result<&[u8]>
+    {
         if config.compression_level != 1
             || config.pre_compression_transform != CompressionTransform::None
         {
@@ -308,8 +317,11 @@ impl Model
         if bytes.len() > MAX_MODEL_BYTES || packed.is_empty() {
             return Err(invalid("invalid previous-two rANS model length"));
         }
-        let mut decoded = Vec::with_capacity(MAX_MODEL_BYTES);
-        model_compression().decompress_into(packed, &mut decoded)?;
+        Ok(packed)
+    }
+
+    fn read_model(decoded: &[u8]) -> io::Result<Self>
+    {
         let Some((&n, mut body)) = decoded.split_first() else {
             return Err(invalid("empty quality model"));
         };
@@ -644,6 +656,22 @@ fn invalid(message: &'static str) -> io::Error
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn decoded_model_tables_reject_zero_and_incomplete_frequencies()
+    {
+        for frequencies in [[0, 4096], [1, 4094], [1, 4096]] {
+            let mut body = frequencies.into_iter().flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            assert!(read_table(&mut body.as_slice(), 2).is_err());
+            body.pop();
+            assert!(read_table(&mut body.as_slice(), 2).is_err());
+        }
+        let mut body: &[u8] = &[1, 0, 255, 15];
+        let table = read_table(&mut body, 2).unwrap();
+        assert_eq!(table.0, [0, 1, 4096]);
+        assert!(body.is_empty());
+    }
 
     #[test]
     fn representative_sample_preserves_boundaries_and_limits_bytes()
