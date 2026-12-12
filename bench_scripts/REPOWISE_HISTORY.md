@@ -55,6 +55,7 @@ under `target/repowise-audit/` in the local workspace.
 | 27 out-of-line RNA loop | `9689b72` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 | 28 reader parity tests | `1200726` | `cea84f1` | Landed | 0.64.0 / 48 | 6.09 | +0.04 | 7.67 | +0.04 |
 | 29 measured CLI coverage | `53db809` | `f4b6dc9` | Held | 0.64.0 / 48 | 6.00 | -0.09 | 7.58 | -0.09 |
+| 30 legacy lookup and compact length tests | `15e7963` | `484e742` | Landed | 0.64.0 / 48 | 6.12 | +0.03 | 7.73 | +0.06 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -269,3 +270,14 @@ The uninstrumented CLI and translator matched their baseline builds
 byte for byte and passed conversion, lookup, and FUSE smoke checks.
 The installed artifacts kept their original checksums. Raw coverage,
 commands, and RepoWise reports are in `target/repowise-audit/pass29-bench/`.
+
+Pass 30 separated the legacy lookup assertions from the four-case worker
+and I/O mode matrix. It also replaced the repetitive compact-length
+fixture with a table describing the original four groups. Both targeted
+findings cleared. The high-severity gate passed.
+
+All 332 workspace tests passed, including seven FUSE tests. Matched
+release builds produced byte-identical CLI and translator binaries.
+Conversion, export, lookup, and FUSE copy and seek checks passed.
+The installed artifacts kept their original checksums. Raw results
+are in `target/repowise-audit/pass30-bench/`.
