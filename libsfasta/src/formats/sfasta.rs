@@ -5430,12 +5430,36 @@ mod tests
         (encoded, ids)
     }
 
-    #[test]
-    fn read_session_backends_match_repeated_random_access_batches()
+    struct SessionParityFile(PathBuf);
+
+    impl Drop for SessionParityFile
+    {
+        fn drop(&mut self)
+        {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn assert_session_backend_parity(
+        open_sessions: impl FnOnce(&std::path::Path)
+            -> Vec<(&'static str, SfastaReadSession)>,
+    )
     {
         let (encoded, ids) = build_session_fastq_fixture("session", 96, 11);
-        let path = persist_temp_sfasta(&encoded, "sfasta-read-session-parity");
+        let file = SessionParityFile(persist_temp_sfasta(
+            &encoded,
+            "sfasta-read-session-parity",
+        ));
+        let queries = session_parity_queries(&ids);
+        let expected =
+            SessionParityBatch::from_archive(encoded, &queries, ids.len());
+        for (backend, mut session) in open_sessions(&file.0) {
+            expected.assert_repeated_reads(backend, &mut session, ids.len());
+        }
+    }
 
+    fn session_parity_queries(ids: &[String]) -> Vec<String>
+    {
         // A coprime stride produces a deliberately non-physical request
         // order.
         let mut queries = (0..ids.len())
@@ -5446,53 +5470,149 @@ mod tests
         queries.push(ids[17].clone());
         queries.push("missing-session-record".to_string());
         assert!(queries.len() >= PARALLEL_ID_MIN_BATCH);
-        let borrowed_ids =
-            queries.iter().map(String::as_str).collect::<Vec<_>>();
-        let id_slices = queries
-            .iter()
-            .enumerate()
-            .map(|(index, id)| SequenceSliceRequest {
-                id,
-                start: (index % 23) as u32,
-                end: (index % 23 + 43) as u32,
-            })
-            .collect::<Vec<_>>();
-        let mut ordinal_slices = (0..96u32)
-            .rev()
-            .map(|ordinal| OrdinalSequenceSliceRequest {
-                ordinal,
-                start: ordinal % 19,
-                end: ordinal % 19 + 47,
-            })
-            .collect::<Vec<_>>();
-        ordinal_slices.push(OrdinalSequenceSliceRequest {
-            ordinal: 17,
-            start: 9,
-            end: 42,
-        });
-        ordinal_slices.push(OrdinalSequenceSliceRequest {
-            ordinal: u32::MAX,
-            start: 0,
-            end: 12,
-        });
+        queries
+    }
 
-        let mut baseline =
-            SfastaParser::open_from_buffer(Cursor::new(encoded.clone()))
-                .expect("open session baseline");
-        let expected_bytes = baseline
-            .get_sequence_bytes_by_ids(&borrowed_ids)
-            .expect("baseline ID bytes");
-        let expected_sequences = baseline
-            .get_sequence_by_ids(&borrowed_ids)
-            .expect("baseline full records");
-        let expected_id_slices = baseline
-            .get_sequence_slices_by_ids(&id_slices)
-            .expect("baseline ID windows");
-        let expected_ordinal_slices = baseline
-            .get_sequence_slices_by_ordinals(&ordinal_slices)
-            .expect("baseline ordinal windows");
+    struct SessionParityBatch<'a>
+    {
+        queries: &'a [String],
+        id_slices: Vec<SequenceSliceRequest<'a>>,
+        ordinal_slices: Vec<OrdinalSequenceSliceRequest>,
+        expected_bytes: Vec<Option<Vec<u8>>>,
+        expected_sequences: Vec<Option<Sequence>>,
+        expected_id_slices: Vec<Option<Vec<u8>>>,
+        expected_ordinal_slices: Vec<Option<Vec<u8>>>,
+    }
 
-        let shared_pread = PreadReader::open(&path).expect("shared pread");
+    impl<'a> SessionParityBatch<'a>
+    {
+        fn from_archive(
+            encoded: Vec<u8>,
+            queries: &'a [String],
+            record_count: usize,
+        ) -> Self
+        {
+            let id_slices = queries
+                .iter()
+                .enumerate()
+                .map(|(index, id)| SequenceSliceRequest {
+                    id,
+                    start: (index % 23) as u32,
+                    end: (index % 23 + 43) as u32,
+                })
+                .collect::<Vec<_>>();
+            let mut ordinal_slices = (0..record_count as u32)
+                .rev()
+                .map(|ordinal| OrdinalSequenceSliceRequest {
+                    ordinal,
+                    start: ordinal % 19,
+                    end: ordinal % 19 + 47,
+                })
+                .collect::<Vec<_>>();
+            ordinal_slices.push(OrdinalSequenceSliceRequest {
+                ordinal: 17,
+                start: 9,
+                end: 42,
+            });
+            ordinal_slices.push(OrdinalSequenceSliceRequest {
+                ordinal: u32::MAX,
+                start: 0,
+                end: 12,
+            });
+
+            let borrowed_ids =
+                queries.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut baseline =
+                SfastaParser::open_from_buffer(Cursor::new(encoded))
+                    .expect("open session baseline");
+            let expected_bytes = baseline
+                .get_sequence_bytes_by_ids(&borrowed_ids)
+                .expect("baseline ID bytes");
+            let expected_sequences = baseline
+                .get_sequence_by_ids(&borrowed_ids)
+                .expect("baseline full records");
+            let expected_id_slices = baseline
+                .get_sequence_slices_by_ids(&id_slices)
+                .expect("baseline ID windows");
+            let expected_ordinal_slices = baseline
+                .get_sequence_slices_by_ordinals(&ordinal_slices)
+                .expect("baseline ordinal windows");
+
+            Self {
+                queries,
+                id_slices,
+                ordinal_slices,
+                expected_bytes,
+                expected_sequences,
+                expected_id_slices,
+                expected_ordinal_slices,
+            }
+        }
+
+        fn assert_repeated_reads(
+            &self,
+            backend: &str,
+            session: &mut SfastaReadSession,
+            record_count: usize,
+        )
+        {
+            assert_eq!(session.len(), record_count, "{backend} length");
+            assert!(!session.is_empty(), "{backend} unexpectedly empty");
+            assert!(session.has_quality_scores(), "{backend} qualities");
+            assert!(
+                session.fresh_worker_shares_metadata(),
+                "{backend} worker metadata Arc"
+            );
+            session.set_decoded_lane_cache_max_bytes(12_345);
+            assert_eq!(
+                session.decoded_lane_cache_max_bytes(),
+                12_345,
+                "{backend} cache limit"
+            );
+
+            for pass in 0..2 {
+                assert_eq!(
+                    session
+                        .get_sequence_bytes_by_ids_parallel(self.queries, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ID bytes pass {pass}: {why}"
+                        )),
+                    self.expected_bytes,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_by_ids_parallel(self.queries, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} records pass {pass}: {why}"
+                        )),
+                    self.expected_sequences,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_slices_by_ids_parallel(&self.id_slices, 4)
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ID windows pass {pass}: {why}"
+                        )),
+                    self.expected_id_slices,
+                );
+                assert_eq!(
+                    session
+                        .get_sequence_slices_by_ordinals_parallel(
+                            &self.ordinal_slices,
+                            4,
+                        )
+                        .unwrap_or_else(|why| panic!(
+                            "{backend} ordinal windows pass {pass}: {why}"
+                        )),
+                    self.expected_ordinal_slices,
+                );
+            }
+        }
+    }
+
+    fn pread_parity_session(path: &std::path::Path) -> SfastaReadSession
+    {
+        let shared_pread = PreadReader::open(path).expect("shared pread");
         assert!(
             SfastaReadSession::try_from_pread_reader(shared_pread.clone())
                 .expect("detect record groups through pread")
@@ -5515,7 +5635,12 @@ mod tests
                     &shared_pread_session.coordinator,
                 )
         );
-        let shared_mmap = MmapReader::open(&path).expect("shared mmap");
+        shared_pread_session
+    }
+
+    fn mmap_parity_session(path: &std::path::Path) -> SfastaReadSession
+    {
+        let shared_mmap = MmapReader::open(path).expect("shared mmap");
         assert!(
             SfastaReadSession::try_from_mmap_reader(shared_mmap.clone())
                 .expect("detect record groups through mmap")
@@ -5534,84 +5659,42 @@ mod tests
                 .record_groups
                 .as_ref()
                 .unwrap()
-                .shares_static_metadata_with(&shared_mmap_session.coordinator,)
+                .shares_static_metadata_with(&shared_mmap_session.coordinator)
         );
+        shared_mmap_session
+    }
 
-        let mut sessions = vec![
-            ("pread-shared-metadata", shared_pread_session),
-            ("mmap-shared-metadata", shared_mmap_session),
-            (
-                "pread",
-                SfastaReadSession::open_pread(&path).expect("pread session"),
-            ),
-            (
-                "mmap",
-                SfastaReadSession::open_mmap(&path).expect("mmap session"),
-            ),
-            (
-                "mmap-random",
-                SfastaReadSession::open_mmap_random(&path)
-                    .expect("random mmap session"),
-            ),
-        ];
-        for (backend, session) in &mut sessions {
-            assert_eq!(session.len(), ids.len(), "{backend} length");
-            assert!(!session.is_empty(), "{backend} unexpectedly empty");
-            assert!(session.has_quality_scores(), "{backend} qualities");
-            assert!(
-                session.fresh_worker_shares_metadata(),
-                "{backend} worker metadata Arc"
-            );
-            session.set_decoded_lane_cache_max_bytes(12_345);
-            assert_eq!(
-                session.decoded_lane_cache_max_bytes(),
-                12_345,
-                "{backend} cache limit"
-            );
+    #[test]
+    fn path_read_sessions_match_repeated_batches()
+    {
+        assert_session_backend_parity(|path| {
+            vec![
+                (
+                    "pread",
+                    SfastaReadSession::open_pread(path).expect("pread session"),
+                ),
+                (
+                    "mmap",
+                    SfastaReadSession::open_mmap(path).expect("mmap session"),
+                ),
+                (
+                    "mmap-random",
+                    SfastaReadSession::open_mmap_random(path)
+                        .expect("random mmap session"),
+                ),
+            ]
+        });
+    }
 
-            for pass in 0..2 {
-                assert_eq!(
-                    session
-                        .get_sequence_bytes_by_ids_parallel(&queries, 4)
-                        .unwrap_or_else(|why| panic!(
-                            "{backend} ID bytes pass {pass}: {why}"
-                        )),
-                    expected_bytes,
-                );
-                assert_eq!(
-                    session
-                        .get_sequence_by_ids_parallel(&queries, 4)
-                        .unwrap_or_else(|why| panic!(
-                            "{backend} records pass {pass}: {why}"
-                        )),
-                    expected_sequences,
-                );
-                assert_eq!(
-                    session
-                        .get_sequence_slices_by_ids_parallel(&id_slices, 4)
-                        .unwrap_or_else(|why| panic!(
-                            "{backend} ID windows pass {pass}: {why}"
-                        )),
-                    expected_id_slices,
-                );
-                assert_eq!(
-                    session
-                        .get_sequence_slices_by_ordinals_parallel(
-                            &ordinal_slices,
-                            4,
-                        )
-                        .unwrap_or_else(|why| panic!(
-                            "{backend} ordinal windows pass {pass}: {why}"
-                        )),
-                    expected_ordinal_slices,
-                );
-            }
-        }
-
-        drop(sessions);
-        drop(shared_mmap);
-        drop(shared_pread);
-        fs::remove_file(path).expect("remove session parity fixture");
+    #[test]
+    fn shared_reader_sessions_match_repeated_batches()
+    {
+        assert_session_backend_parity(|path| {
+            vec![
+                ("pread-shared-metadata", pread_parity_session(path)),
+                ("mmap-shared-metadata", mmap_parity_session(path)),
+            ]
+        });
     }
 
     #[test]
