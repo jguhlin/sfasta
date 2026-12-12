@@ -30,6 +30,12 @@ under `target/repowise-audit/` in the local workspace.
 | 21 planner and shared byte decoder | `b74fad2` | `c0448a7` | Held | 0.64.0 / 48 | 6.38 | +0.36 | 7.96 | +0.35 |
 | 21 shared reader and all singleton buffers | `c35a5b0` | `c0448a7` | Held | 0.64.0 / 48 | 6.40 | +0.38 | 7.97 | +0.36 |
 | 21 shared reader and singleton sequence buffer | `6ff6121` | `c0448a7` | Held | 0.64.0 / 48 | 6.34 | +0.32 | 7.93 | +0.32 |
+| 22 packed-range first draft | `3e570e2` | `c0448a7` | Held | 0.64.0 / 48 | 5.91 | -0.11 | 7.50 | -0.11 |
+| 22 whole-block first draft | `9ecd52d` | `c0448a7` | Held | 0.64.0 / 48 | 5.92 | -0.10 | 7.50 | -0.11 |
+| 22 packed-range decoder | `479caab` | `c0448a7` | Landed in bulk | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 22 whole-block consolidation | `eec2a60` | `c0448a7` | Held | 0.64.0 / 48 | 6.03 | +0.01 | 7.61 | +0.00 |
+| 22 eight-quad decoder | `37e28e4` | `c0448a7` | Landed | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
+| 22 decoder and singleton buffer reuse | `107b4e0` | `c0448a7` | Landed | 0.64.0 / 48 | 6.04 | +0.02 | 7.62 | +0.01 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -73,3 +79,23 @@ fingerprint-collision test, 13 timestamp-normalized archive cases, and full
 ONT FASTQ output matched expectations. All five code candidates stayed on
 hold under the 1% performance guard. Raw reports are in
 `target/repowise-audit/pass21-bench/`.
+
+Pass 22 expanded packed bases directly into a sized output buffer. The
+initial parity test introduced a high-nesting finding. The revised test
+retained coverage with simpler loops. The range-only and full-block builds
+showed repeated slowdowns in FASTQ conversion CPU time or legacy CLI reads.
+The eight-quad decoder passed the guards and cut one-thread ONT sequence-byte
+batch latency by 26.07–26.24% in two confirmations. The profiled unpacking
+loop fell from 102.60 to 23.29 million instructions on the same ONT trace.
+
+The singleton-buffer retry passed on top of the eight-quad decoder. Compared
+with the pass baseline, FASTA conversion took 12.95–17.13% less time and peak
+RSS fell 13.16–14.18%. ONT sequence-byte batches took 25.50–25.86% less time.
+Compared with the decoder alone, the reused NovaSeq sessions were within 1%
+in the two primary confirmations. Isolated four-thread ONT byte-batch
+rechecks measured −2.01% and +0.23% after mixed results in earlier runs.
+
+The combined revision passed 330 tests, including seven FUSE tests. The
+decoder parity tests passed with SIMD disabled. All 13 timestamp-normalized
+archive cases and the full ONT FASTQ export matched the baseline. Raw reports
+are in `target/repowise-audit/pass22-bench/`.
