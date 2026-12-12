@@ -1302,8 +1302,6 @@ fn unpack_nucleotides_2bit_range_into(
         ));
     }
 
-    output.clear();
-    output.reserve(decoded_len);
     let packed = &input[4..packed_end];
     unpack_nucleotides_2bit_base_range_into(
         packed,
@@ -1312,18 +1310,6 @@ fn unpack_nucleotides_2bit_range_into(
         output,
     );
     Ok(())
-}
-
-#[inline]
-fn push_unpacked_2bit_base_with_table(
-    packed: &[u8],
-    position: usize,
-    output: &mut Vec<u8>,
-    unpack_table: &[[u8; 4]; 256],
-)
-{
-    let byte = packed[position / 4];
-    output.push(unpack_table[byte as usize][position % 4]);
 }
 
 fn unpack_nucleotides_2bit_base_range_into(
@@ -1350,30 +1336,24 @@ fn unpack_nucleotides_2bit_base_range_into_with_table(
     unpack_table: &[[u8; 4]; 256],
 )
 {
-    output.clear();
-    output.reserve(decoded_end.saturating_sub(decoded_start));
-    let mut position = decoded_start;
-    while position < decoded_end && !position.is_multiple_of(4) {
-        push_unpacked_2bit_base_with_table(
-            packed,
-            position,
-            output,
-            unpack_table,
-        );
-        position += 1;
+    output.resize(decoded_end - decoded_start, 0);
+    let offset = decoded_start % 4;
+    let head_len = ((4 - offset) % 4).min(output.len());
+    let (head, rest) = output.split_at_mut(head_len);
+    if !head.is_empty() {
+        let quad = &unpack_table[packed[decoded_start / 4] as usize];
+        head.copy_from_slice(&quad[offset..offset + head_len]);
     }
-    while position.saturating_add(4) <= decoded_end {
-        output.extend_from_slice(&unpack_table[packed[position / 4] as usize]);
-        position += 4;
+
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    let packed_start = (decoded_start + head_len) / 4;
+    let packed_end = packed_start + quads.len();
+    for (quad, &byte) in quads.iter_mut().zip(&packed[packed_start..packed_end]) {
+        *quad = unpack_table[byte as usize];
     }
-    while position < decoded_end {
-        push_unpacked_2bit_base_with_table(
-            packed,
-            position,
-            output,
-            unpack_table,
-        );
-        position += 1;
+    if !tail.is_empty() {
+        let quad = &unpack_table[packed[packed_end] as usize];
+        tail.copy_from_slice(&quad[..tail.len()]);
     }
 }
 
@@ -3743,6 +3723,30 @@ mod tests
                 );
                 assert_eq!(quad_output, input[start..end]);
                 assert_eq!(quad_output, scalar_output);
+            }
+        }
+    }
+
+    #[test]
+    fn two_bit_quad_tables_match_scalar_for_every_packed_byte()
+    {
+        let packed = (0..=u8::MAX).collect::<Vec<_>>();
+        let len = packed.len() * 4;
+        let mut output = Vec::with_capacity(len);
+        let mut dna = Vec::new();
+        unpack_nucleotides_2bit_base_range_into_scalar(&packed, 0, len, &mut dna);
+        let rna = dna.iter().map(|&base| if base == b'T' { b'U' } else { base })
+            .collect::<Vec<_>>();
+
+        for (table, expected) in [(&UNPACK2_QUAD_TABLE, &dna), (&UNPACK2_RNA_QUAD_TABLE, &rna)] {
+            for (start, end) in [
+                (0, len), (1, len - 1), (2, len - 2), (3, len - 3),
+                (len - 3, len - 2), (len - 3, len), (len - 1, len), (len, len),
+            ] {
+                unpack_nucleotides_2bit_base_range_into_with_table(
+                    &packed, start, end, &mut output, table,
+                );
+                assert_eq!(output, expected[start..end]);
             }
         }
     }
