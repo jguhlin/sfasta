@@ -54,6 +54,7 @@ under `target/repowise-audit/` in the local workspace.
 | 27 restored RNA loop | `2ccf934` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 | 27 out-of-line RNA loop | `9689b72` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 | 28 reader parity tests | `1200726` | `cea84f1` | Landed | 0.64.0 / 48 | 6.09 | +0.04 | 7.67 | +0.04 |
+| 29 measured CLI coverage | `53db809` | `f4b6dc9` | Held | 0.64.0 / 48 | 6.00 | -0.09 | 7.58 | -0.09 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -248,3 +249,23 @@ release builds produced byte-identical CLI and translator binaries
 on the first attempt. Conversion, export, lookup, and FUSE copy and
 seek checks passed. The installed artifacts kept their original
 checksums. Raw results are in `target/repowise-audit/pass28-bench/`.
+
+Pass 29 measured all nine CLI source files exercised by the instrumented
+integration suites. The existing tests covered 64 of 143 executable lines
+in `sfa/src/main.rs` (44.76%). Regressions for disabled subcommands and
+strict list errors raised this to 76 of 143 lines (53.15%). Across the
+CLI, measured line coverage rose from 65.90% to 66.43%.
+
+In the scratch index, both reports cleared the `main.rs` untested-hotspot
+finding. The coverage report exposed two high-severity findings in
+`sfa/src/view.rs`, where 73 of 349 lines were covered (20.92%). The
+complete CLI report scored 6.00 overall and 7.58 for code shape both
+before and after the new tests. The report and test revision stayed on
+hold under the score gate. Production measured 6.09 overall and 7.67
+for code shape before coverage ingestion in the scratch index.
+
+The candidate passed 334 workspace tests, including seven FUSE tests.
+The uninstrumented CLI and translator matched their baseline builds
+byte for byte and passed conversion, lookup, and FUSE smoke checks.
+The installed artifacts kept their original checksums. Raw coverage,
+commands, and RepoWise reports are in `target/repowise-audit/pass29-bench/`.
