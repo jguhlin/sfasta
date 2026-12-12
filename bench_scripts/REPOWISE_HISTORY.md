@@ -48,6 +48,11 @@ under `target/repowise-audit/` in the local workspace.
 | 25 CRAM preparation | `7a30eb0` | `9eb0ae1` | Landed in combined | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
 | 25 both benchmark harnesses | `aa40252` | `9eb0ae1` | Landed | 0.64.0 / 48 | 6.05 | +0.01 | 7.63 | +0.01 |
 | 26 sequence iterator | `bd4fbb3` | `52ca8d8` | Held | 0.64.0 / 48 | 6.09 | +0.04 | 7.68 | +0.05 |
+| 27 quad packing | `8bd61e4` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
+| 27 whole-input packing | `3c53263` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
+| 27 block-level offset check | `b3a5c79` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
+| 27 restored RNA loop | `2ccf934` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
+| 27 out-of-line RNA loop | `9689b72` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -204,3 +209,29 @@ digests, all 13 timestamp-normalized archive cases, and the full ONT
 FASTQ export matched. The query guard rechecks, index probes, and FUSE
 copy and seek checks passed. Raw runs and reports are in
 `target/repowise-audit/pass26-bench/`.
+
+Pass 27 compared masked 2-bit encoders with identical output. The two
+initial candidates used four-base packing with either the existing
+chunk dispatch or one scan over the whole input. In ten-pair releases,
+canonical 32 KiB RNA packing took 9.84–13.03% longer with chunk dispatch
+and 15.83–15.88% longer with the whole-input loop.
+
+Checking escape-offset bounds once per input cut canonical DNA packing
+time by 17.22–29.13% across the two sizes and confirmation core sets.
+The 32 KiB canonical RNA case still took 3.18–3.90% longer. Restoring the
+original RNA loop increased the instruction count on the canonical
+1 MiB RNA probe from 310.49 million to 375.23 million. Keeping that loop
+out of line restored the count to 310.49 million.
+
+The out-of-line candidate cut one-thread synthetic FASTA conversion
+wall time by 1.52–2.28% and CPU time by 1.41–2.08%. Callgrind counted
+726.56 million conversion instructions versus 838.81 million on the
+baseline. The canonical 32 KiB RNA probe took 3.17–3.27% longer in
+two focused rechecks with same-binary controls of −0.23% and −0.69%.
+All candidates stayed on hold under the 1% guard.
+
+All five revisions passed the high-severity gate and 333 workspace
+tests each, including seven FUSE tests. Targeted tests with SIMD
+disabled passed. Raw DNA and RNA streams, all 13 timestamp-normalized
+archive cases, and the full ONT FASTQ export matched. Raw runs and
+reports are in `target/repowise-audit/pass27-bench/`.
