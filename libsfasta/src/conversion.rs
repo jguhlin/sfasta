@@ -118,7 +118,6 @@ struct SequenceTransformSample
     canonical_bases: usize,
     ambiguous_bases: usize,
     other_bases: usize,
-    npos_incompatible_bases: usize,
     masked_escape_bases: usize,
     rna_masked_escape_bases: usize,
     thymine_bases: usize,
@@ -127,10 +126,15 @@ struct SequenceTransformSample
 
 impl SequenceTransformSample
 {
-    fn observe(&mut self, sequence: &[u8])
+    fn count_record(&mut self, sequence_len: usize)
     {
         self.records = self.records.saturating_add(1);
-        self.total_bases = self.total_bases.saturating_add(sequence.len());
+        self.total_bases = self.total_bases.saturating_add(sequence_len);
+    }
+
+    fn observe(&mut self, sequence: &[u8])
+    {
+        self.count_record(sequence.len());
         for base in sequence {
             if !matches!(*base, b'A' | b'C' | b'G' | b'T') {
                 self.masked_escape_bases =
@@ -139,10 +143,6 @@ impl SequenceTransformSample
             if !matches!(*base, b'A' | b'C' | b'G' | b'U') {
                 self.rna_masked_escape_bases =
                     self.rna_masked_escape_bases.saturating_add(1);
-            }
-            if !matches!(*base, b'A' | b'C' | b'G' | b'T' | b'N') {
-                self.npos_incompatible_bases =
-                    self.npos_incompatible_bases.saturating_add(1);
             }
             match base.to_ascii_uppercase() {
                 b'A' | b'C' | b'G' => {
@@ -206,17 +206,7 @@ fn choose_auto_sequence_transform(
         return CompressionTransform::None;
     }
 
-    if ambiguous_ratio > 0.0
-        && ambiguous_ratio <= 0.05
-        && other_ratio == 0.0
-        && sample.npos_incompatible_bases == 0
-    {
-        // The sparse-N transform is not safe for a one-time prefix sample:
-        // a later lowercase or RNA base would make conversion fail. The
-        // masked transform is exact for every byte while retaining nearly
-        // identical density on canonical DNA with sparse Ns.
-        masked_transform
-    } else if canonical_ratio >= 0.85
+    if canonical_ratio >= 0.85
         && ambiguous_ratio <= 0.15
         && masked_escape_ratio <= 0.35
     {
@@ -226,26 +216,18 @@ fn choose_auto_sequence_transform(
     }
 }
 
-fn choose_record_group_sequence_transform(
+fn configured_sequence_transform(
     profile: &CompressionProfile,
-    sample: SequenceTransformSample,
-) -> CompressionTransform
+) -> Option<CompressionTransform>
 {
-    let record_group_transform =
-        profile.record_groups.sequences.pre_compression_transform;
-    if record_group_transform != CompressionTransform::None {
-        return record_group_transform;
-    }
-
-    // The named DNA profiles predate the record-group section and express
-    // their sequence transform on the ordinary sequence lane. Honor that
-    // setting when the record-group-specific codec did not override it.
-    let data_transform = profile.data.sequence.pre_compression_transform;
-    if data_transform != CompressionTransform::None {
-        return data_transform;
-    }
-
-    choose_auto_sequence_transform(sample)
+    // The named DNA profiles predate record groups and can set only
+    // the ordinary sequence lane's transform.
+    [
+        profile.record_groups.sequences.pre_compression_transform,
+        profile.data.sequence.pre_compression_transform,
+    ]
+    .into_iter()
+    .find(|&transform| transform != CompressionTransform::None)
 }
 
 fn train_record_group_sequence_dictionary(
@@ -1434,11 +1416,8 @@ impl Converter
                     format!("unable to parse FASTA/Q input: {reason}"),
                 )
             })?;
-        let (buffered_records, sequence_sample) =
-            self.sample_records(&mut *reader)?;
-        let mut record_groups = self.prepare_record_group_writer(
-            &buffered_records,
-            sequence_sample,
+        let (mut record_groups, buffered_records) = self.prepare_conversion(
+            &mut *reader,
             representative_model,
             order2_quality,
         )?;
@@ -1502,9 +1481,50 @@ impl Converter
         Ok(sfasta)
     }
 
+    fn prepare_conversion(
+        &self,
+        reader: &mut dyn FastxReader,
+        representative_model: Option<order2::Model>,
+        order2_quality: bool,
+    ) -> io::Result<(RecordGroupWriter, Vec<RecordGroupRecord>)> {
+        let configured_transform = if self.raw_sequences {
+            Some(CompressionTransform::None)
+        } else {
+            configured_sequence_transform(&self.compression_profile)
+        };
+        let train_dictionary = self.dict
+            && self.compression_profile.record_groups.sequences.compression_type
+                == CompressionType::ZSTD;
+        let train_prefix_quality = order2_quality && representative_model.is_none();
+        let classify_sequence = configured_transform.is_none();
+        let (buffered_records, sequence_sample) =
+            if classify_sequence || train_dictionary || train_prefix_quality {
+                self.sample_records(reader, classify_sequence)?
+            } else {
+                (Vec::new(), SequenceTransformSample::default())
+            };
+        let transform = configured_transform
+            .unwrap_or_else(|| choose_auto_sequence_transform(sequence_sample));
+        log::info!(
+            "Record-group sequence transform {:?} after sampling {} records / {} bases",
+            transform,
+            sequence_sample.records,
+            sequence_sample.total_bases,
+        );
+        let record_groups = self.prepare_record_group_writer(
+            &buffered_records,
+            transform,
+            representative_model,
+            train_dictionary,
+            train_prefix_quality,
+        )?;
+        Ok((record_groups, buffered_records))
+    }
+
     fn sample_records(
         &self,
         reader: &mut dyn FastxReader,
+        classify_sequence: bool,
     ) -> io::Result<(Vec<RecordGroupRecord>, SequenceTransformSample)> {
         let mut records = Vec::new();
         let mut sample = SequenceTransformSample::default();
@@ -1514,7 +1534,11 @@ impl Converter
             else {
                 break;
             };
-            sample.observe(&record.sequence);
+            if classify_sequence {
+                sample.observe(&record.sequence);
+            } else {
+                sample.count_record(record.sequence.len());
+            }
             records.push(record);
         }
         Ok((records, sample))
@@ -1523,32 +1547,12 @@ impl Converter
     fn prepare_record_group_writer(
         &self,
         buffered_records: &[RecordGroupRecord],
-        sequence_sample: SequenceTransformSample,
+        transform: CompressionTransform,
         representative_model: Option<order2::Model>,
-        order2_quality: bool,
+        train_dictionary: bool,
+        train_prefix_quality: bool,
     ) -> io::Result<RecordGroupWriter> {
-        let transform = if self.raw_sequences {
-            CompressionTransform::None
-        } else {
-            choose_record_group_sequence_transform(
-                &self.compression_profile,
-                sequence_sample,
-            )
-        };
-        log::info!(
-            "Record-group sequence transform {:?} after sampling {} records / {} bases",
-            transform,
-            sequence_sample.records,
-            sequence_sample.total_bases,
-        );
-        let sequence_dictionary = if self.dict
-            && self
-                .compression_profile
-                .record_groups
-                .sequences
-                .compression_type
-                == CompressionType::ZSTD
-        {
+        let sequence_dictionary = if train_dictionary {
             train_record_group_sequence_dictionary(
                 buffered_records,
                 usize::try_from(self.dict_samples).unwrap_or(usize::MAX),
@@ -1579,7 +1583,7 @@ impl Converter
         if let Some(model) = representative_model {
             record_groups =
                 record_groups.with_experimental_order2_model(model)?;
-        } else if order2_quality {
+        } else if train_prefix_quality {
             record_groups = record_groups
                 .with_experimental_order2_qualities(buffered_records)?;
         }
@@ -1953,6 +1957,37 @@ mod tests
     }
 
     #[test]
+    fn training_only_sampling_preserves_the_same_prefix()
+    {
+        let mut source = b">long\r\n".to_vec();
+        source.extend(
+            b"ACguN".iter().copied().cycle()
+                .take(AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES + 1),
+        );
+        source.extend_from_slice(b"\r\n>tail\r\nTGCA\r\n");
+        let converter = Converter::default();
+
+        let sample = |classify| {
+            let mut reader = parse_fastx_reader(Cursor::new(source.as_slice())).unwrap();
+            let (records, sample) = converter.sample_records(&mut *reader, classify).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, b"long");
+            assert_eq!(sample.total_bases, AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES + 1);
+            assert_eq!(
+                read_conversion_record(&mut *reader, true).unwrap().unwrap().id,
+                b"tail",
+            );
+            (records.into_iter().next().unwrap().sequence, sample)
+        };
+        let (classified_records, classified) = sample(true);
+        let (training_records, training) = sample(false);
+        assert_eq!(classified_records, training_records);
+        assert_eq!(classified.records, training.records);
+        assert!(classified.canonical_bases > 0);
+        assert_eq!(training.canonical_bases, 0);
+    }
+
+    #[test]
     fn test_auto_sequence_transform_prefers_masked_2bit_for_dna()
     {
         let mut sample = SequenceTransformSample::default();
@@ -2017,14 +2052,16 @@ mod tests
         let mut sample = SequenceTransformSample::default();
         sample.observe(b"MTEYKLVVVGAGGVGKSALTIQLIQ");
         assert_eq!(
-            choose_record_group_sequence_transform(&profile, sample),
+            configured_sequence_transform(&profile)
+                .unwrap_or_else(|| choose_auto_sequence_transform(sample)),
             CompressionTransform::Pack2BitMasked,
         );
 
         profile.record_groups.sequences.pre_compression_transform =
             CompressionTransform::Pack3Bit;
         assert_eq!(
-            choose_record_group_sequence_transform(&profile, sample),
+            configured_sequence_transform(&profile)
+                .unwrap_or_else(|| choose_auto_sequence_transform(sample)),
             CompressionTransform::Pack3Bit,
         );
     }
