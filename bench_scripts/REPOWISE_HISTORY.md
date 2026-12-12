@@ -56,6 +56,7 @@ under `target/repowise-audit/` in the local workspace.
 | 28 reader parity tests | `1200726` | `cea84f1` | Landed | 0.64.0 / 48 | 6.09 | +0.04 | 7.67 | +0.04 |
 | 29 measured CLI coverage | `53db809` | `f4b6dc9` | Held | 0.64.0 / 48 | 6.00 | -0.09 | 7.58 | -0.09 |
 | 30 legacy lookup and compact length tests | `15e7963` | `484e742` | Landed | 0.64.0 / 48 | 6.12 | +0.03 | 7.73 | +0.06 |
+| 31 CRAM benchmark harness | `a8808f5` | `cd81dba` | Landed | 0.64.0 / 48 | 6.15 | +0.03 | 7.75 | +0.02 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -281,3 +282,21 @@ release builds produced byte-identical CLI and translator binaries.
 Conversion, export, lookup, and FUSE copy and seek checks passed.
 The installed artifacts kept their original checksums. Raw results
 are in `target/repowise-audit/pass30-bench/`.
+
+Pass 31 grouped matched-budget comparisons by workload and split request
+sampling, FASTQ scanning, and digest generation. All three targeted
+structure findings cleared, and the high-severity gate passed.
+
+In two ten-pair confirmations, manifest generation on 16,384 NovaSeq reads
+took 1.88–2.20% less wall time and 1.87–2.27% less CPU time. Report wall time
+fell by 61.03–61.23% on the 74-row fixture and 97.43–97.48% on the 1,154-row
+fixture. The median wall and CPU differences in the confirmation controls
+were within 1%.
+
+Both reports and all three manifest files matched byte for byte. The
+cached-manifest and short-read checks passed, along with 24 stored
+CRAM/SFASTA smoke traces and all 332 workspace tests, including seven FUSE
+tests. Matched release builds produced byte-identical CLI and translator
+binaries. Conversion, export, lookup, and FUSE copy and seek checks passed.
+The installed checksums matched. Raw results are in
+`target/repowise-audit/pass31-bench/`.
