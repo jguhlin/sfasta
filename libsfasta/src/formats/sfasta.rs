@@ -4039,7 +4039,7 @@ impl SfastaReadSession
         let Some(first) = chunks.next() else {
             return Ok(Vec::new());
         };
-        let Some(second) = chunks.next() else {
+        let Some(last) = chunks.next_back() else {
             return worker(
                 self.worker_reader.clone(),
                 self.coordinator.fresh_worker(),
@@ -4050,13 +4050,20 @@ impl SfastaReadSession
 
         let results = std::thread::scope(|scope| {
             let worker = &worker;
-            let handles = [first, second].into_iter().chain(chunks).map(|chunk| {
+            let handles = std::iter::once(first).chain(chunks).map(|chunk| {
                 let reader = self.worker_reader.clone();
                 let store = self.coordinator.fresh_worker();
                 scope.spawn(move || worker(reader, store, chunk))
             }).collect::<Vec<_>>();
 
-            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+            let reader = self.worker_reader.clone();
+            let store = self.coordinator.fresh_worker();
+            let inline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(reader, store, last)
+            }));
+            handles.into_iter().map(|handle| handle.join())
+                .chain(std::iter::once(inline))
+                .collect::<Vec<_>>()
         });
         let mut candidates = Vec::new();
         for result in results {
