@@ -70,6 +70,7 @@ const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
 const MAX_RECORDS_PER_GROUP: usize = 4096;
 const HASH_BUCKET_TARGET: u64 = 128;
 const HASH_FULL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SMALL_TABLE_READ_BUFFER_BYTES: usize = 128;
 const TABLE_READ_BUFFER_BYTES: usize = 8 * 1024;
 const HASH_RANDOM_READ_AMPLIFICATION_BYTES: usize = 8 * 1024;
 const DECODED_LANE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -838,7 +839,19 @@ fn read_table_rows<T>(
 {
     let mut rows = Vec::new();
     rows.try_reserve_exact(count).map_err(io::Error::other)?;
-    let mut scratch = [0; TABLE_READ_BUFFER_BYTES];
+    if count == 0 {
+        return Ok(rows);
+    }
+
+    let mut small_scratch;
+    let mut large_scratch;
+    let scratch = if count <= SMALL_TABLE_READ_BUFFER_BYTES / width {
+        small_scratch = [0; SMALL_TABLE_READ_BUFFER_BYTES];
+        &mut small_scratch[..]
+    } else {
+        large_scratch = [0; TABLE_READ_BUFFER_BYTES];
+        &mut large_scratch[..]
+    };
     while rows.len() < count {
         let batch = (count - rows.len()).min(scratch.len() / width);
         let bytes = &mut scratch[..batch * width];
@@ -7278,6 +7291,29 @@ mod tests
     }
 
     #[test]
+    fn chunk_table_rows_cross_scratch_boundaries()
+    {
+        let row = [4, 0, 0, 0, 1, 0, 0, 0];
+        for count in [16, 17, 1025] {
+            let bytes = row.repeat(count);
+            let payload_start = bytes.len() as u64;
+            let payload_limit = payload_start + count as u64;
+            let mut input = Cursor::new(bytes.as_slice());
+            let chunks = read_chunk_table(&mut input, count, payload_limit).unwrap();
+            assert_eq!(input.position(), payload_start);
+            assert_eq!(chunks.len(), count);
+            let last = chunks.last().unwrap();
+            assert_eq!(last.payload_offset, payload_limit - 1);
+            assert_eq!(last.uncompressed_start, (count as u32 - 1) * 4);
+
+            let mut truncated = Cursor::new(&bytes[..bytes.len() - 1]);
+            let error = read_chunk_table(&mut truncated, count, payload_limit)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
     fn hash_rows_are_read_in_bounded_blocks()
     {
         struct CountingReader<'a> {
@@ -7315,6 +7351,20 @@ mod tests
             let mut truncated = Cursor::new(&bytes[..bytes.len() - 1]);
             let err = read_table_rows(&mut truncated, count, width, decode).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        let width = HASH_BUCKET_ROW_BYTES as usize;
+        let bytes = [0; SMALL_TABLE_READ_BUFFER_BYTES + 8];
+        for count in [0, bytes.len() / width - 1, bytes.len() / width] {
+            let mut input = CountingReader {
+                input: Cursor::new(&bytes),
+                reads: 0,
+            };
+            let buckets = read_table_rows(&mut input, count, width, |row| {
+                Ok(HashBucket::decode(row))
+            }).unwrap();
+            assert_eq!(buckets.len(), count);
+            assert_eq!(input.reads, usize::from(count != 0));
         }
 
         let bytes = [0; TABLE_READ_BUFFER_BYTES];
