@@ -1616,7 +1616,7 @@ fn read_conversion_record(
     Ok(Some(RecordGroupRecord {
         id,
         header,
-        sequence: record.seq().to_vec(),
+        sequence: record.seq().into_owned(),
         qualities: record.qual().map(<[u8]>::to_vec),
     }))
 }

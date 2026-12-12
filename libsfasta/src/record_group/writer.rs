@@ -636,6 +636,57 @@ impl RecordGroupWriter
             ));
         }
 
+        let ([ids, headers, sequences, qualities], records) =
+            self.pack_pending_lanes(lane_totals);
+
+        self.next_ordinal = next_ordinal;
+        self.next_group_index = next_group_index;
+        self.pending_bytes = 0;
+        let ordinal_lengths = EncodedOrdinalLengths::from_records(&records)?;
+        Ok(Some(PreparedRecordGroup {
+            group_index: next_group_index - 1,
+            first_ordinal,
+            ids,
+            headers,
+            sequences,
+            qualities,
+            records,
+            ordinal_lengths,
+        }))
+    }
+
+    fn pack_pending_lanes(
+        &mut self,
+        lane_totals: [u64; 4],
+    ) -> ([Vec<u8>; 4], Vec<RecordMeta>)
+    {
+        if self.pending.len() == 1 {
+            let record = self.pending.pop().unwrap();
+            if self.build_hash_index {
+                self.hash_records
+                    .push(encode_hash_build_record(xxh3_64(&record.id)));
+            }
+            let [id, header, sequence, quality] = lane_totals.map(|len| len as u32);
+            let meta = RecordMeta {
+                id_start: 0,
+                id_len: id,
+                header_start: 0,
+                header_len: header,
+                sequence_start: 0,
+                sequence_len: sequence,
+                quality_start: 0,
+                quality_len: quality,
+            };
+            let lanes = [
+                record.id,
+                record.header.unwrap_or_default(),
+                record.sequence,
+                record.qualities.unwrap_or_default(),
+            ];
+            // Match the compact capacity of the multi-record path.
+            return (lanes.map(compact_owned_lane), vec![meta]);
+        }
+
         let mut ids = Vec::with_capacity(lane_totals[0] as usize);
         let mut headers = Vec::with_capacity(lane_totals[1] as usize);
         let mut sequences = Vec::with_capacity(lane_totals[2] as usize);
@@ -666,20 +717,7 @@ impl RecordGroupWriter
             });
         }
 
-        self.next_ordinal = next_ordinal;
-        self.next_group_index = next_group_index;
-        self.pending_bytes = 0;
-        let ordinal_lengths = EncodedOrdinalLengths::from_records(&records)?;
-        Ok(Some(PreparedRecordGroup {
-            group_index: next_group_index - 1,
-            first_ordinal,
-            ids,
-            headers,
-            sequences,
-            qualities,
-            records,
-            ordinal_lengths,
-        }))
+        ([ids, headers, sequences, qualities], records)
     }
 
     pub(crate) fn commit_encoded_group<W>(
@@ -874,6 +912,15 @@ fn record_lanes(record: &RecordGroupRecord) -> [&[u8]; 4]
     ]
 }
 
+fn compact_owned_lane(lane: Vec<u8>) -> Vec<u8>
+{
+    if lane.capacity() == lane.len() {
+        lane
+    } else {
+        lane.as_slice().to_vec()
+    }
+}
+
 fn append_lane(lane: &mut Vec<u8>, bytes: &[u8]) -> (u32, u32)
 {
     let start = lane.len() as u32;
@@ -910,4 +957,36 @@ fn validate_lane_lengths(records: &[RecordGroupRecord])
     }
 
     Ok(lane_totals)
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn singleton_group_reuses_compact_lanes_and_discards_spare_capacity()
+    {
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None);
+        let sequence = b"ACGT".to_vec();
+        let sequence_ptr = sequence.as_ptr();
+        let mut qualities = Vec::with_capacity(64);
+        qualities.extend_from_slice(b"abcd");
+        let mut prepared = writer.push_deferred(RecordGroupRecord {
+            id: b"id".to_vec(),
+            header: Some(b"description".to_vec()),
+            sequence,
+            qualities: Some(qualities),
+        }).unwrap();
+        if prepared.is_none() {
+            prepared = writer.take_pending_group().unwrap();
+        }
+        let group = prepared.unwrap();
+        assert_eq!(group.sequences.as_ptr(), sequence_ptr);
+        assert_eq!(group.qualities, b"abcd");
+        assert_eq!(group.qualities.capacity(), 4);
+        assert_eq!(group.records.len(), 1);
+        assert_eq!(group.records[0].quality_len, 4);
+        assert_eq!(group.ordinal_lengths.fixed_len(), Some(4));
+    }
 }
