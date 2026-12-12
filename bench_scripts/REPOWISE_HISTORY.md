@@ -40,6 +40,10 @@ under `target/repowise-audit/` in the local workspace.
 | 23 short table scratch | `6449126` | `107b4e0` | Landed | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
 | 23 bulk append and short table scratch | `053a4be` | `107b4e0` | Held | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
 | 23 iterator append and short table scratch | `91405a4` | `107b4e0` | Held | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
+| 24 capped run scan | `61a96af` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
+| 24 direct literal lookahead | `f53e043` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
+| 24 first-mismatch scan | `7983575` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
+| 24 bounded first-mismatch scan | `97b6d0c` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -122,3 +126,32 @@ The landed revision passed 331 tests, including seven FUSE tests. Targeted
 decoder and table tests passed with default features disabled. All 13
 timestamp-normalized archive cases and full ONT FASTQ output matched the
 baseline. Raw reports are in `target/repowise-audit/pass23-bench/`.
+
+Pass 24 tested four RLE encoders with the same bitstream. All four cleared
+the high-severity finding in `compress_rle` and passed the high-severity
+gate. Each exceeded the 1% performance guard in two ten-pair confirmations.
+
+The capped run scan cut mixed-block encode time by 35.46–36.04% and custom
+4 MiB RLE archive conversion time by 1.29–1.57%. Encoding 1 MiB literal
+blocks took 1.05–1.63% longer, with same-binary controls within 1%.
+
+The direct lookahead cut encode time by 18.40–19.15% on run-heavy blocks,
+36.51–36.75% on literal blocks, and 53.87–54.39% on mixed blocks. Custom
+archive conversion took 1.97–2.11% less time. In default one-thread
+conversion, CPU time rose by 3.29–4.26% for FASTA and 1.43–1.74% for FASTQ.
+Callgrind counted about 838.8 million instructions for both one-thread
+FASTA builds. The instruction count did not explain the measured CPU
+time increase.
+
+The first-mismatch scan sped up all six encoder cases and added 1.66–1.96%
+to custom archive conversion time. The bounded first-mismatch scan cut
+run-heavy encode time by 19.36–19.80% and mixed encode time by 35.76–36.26%.
+In targeted rechecks, encoding 32 KiB literal blocks took 1.12–1.28% longer.
+The corresponding same-binary controls were +0.18% and +0.28%.
+
+All four revisions passed 333 tests, including seven FUSE tests each.
+The deterministic RLE corpus and custom RLE archive matched byte for byte
+after archive timestamp normalization. All 13 other normalized archive
+cases and the full ONT FASTQ export also matched. The production source
+retains the baseline scores of 6.04 overall and 7.62 for code shape.
+Raw results are in `target/repowise-audit/pass24-bench/`.
