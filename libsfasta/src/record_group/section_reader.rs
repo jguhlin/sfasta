@@ -5,7 +5,7 @@ use super::{
     OrdinalLengthDirectory, OrdinalLengthIndex, QualityCodec, RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES,
     RecordGroupCodecs, RecordGroupSizeAccounting, RecordGroupStatic,
     RecordGroupStore, VERSION, accounting_summary::read_accounting_summary,
-    expect_magic, read_compression_config, read_u8, read_u32, read_u64,
+    expect_magic, read_compression_config, read_table_rows, read_u8, read_u32, read_u64,
     record_group_dictionary_bytes,
 };
 use std::{
@@ -113,34 +113,24 @@ fn read_groups(
     }
 
     input.seek(SeekFrom::Start(header.group_table))?;
-    let mut groups = Vec::new();
-    groups
-        .try_reserve_exact(header.group_count as usize)
-        .map_err(io::Error::other)?;
     let mut first_ordinal = 0u64;
-    for _ in 0..header.group_count {
-        let group = GroupMeta {
-            first_ordinal: read_u32(input)?,
-            record_count: read_u32(input)?,
-            payload_offset: read_u64(input)?,
-            payload_len: read_u64(input)?,
-            sequences_len: read_u32(input)?,
-            sequence_metadata_len: read_u32(input)?,
-            sequence_metadata_offset: read_u64(input)?,
-            sequence_metadata_compressed_len: read_u32(input)?,
-            sequence_chunk_count: read_u32(input)?,
-            fixed_sequence_len: read_u32(input)?,
-        };
-        if u64::from(group.first_ordinal) != first_ordinal {
-            return Err(invalid(
-                "record-group ordinal ranges are not contiguous",
-            ));
-        }
-        first_ordinal =
-            u64::from(group.first_ordinal) + u64::from(group.record_count);
-        validate_group_payload(&group, file_len)?;
-        groups.push(group);
-    }
+    let groups = read_table_rows(
+        input,
+        header.group_count as usize,
+        GROUP_TABLE_ROW_BYTES as usize,
+        |row| {
+            let group = decode_group_row(row);
+            if u64::from(group.first_ordinal) != first_ordinal {
+                return Err(invalid(
+                    "record-group ordinal ranges are not contiguous",
+                ));
+            }
+            first_ordinal =
+                u64::from(group.first_ordinal) + u64::from(group.record_count);
+            validate_group_payload(&group, file_len)?;
+            Ok(group)
+        },
+    )?;
     if first_ordinal != header.record_count {
         return Err(invalid(
             "record-group counts do not match the file record count",
@@ -148,6 +138,27 @@ fn read_groups(
     }
     debug_assert_eq!(input.stream_position()?, table_end);
     Ok((groups, table_end))
+}
+
+fn decode_group_row(row: &[u8]) -> GroupMeta {
+    let u32_at = |start| {
+        u32::from_le_bytes(row[start..start + 4].try_into().unwrap())
+    };
+    let u64_at = |start| {
+        u64::from_le_bytes(row[start..start + 8].try_into().unwrap())
+    };
+    GroupMeta {
+        first_ordinal: u32_at(0),
+        record_count: u32_at(4),
+        payload_offset: u64_at(8),
+        payload_len: u64_at(16),
+        sequences_len: u32_at(24),
+        sequence_metadata_len: u32_at(28),
+        sequence_metadata_offset: u64_at(32),
+        sequence_metadata_compressed_len: u32_at(40),
+        sequence_chunk_count: u32_at(44),
+        fixed_sequence_len: u32_at(48),
+    }
 }
 
 fn validate_group_payload(group: &GroupMeta, file_len: u64) -> io::Result<()> {

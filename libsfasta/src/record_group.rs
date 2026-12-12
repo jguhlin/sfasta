@@ -70,7 +70,7 @@ const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
 const MAX_RECORDS_PER_GROUP: usize = 4096;
 const HASH_BUCKET_TARGET: u64 = 128;
 const HASH_FULL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const HASH_IO_BUFFER_BYTES: usize = 8 * 1024;
+const TABLE_READ_BUFFER_BYTES: usize = 8 * 1024;
 const HASH_RANDOM_READ_AMPLIFICATION_BYTES: usize = 8 * 1024;
 const DECODED_LANE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DECODED_LANE_CACHE_MAX_ENTRIES: usize = 4096;
@@ -829,7 +829,7 @@ impl HashEntry
     }
 }
 
-fn read_hash_rows<T>(
+fn read_table_rows<T>(
     input: &mut impl Read,
     count: usize,
     width: usize,
@@ -838,7 +838,7 @@ fn read_hash_rows<T>(
 {
     let mut rows = Vec::new();
     rows.try_reserve_exact(count).map_err(io::Error::other)?;
-    let mut scratch = [0; HASH_IO_BUFFER_BYTES];
+    let mut scratch = [0; TABLE_READ_BUFFER_BYTES];
     while rows.len() < count {
         let batch = (count - rows.len()).min(scratch.len() / width);
         let bytes = &mut scratch[..batch * width];
@@ -2264,7 +2264,7 @@ impl RecordGroupStore
             ));
         }
 
-        let buckets = read_hash_rows(
+        let buckets = read_table_rows(
             input, bucket_count, HASH_BUCKET_ROW_BYTES as usize,
             |row| Ok(HashBucket::decode(row)),
         )?;
@@ -2454,7 +2454,7 @@ impl RecordGroupStore
     ) -> io::Result<Vec<HashEntry>>
     {
         let policy = self.hash_fingerprint_policy;
-        read_hash_rows(input, count, policy.row_bytes() as usize, |row| {
+        read_table_rows(input, count, policy.row_bytes() as usize, |row| {
             let entry = HashEntry::decode(row, policy);
             if u64::from(entry.ordinal) >= self.record_count {
                 return Err(io::Error::new(
@@ -7283,7 +7283,7 @@ mod tests
 
         for policy in [HashFingerprintPolicy::LegacyFp32, HashFingerprintPolicy::Fp16] {
             let width = policy.row_bytes() as usize;
-            let count = HASH_IO_BUFFER_BYTES / width + 7;
+            let count = TABLE_READ_BUFFER_BYTES / width + 7;
             let expected = 0xabcdu32;
             let bytes = (0..count as u32).flat_map(|ordinal| {
                 let mut row = expected.to_le_bytes()[..width - 4].to_vec();
@@ -7295,24 +7295,24 @@ mod tests
                 input: Cursor::new(bytes.as_slice()),
                 reads: 0,
             };
-            let rows = read_hash_rows(&mut input, count, width, decode).unwrap();
+            let rows = read_table_rows(&mut input, count, width, decode).unwrap();
             assert_eq!(input.reads, 2);
             for (ordinal, row) in rows.into_iter().enumerate() {
                 assert_eq!(row.fingerprint, expected);
                 assert_eq!(row.ordinal, ordinal as u32);
             }
             let mut truncated = Cursor::new(&bytes[..bytes.len() - 1]);
-            let err = read_hash_rows(&mut truncated, count, width, decode).unwrap_err();
+            let err = read_table_rows(&mut truncated, count, width, decode).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
 
-        let bytes = [0; HASH_IO_BUFFER_BYTES];
+        let bytes = [0; TABLE_READ_BUFFER_BYTES];
         let mut input = CountingReader {
             input: Cursor::new(&bytes),
             reads: 0,
         };
         let width = HASH_BUCKET_ROW_BYTES as usize;
-        let buckets = read_hash_rows(&mut input, bytes.len() / width, width, |row| {
+        let buckets = read_table_rows(&mut input, bytes.len() / width, width, |row| {
             Ok(HashBucket::decode(row))
         }).unwrap();
         assert_eq!(buckets.len(), bytes.len() / width);
