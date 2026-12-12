@@ -843,15 +843,27 @@ impl RecordGroupWriter
         output.write_all(HASH_MAGIC)?;
         write_u32(output, buckets.len() as u32)?;
         write_u64(output, entries.len() as u64)?;
-        for bucket in buckets {
-            write_u32(output, bucket.start)?;
-            write_u32(output, bucket.count)?;
-        }
-        for entry in entries {
-            output.write_all(&entry)?;
-        }
-        Ok(())
+        write_hash_buckets(output, &buckets)?;
+        output.write_all(entries.as_flattened())
     }
+}
+
+fn write_hash_buckets(
+    output: &mut impl Write,
+    buckets: &[HashBucket],
+) -> io::Result<()>
+{
+    let width = HASH_BUCKET_ROW_BYTES as usize;
+    let mut encoded = [0; 8 * 1024];
+    for batch in buckets.chunks(encoded.len() / width) {
+        let bytes = &mut encoded[..batch.len() * width];
+        for (row, bucket) in bytes.chunks_exact_mut(width).zip(batch) {
+            row[..4].copy_from_slice(&bucket.start.to_le_bytes());
+            row[4..].copy_from_slice(&bucket.count.to_le_bytes());
+        }
+        output.write_all(bytes)?;
+    }
+    Ok(())
 }
 
 fn record_lanes(record: &RecordGroupRecord) -> [&[u8]; 4]
