@@ -1348,7 +1348,12 @@ fn unpack_nucleotides_2bit_base_range_into_with_table(
     let (quads, tail) = rest.as_chunks_mut::<4>();
     let packed_start = (decoded_start + head_len) / 4;
     let packed_end = packed_start + quads.len();
-    for (quad, &byte) in quads.iter_mut().zip(&packed[packed_start..packed_end]) {
+    let (packed_groups, packed_tail) = packed[packed_start..packed_end].as_chunks::<8>();
+    let (output_groups, output_tail) = quads.as_chunks_mut::<8>();
+    for (group, bytes) in output_groups.iter_mut().zip(packed_groups) {
+        *group = bytes.map(|byte| unpack_table[byte as usize]);
+    }
+    for (quad, &byte) in output_tail.iter_mut().zip(packed_tail) {
         *quad = unpack_table[byte as usize];
     }
     if !tail.is_empty() {
