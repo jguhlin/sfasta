@@ -44,6 +44,9 @@ under `target/repowise-audit/` in the local workspace.
 | 24 direct literal lookahead | `f53e043` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
 | 24 first-mismatch scan | `7983575` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
 | 24 bounded first-mismatch scan | `97b6d0c` | `0d840d8` | Held | 0.64.0 / 48 | 6.08 | +0.04 | 7.66 | +0.04 |
+| 25 quality harness | `816a9be` | `9eb0ae1` | Landed | 0.64.0 / 48 | 6.05 | +0.01 | 7.62 | +0.00 |
+| 25 CRAM preparation | `7a30eb0` | `9eb0ae1` | Landed in combined | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
+| 25 both benchmark harnesses | `aa40252` | `9eb0ae1` | Landed | 0.64.0 / 48 | 6.05 | +0.01 | 7.63 | +0.01 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -155,3 +158,24 @@ after archive timestamp normalization. All 13 other normalized archive
 cases and the full ONT FASTQ export also matched. The production source
 retains the baseline scores of 6.04 overall and 7.62 for code shape.
 Raw results are in `target/repowise-audit/pass24-bench/`.
+
+Pass 25 split the representative-quality and CRAM preparation harnesses
+into stages. Both targeted high-severity findings cleared and the combined
+revision passed the high-severity gate.
+
+On 16,384 FASTQ records, quality preprocessing CPU time fell by
+38.34–38.49% and CRAM normalization CPU time fell by 18.32–18.50% in two
+ten-pair confirmations. CRAM screen and full runs took 0.00–0.58% longer
+on the wall clock. The full quality harness measured −0.24% and +1.06%
+wall time and −4.63% and +1.61% Python process CPU time. An isolated
+ten-pair recheck measured −0.43% wall time and −0.87% CPU time. Its
+same-script control measured −0.41% wall time and +0.18% CPU time.
+
+The runs used identical SFASTA, Python binding, samtools, and CRAM helper
+binaries. The command sequences, report fields independent of runtime
+measurements, normalized FASTQ, timestamp-normalized SFASTA archives,
+CRAM archives, and sidecars matched. The normalizer and missing-training
+timing checks passed. The CRAM driver passed its fixture and all 24
+stored smoke traces, which also matched for every setting in the
+generated full-run manifest. Raw results are in
+`target/repowise-audit/pass25-bench/`.
