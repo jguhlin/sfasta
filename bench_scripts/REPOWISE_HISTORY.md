@@ -57,6 +57,7 @@ under `target/repowise-audit/` in the local workspace.
 | 29 measured CLI coverage | `53db809` | `f4b6dc9` | Held | 0.64.0 / 48 | 6.00 | -0.09 | 7.58 | -0.09 |
 | 30 legacy lookup and compact length tests | `15e7963` | `484e742` | Landed | 0.64.0 / 48 | 6.12 | +0.03 | 7.73 | +0.06 |
 | 31 CRAM benchmark harness | `a8808f5` | `cd81dba` | Landed | 0.64.0 / 48 | 6.15 | +0.03 | 7.75 | +0.02 |
+| 32 random-window benchmark input | `e1b557d` | `053099d` | Landed | 0.64.0 / 48 | 6.17 | +0.02 | 7.77 | +0.02 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -300,3 +301,19 @@ tests. Matched release builds produced byte-identical CLI and translator
 binaries. Conversion, export, lookup, and FUSE copy and seek checks passed.
 The installed checksums matched. Raw results are in
 `target/repowise-audit/pass31-bench/`.
+
+Pass 32 separated lookup mode selection from stream and ordering options.
+The request loader now reads the two columns directly instead of collecting
+each row into a vector. The targeted findings cleared and the high-severity
+gate passed. Ordered requests, CLI results, and diagnostics matched.
+
+In two ten-pair confirmations, the loader took 15.35–16.40% less time on
+10,000 rows and 22.86–23.38% less on one million rows. The largest
+same-binary loader control was 1.09%. The 10,000-window packed lookup stayed
+within 0.66% on wall time, process CPU time, and reported retrieval latency.
+
+All 332 workspace tests passed, including seven FUSE tests. Matched
+release builds produced byte-identical CLI and translator binaries.
+Conversion, export, lookup, and FUSE copy and seek checks passed.
+The installed checksums matched. Raw results are in
+`target/repowise-audit/pass32-bench/`.
