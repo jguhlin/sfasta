@@ -36,6 +36,10 @@ under `target/repowise-audit/` in the local workspace.
 | 22 whole-block consolidation | `eec2a60` | `c0448a7` | Held | 0.64.0 / 48 | 6.03 | +0.01 | 7.61 | +0.00 |
 | 22 eight-quad decoder | `37e28e4` | `c0448a7` | Landed | 0.64.0 / 48 | 6.02 | +0.00 | 7.61 | +0.00 |
 | 22 decoder and singleton buffer reuse | `107b4e0` | `c0448a7` | Landed | 0.64.0 / 48 | 6.04 | +0.02 | 7.62 | +0.01 |
+| 23 packed-base bulk append | `7ed3e93` | `107b4e0` | Held | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
+| 23 short table scratch | `6449126` | `107b4e0` | Landed | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
+| 23 bulk append and short table scratch | `053a4be` | `107b4e0` | Held | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
+| 23 iterator append and short table scratch | `91405a4` | `107b4e0` | Held | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -99,3 +103,22 @@ The combined revision passed 330 tests, including seven FUSE tests. The
 decoder parity tests passed with SIMD disabled. All 13 timestamp-normalized
 archive cases and the full ONT FASTQ export matched the baseline. Raw reports
 are in `target/repowise-audit/pass22-bench/`.
+
+Pass 23 used a 128-byte buffer for short record-group tables and kept the
+8 KiB read batches for larger tables. Warm-cache NovaSeq archive opens took
+2.23–2.28% less time in two ten-pair confirmations. The profiled ONT probe
+executed 218.07 million instructions versus 222.98 million on the baseline,
+including the probe's output digest. Four-thread ONT sequence-byte batches
+varied across runs. The final isolated check was +0.10%, and the landed
+revision passed the 1% regression guard.
+
+The combined eight-quad append build reduced the instruction count further.
+Its one-thread FASTA export took 7.93–11.46% longer in confirmation. An iterator-based append recovered export latency
+and cut one-thread ONT sequence-byte batch time by 1.69–2.95% in confirmation.
+It stayed on hold after four-thread ONT byte batches took 2.60% and 6.25%
+longer on a tested core set.
+
+The landed revision passed 331 tests, including seven FUSE tests. Targeted
+decoder and table tests passed with default features disabled. All 13
+timestamp-normalized archive cases and full ONT FASTQ output matched the
+baseline. Raw reports are in `target/repowise-audit/pass23-bench/`.
