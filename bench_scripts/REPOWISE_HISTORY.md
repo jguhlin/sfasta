@@ -47,6 +47,7 @@ under `target/repowise-audit/` in the local workspace.
 | 25 quality harness | `816a9be` | `9eb0ae1` | Landed | 0.64.0 / 48 | 6.05 | +0.01 | 7.62 | +0.00 |
 | 25 CRAM preparation | `7a30eb0` | `9eb0ae1` | Landed in combined | 0.64.0 / 48 | 6.04 | +0.00 | 7.62 | +0.00 |
 | 25 both benchmark harnesses | `aa40252` | `9eb0ae1` | Landed | 0.64.0 / 48 | 6.05 | +0.01 | 7.63 | +0.01 |
+| 26 sequence iterator | `bd4fbb3` | `52ca8d8` | Held | 0.64.0 / 48 | 6.09 | +0.04 | 7.68 | +0.05 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -179,3 +180,27 @@ timing checks passed. The CRAM driver passed its fixture and all 24
 stored smoke traces, which also matched for every setting in the
 generated full-run manifest. Raw results are in
 `target/repowise-audit/pass25-bench/`.
+
+Pass 26 separated ordinal selection from decoding and skipped redundant
+legacy reader work. It cleared both high-severity findings in
+`Sequences::next` and passed the high-severity gate. RepoWise emitted
+one new low-severity size warning for the test fixture builder.
+
+In two ten-pair confirmations, full legacy linear scans took
+4.14–5.07% less time and metadata-only scans took 4.17–5.10% less time.
+Seeded legacy and record-group iterator cases stayed within 1%.
+Callgrind counted 71.16 million instructions before and 63.50 million
+after on the legacy metadata probe, including output serialization.
+
+Default one-thread FASTA conversion took 3.45–4.22% longer on the wall
+clock and used 3.95–4.79% more CPU time in two ten-pair confirmations.
+The matching same-binary CPU controls were +0.03% and −0.33%. Callgrind
+counted about 838.8 million instructions in both FASTA builds. The
+instruction count did not explain the slowdown. The candidate stayed
+on hold under the 1% guard.
+
+All 334 workspace tests passed, including seven FUSE tests. Iterator
+digests, all 13 timestamp-normalized archive cases, and the full ONT
+FASTQ export matched. The query guard rechecks, index probes, and FUSE
+copy and seek checks passed. Raw runs and reports are in
+`target/repowise-audit/pass26-bench/`.
