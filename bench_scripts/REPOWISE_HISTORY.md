@@ -53,6 +53,7 @@ under `target/repowise-audit/` in the local workspace.
 | 27 block-level offset check | `b3a5c79` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 | 27 restored RNA loop | `2ccf934` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
 | 27 out-of-line RNA loop | `9689b72` | `b346e5e` | Held | 0.64.0 / 48 | 6.05 | +0.00 | 7.63 | +0.00 |
+| 28 reader parity tests | `1200726` | `cea84f1` | Landed | 0.64.0 / 48 | 6.09 | +0.04 | 7.67 | +0.04 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -235,3 +236,15 @@ tests each, including seven FUSE tests. Targeted tests with SIMD
 disabled passed. Raw DNA and RNA streams, all 13 timestamp-normalized
 archive cases, and the full ONT FASTQ export matched. Raw runs and
 reports are in `target/repowise-audit/pass27-bench/`.
+
+Pass 28 split read-session parity into path-open and shared-reader tests.
+Both use the existing deterministic fixture and sequential reference.
+They cover the same five backends, cache and metadata checks, and two
+passes over each of the four retrieval APIs. RepoWise cleared the
+high-severity test-size finding, and the high-severity gate passed.
+
+All 332 workspace tests passed, including seven FUSE tests. Matched
+release builds produced byte-identical CLI and translator binaries
+on the first attempt. Conversion, export, lookup, and FUSE copy and
+seek checks passed. The installed artifacts kept their original
+checksums. Raw results are in `target/repowise-audit/pass28-bench/`.
