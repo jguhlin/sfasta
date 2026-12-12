@@ -538,51 +538,53 @@ mod tests
                 }
             })
             .collect::<Vec<_>>();
-        for async_mode in [false, true] {
-            for threads in [1, 4] {
-                let records = SfastaParser::get_sequence_by_ids_parallel(
-                    &path, &ids, threads, async_mode,
-                )
-                .unwrap();
-                let bytes = SfastaParser::get_sequence_bytes_by_ids_parallel(
-                    &path, &ids, threads, async_mode,
-                )
-                .unwrap();
-                let windows =
-                    SfastaParser::get_sequence_slices_by_ids_parallel(
-                        &path, &requests, threads, async_mode,
-                    )
-                    .unwrap();
-                assert_eq!(records.len(), ids.len());
-                assert_eq!(bytes.len(), ids.len());
-                assert_eq!(windows.len(), ids.len());
-                for (index, id) in ids.iter().enumerate() {
-                    if id == "missing" {
-                        assert!(records[index].is_none());
-                        assert!(bytes[index].is_none());
-                        assert!(windows[index].is_none());
-                        continue;
-                    }
-                    let record = records[index].as_ref().unwrap();
-                    assert_eq!(record.id.as_deref(), Some(id.as_bytes()));
-                    assert_eq!(
-                        record.header.as_deref(),
-                        Some(&b"Description"[..])
-                    );
-                    assert_eq!(record.scores, None);
-                    assert_eq!(record.sequence.as_deref(), Some(&b"aCGTn"[..]));
-                    assert_eq!(bytes[index].as_deref(), Some(&b"aCGTn"[..]));
-                    let request = &requests[index];
-                    assert_eq!(
-                        windows[index].as_deref(),
-                        Some(
-                            &b"aCGTn"
-                                [request.start as usize..request.end as usize]
-                        )
-                    );
-                }
-            }
+        let modes = [(false, 1), (false, 4), (true, 1), (true, 4)];
+        for (async_mode, threads) in modes {
+            assert_legacy_path_lookup(&path, &ids, &requests, async_mode, threads);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn assert_legacy_path_lookup(
+        path: &std::path::Path,
+        ids: &[String],
+        requests: &[super::super::SequenceSliceRequest<'_>],
+        async_mode: bool,
+        threads: usize,
+    )
+    {
+        let records = SfastaParser::get_sequence_by_ids_parallel(
+            path, ids, threads, async_mode,
+        )
+        .unwrap();
+        let bytes = SfastaParser::get_sequence_bytes_by_ids_parallel(
+            path, ids, threads, async_mode,
+        )
+        .unwrap();
+        let windows = SfastaParser::get_sequence_slices_by_ids_parallel(
+            path, requests, threads, async_mode,
+        )
+        .unwrap();
+        assert_eq!(records.len(), ids.len());
+        assert_eq!(bytes.len(), ids.len());
+        assert_eq!(windows.len(), ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            if id == "missing" {
+                assert!(records[index].is_none());
+                assert!(bytes[index].is_none());
+                assert!(windows[index].is_none());
+                continue;
+            }
+            let record = records[index].as_ref().unwrap();
+            assert_eq!(record.id.as_deref(), Some(id.as_bytes()));
+            assert_eq!(record.header.as_deref(), Some(&b"Description"[..]));
+            assert_eq!(record.scores, None);
+            assert_eq!(record.sequence.as_deref(), Some(&b"aCGTn"[..]));
+            assert_eq!(bytes[index].as_deref(), Some(&b"aCGTn"[..]));
+            let request = &requests[index];
+            let expected =
+                &b"aCGTn"[request.start as usize..request.end as usize];
+            assert_eq!(windows[index].as_deref(), Some(expected));
+        }
     }
 }

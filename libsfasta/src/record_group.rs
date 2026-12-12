@@ -5663,8 +5663,7 @@ mod tests
         assert_eq!(error.to_string(), "sequence metadata offset overflow");
     }
 
-    #[test]
-    fn compact_eligible_lengths_keep_fixed_groups_as_runs()
+    fn compact_eligible_lengths_fixture() -> (RecordGroupStore, Cursor<Vec<u8>>)
     {
         let uncompressed = CompressionConfig::new().with_compression_type(
             crate::libcompression::CompressionType::NONE,
@@ -5677,69 +5676,46 @@ mod tests
         );
         let mut output = Cursor::new(Vec::new());
 
-        for ordinal in 0..2 {
-            writer
-                .push(
-                    &mut output,
-                    RecordGroupRecord {
-                        id: format!("fixed-a-{ordinal}").into_bytes(),
-                        sequence: vec![b'A'; 8],
-                        ..RecordGroupRecord::default()
-                    },
-                )
-                .expect("write first fixed group");
-        }
-        writer
-            .flush_group(&mut output)
-            .expect("flush first fixed group");
-        writer
-            .push(
-                &mut output,
-                RecordGroupRecord {
-                    id: b"fixed-a-2".to_vec(),
-                    sequence: vec![b'A'; 8],
-                    ..RecordGroupRecord::default()
-                },
-            )
-            .expect("write adjacent fixed group");
-        writer
-            .flush_group(&mut output)
-            .expect("flush adjacent fixed group");
-
-        for (ordinal, len) in [3usize, 7, 5].into_iter().enumerate() {
-            writer
-                .push(
-                    &mut output,
-                    RecordGroupRecord {
-                        id: format!("variable-{ordinal}").into_bytes(),
-                        sequence: vec![b'C'; len],
-                        ..RecordGroupRecord::default()
-                    },
-                )
-                .expect("write variable group");
-        }
-        writer
-            .flush_group(&mut output)
-            .expect("flush variable group");
-
-        for ordinal in 0..2 {
-            writer
-                .push(
-                    &mut output,
-                    RecordGroupRecord {
-                        id: format!("fixed-b-{ordinal}").into_bytes(),
-                        sequence: vec![b'G'; 10],
-                        ..RecordGroupRecord::default()
-                    },
-                )
-                .expect("write second fixed group");
+        let groups: [(u8, &[(&str, usize)]); 4] = [
+            (b'A', &[("fixed-a-0", 8), ("fixed-a-1", 8)]),
+            (b'A', &[("fixed-a-2", 8)]),
+            (
+                b'C',
+                &[("variable-0", 3), ("variable-1", 7), ("variable-2", 5)],
+            ),
+            (b'G', &[("fixed-b-0", 10), ("fixed-b-1", 10)]),
+        ];
+        for (index, (base, records)) in groups.into_iter().enumerate() {
+            if index > 0 {
+                writer
+                    .flush_group(&mut output)
+                    .expect("flush fixture group");
+            }
+            for &(id, length) in records {
+                writer
+                    .push(
+                        &mut output,
+                        RecordGroupRecord {
+                            id: id.as_bytes().to_vec(),
+                            sequence: vec![base; length],
+                            ..RecordGroupRecord::default()
+                        },
+                    )
+                    .expect("write fixture record");
+            }
         }
         let section_offset = writer.finish(&mut output).expect("finish store");
         output.set_position(0);
-        let mut store =
+        let store =
             RecordGroupStore::from_reader(&mut output, section_offset)
                 .expect("open record-group store");
+        (store, output)
+    }
 
+    #[test]
+    fn compact_eligible_lengths_keep_fixed_groups_as_runs()
+    {
+        let (mut store, mut output) = compact_eligible_lengths_fixture();
         let compact = store
             .compact_ordinal_lengths_at_least(&mut output, 5)
             .expect("build compact eligible pool");
@@ -5765,16 +5741,18 @@ mod tests
             ]
         );
         assert_eq!(compact.len(), 7);
+        let expected =
+            vec![(0, 8), (1, 8), (2, 8), (4, 7), (5, 5), (6, 10), (7, 10)];
         assert_eq!(
             (0..compact.len())
                 .map(|index| compact.get(index).expect("eligible record"))
                 .collect::<Vec<_>>(),
-            vec![(0, 8), (1, 8), (2, 8), (4, 7), (5, 5), (6, 10), (7, 10)]
+            expected
         );
         assert_eq!(compact.get(compact.len()), None);
         assert_eq!(
             compact.clone().into_expanded().expect("expand pool"),
-            vec![(0, 8), (1, 8), (2, 8), (4, 7), (5, 5), (6, 10), (7, 10)]
+            expected
         );
 
         // Fixed groups are accepted directly from the group directory. Only
