@@ -137,10 +137,10 @@ fn encode_hash_build_record(hash: u64) -> HashBuildRecord
     encoded
 }
 
-fn hash_build_bucket(record: &HashBuildRecord, bucket_count: usize) -> usize
+fn hash_build_bucket(record: &HashBuildRecord, bucket_mask: usize) -> usize
 {
     let low32 = u32::from_le_bytes(record[..4].try_into().unwrap());
-    (u64::from(low32) % bucket_count as u64) as usize
+    low32 as usize & bucket_mask
 }
 
 fn hash_build_fingerprint(record: &HashBuildRecord) -> u16

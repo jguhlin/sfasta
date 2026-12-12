@@ -795,9 +795,11 @@ impl RecordGroupWriter
     {
         let bucket_count =
             hash_bucket_count_for_entries(self.hash_records.len());
+        debug_assert!(bucket_count.is_power_of_two());
+        let bucket_mask = bucket_count - 1;
         let mut buckets = vec![HashBucket { start: 0, count: 0 }; bucket_count];
         for hash in &self.hash_records {
-            let bucket = hash_build_bucket(hash, bucket_count);
+            let bucket = hash_build_bucket(hash, bucket_mask);
             buckets[bucket].count =
                 buckets[bucket].count.checked_add(1).ok_or_else(|| {
                     io::Error::new(
@@ -824,17 +826,13 @@ impl RecordGroupWriter
         let hashes = std::mem::take(&mut self.hash_records);
         let mut entries: Vec<HashEntryV5Row> =
             vec![[0u8; HASH_ENTRY_ROW_BYTES as usize]; hashes.len()];
-        for (ordinal, hash) in hashes.iter().enumerate() {
-            let bucket = hash_build_bucket(hash, bucket_count);
+        debug_assert_eq!(hashes.len(), entry_count as usize);
+        for (ordinal, hash) in (0..entry_count).zip(&hashes) {
+            let bucket = hash_build_bucket(hash, bucket_mask);
             let entry_index = next_entry[bucket] as usize;
             entries[entry_index] = encode_hash_entry_v5(
                 hash_build_fingerprint(hash),
-                u32::try_from(ordinal).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "record-group hash ordinal exceeds the 32-bit limit",
-                    )
-                })?,
+                ordinal,
             );
             next_entry[bucket] += 1;
         }
