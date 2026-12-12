@@ -33,7 +33,9 @@ def records_from(path):
     with path.open("rb") as source:
         records = []
         for header in source:
-            seq, _, qual = (source.readline().rstrip(b"\r\n") for _ in range(3))
+            seq = source.readline().rstrip(b"\r\n")
+            source.readline()
+            qual = source.readline().rstrip(b"\r\n")
             records.append((header[1:].split()[0], seq, qual))
     return records
 
@@ -58,13 +60,88 @@ def query_batches(reader, ordinals, records):
     return statistics.median(times), sorted(times)[94]
 
 
+def measure_trial(encode, decode, log, env, expected, representative):
+    with log.open("wb") as stderr:
+        conversion = measure(encode, stderr=stderr, env=env)
+    sample = None
+    if representative:
+        found = re.search(
+            r"Trained representative previous-two rANS quality model in ([.\d]+) s",
+            log.read_text(),
+        )
+        if found is None:
+            raise ValueError(f"missing sample timing in {log}")
+        sample = float(found.group(1))
+    if expected is not None:
+        exact_export(decode, expected)
+    return conversion, sample, measure(decode)
+
+
+def read_accounting(sfa, archive, log):
+    stats = subprocess.check_output([sfa, "stats", "--exact", archive], text=True)
+    log.write_text(stats)
+    keys = ("qual_payload", "seq_payload", "qual_chunk_tbl", "seq_chunk_tbl", "dictionaries")
+    return {fields[0]: int(fields[-2]) for line in stats.splitlines()
+            if (fields := line.split()) and fields[0] in keys}
+
+
+def benchmark_corpus(args, path, writer, env, open_reader):
+    corpus = path.stem
+    expected = digest(path)
+    records = records_from(path)
+    rng = random.Random(44)
+    ordinals = [[rng.randrange(len(records)) for _ in range(128)] for _ in range(110)]
+    conversions = {method: [] for method in METHODS}
+    exports = {method: [] for method in METHODS}
+    queries = {method: [] for method in METHODS}
+    samples = []
+    methods = list(METHODS)
+    logs = args.out / "logs"
+    commands = {}
+    for method, flags in METHODS.items():
+        key = f"{corpus}-{method}"
+        archive = args.out / "archives" / f"{key}.sfasta"
+        encode = [args.sfa, "convert", "--profile", args.profile, "--threads", "4",
+                  *flags, "--output", archive, path]
+        decode = [args.sfa, "view", "--strict", "--fastq", "--no-wrap",
+                  "--threads", "4", archive]
+        commands[method] = key, archive, encode, decode
+    for trial in range(args.repeats):
+        shift = trial % len(methods)
+        for method in methods[shift:] + methods[:shift]:
+            key, archive, encode, decode = commands[method]
+            log = logs / f"{key}.{trial}.log"
+            conversion, sample, export = measure_trial(
+                encode, decode, log, env,
+                expected if trial == 0 else None, method == "representative",
+            )
+            conversions[method].append(conversion)
+            if sample is not None:
+                samples.append(sample)
+            exports[method].append(export)
+            reader = open_reader(str(archive), io_backend="pread")
+            queries[method].append(query_batches(reader, ordinals, records))
+
+    geometry = set()
+    for method in methods:
+        key, archive, _, _ = commands[method]
+        accounting = read_accounting(args.sfa, archive, logs / f"{key}.stats")
+        geometry.add((accounting["seq_payload"], accounting.get("seq_chunk_tbl", 0),
+                      accounting.get("qual_chunk_tbl", 0)))
+        writer.writerow([
+            corpus, method, len(records), expected, archive.stat().st_size, accounting["seq_payload"],
+            accounting["qual_payload"], accounting.get("qual_chunk_tbl", 0), accounting.get("dictionaries", 0),
+            statistics.median(conversions[method]), statistics.median(samples) if method == "representative" else "",
+            statistics.median(exports[method]), *(statistics.median(m) for m in zip(*queries[method])),
+        ])
+    assert len(geometry) == 1, (corpus, geometry)
+
+
 def benchmark(args):
     import sfasta
 
-    logs = args.out / "logs"
-    archives = args.out / "archives"
-    logs.mkdir(parents=True, exist_ok=True)
-    archives.mkdir(exist_ok=True)
+    (args.out / "logs").mkdir(parents=True, exist_ok=True)
+    (args.out / "archives").mkdir(exist_ok=True)
     env = dict(os.environ, RUST_LOG="libsfasta::conversion=info")
     with (args.out / "quality-comparison.tsv").open("w", newline="") as output:
         writer = csv.writer(output, delimiter="\t", lineterminator="\n")
@@ -73,61 +150,9 @@ def benchmark(args):
                          "encode_s", "sample_s", "export_s", "batch128_p50_ms", "batch128_p95_ms"])
         for path in args.inputs:
             path = path.resolve()
-            corpus = path.stem
-            expected = digest(path)
-            records = records_from(path)
-            rng = random.Random(44)
-            ordinals = [[rng.randrange(len(records)) for _ in range(128)] for _ in range(110)]
-            conversions = {method: [] for method in METHODS}
-            exports = {method: [] for method in METHODS}
-            queries = {method: [] for method in METHODS}
-            samples = []
-            methods = list(METHODS)
-            for trial in range(args.repeats):
-                shift = trial % len(methods)
-                for method in methods[shift:] + methods[:shift]:
-                    key = f"{corpus}-{method}"
-                    archive = archives / f"{key}.sfasta"
-                    log = logs / f"{key}.{trial}.log"
-                    with log.open("wb") as stderr:
-                        conversions[method].append(measure(
-                            [args.sfa, "convert", "--profile", args.profile, "--threads", "4",
-                             *METHODS[method], "--output", archive, path],
-                            stderr=stderr, env=env,
-                        ))
-                    if method == "representative":
-                        found = re.search(r"Trained representative previous-two rANS quality model in ([.\d]+) s", log.read_text())
-                        if found is None:
-                            raise ValueError(f"missing sample timing in {log}")
-                        samples.append(float(found.group(1)))
-                    decode = [args.sfa, "view", "--strict", "--fastq", "--no-wrap",
-                              "--threads", "4", archive]
-                    if trial == 0:
-                        exact_export(decode, expected)
-                    exports[method].append(measure(decode))
-                    reader = sfasta.Sfasta(str(archive), io_backend="pread")
-                    queries[method].append(query_batches(reader, ordinals, records))
-
-            geometry = set()
-            for method in methods:
-                key = f"{corpus}-{method}"
-                archive = archives / f"{key}.sfasta"
-                stats = subprocess.check_output([args.sfa, "stats", "--exact", archive], text=True)
-                (logs / f"{key}.stats").write_text(stats)
-                accounting = {fields[0]: int(fields[-2]) for line in stats.splitlines()
-                              if (fields := line.split()) and fields[0] in
-                              ("qual_payload", "seq_payload", "qual_chunk_tbl", "seq_chunk_tbl", "dictionaries")}
-                geometry.add((accounting["seq_payload"], accounting.get("seq_chunk_tbl", 0),
-                              accounting.get("qual_chunk_tbl", 0)))
-                writer.writerow([
-                    corpus, method, len(records), expected, archive.stat().st_size, accounting["seq_payload"],
-                    accounting["qual_payload"], accounting.get("qual_chunk_tbl", 0), accounting.get("dictionaries", 0),
-                    statistics.median(conversions[method]), statistics.median(samples) if method == "representative" else "",
-                    statistics.median(exports[method]), *(statistics.median(m) for m in zip(*queries[method])),
-                ])
-            assert len(geometry) == 1, (corpus, geometry)
+            benchmark_corpus(args, path, writer, env, sfasta.Sfasta)
             output.flush()
-            print(f"{corpus} verified", flush=True)
+            print(f"{path.stem} verified", flush=True)
 
 
 if __name__ == "__main__":
