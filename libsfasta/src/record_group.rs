@@ -70,6 +70,7 @@ const PROTEIN_LIKE_MAX_RECORD_LEN: u32 = 8 * 1024;
 const MAX_RECORDS_PER_GROUP: usize = 4096;
 const HASH_BUCKET_TARGET: u64 = 128;
 const HASH_FULL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const HASH_IO_BUFFER_BYTES: usize = 8 * 1024;
 const HASH_RANDOM_READ_AMPLIFICATION_BYTES: usize = 8 * 1024;
 const DECODED_LANE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DECODED_LANE_CACHE_MAX_ENTRIES: usize = 4096;
@@ -790,11 +791,63 @@ struct HashBucket
     count: u32,
 }
 
+impl HashBucket
+{
+    fn decode(row: &[u8]) -> Self
+    {
+        Self {
+            start: u32::from_le_bytes(row[..4].try_into().unwrap()),
+            count: u32::from_le_bytes(row[4..8].try_into().unwrap()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HashEntry
 {
     fingerprint: u32,
     ordinal: u32,
+}
+
+impl HashEntry
+{
+    fn decode(row: &[u8], policy: HashFingerprintPolicy) -> Self
+    {
+        let ordinal_offset = row.len() - 4;
+        let fingerprint = match policy {
+            HashFingerprintPolicy::LegacyFp32 => {
+                u32::from_le_bytes(row[..4].try_into().unwrap())
+            }
+            HashFingerprintPolicy::Fp16 => {
+                u32::from(u16::from_le_bytes(row[..2].try_into().unwrap()))
+            }
+        };
+        let ordinal = u32::from_le_bytes(
+            row[ordinal_offset..].try_into().unwrap(),
+        );
+        Self { fingerprint, ordinal }
+    }
+}
+
+fn read_hash_rows<T>(
+    input: &mut impl Read,
+    count: usize,
+    width: usize,
+    mut decode: impl FnMut(&[u8]) -> io::Result<T>,
+) -> io::Result<Vec<T>>
+{
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count).map_err(io::Error::other)?;
+    let mut scratch = [0; HASH_IO_BUFFER_BYTES];
+    while rows.len() < count {
+        let batch = (count - rows.len()).min(scratch.len() / width);
+        let bytes = &mut scratch[..batch * width];
+        input.read_exact(bytes)?;
+        for row in bytes.chunks_exact(width) {
+            rows.push(decode(row)?);
+        }
+    }
+    Ok(rows)
 }
 
 #[derive(Debug, Clone)]
@@ -2088,65 +2141,69 @@ impl RecordGroupStore
             return Ok(vec![Vec::new(); ids.len()]);
         }
 
-        let hashes = ids
+        let mut queries = ids
             .iter()
-            .map(|id| {
+            .enumerate()
+            .map(|(index, id)| {
                 let hash = xxh3_64(id.as_bytes());
                 (
                     (hash % self.hash_bucket_count as u64) as usize,
                     self.hash_fingerprint_policy.fingerprint(hash),
+                    index,
                 )
             })
             .collect::<Vec<_>>();
-        let mut bucket_indices = hashes
-            .iter()
-            .map(|(bucket_idx, _)| *bucket_idx)
-            .collect::<Vec<_>>();
-        bucket_indices.sort_unstable();
-        bucket_indices.dedup();
-        let missing_bucket_rows = bucket_indices
-            .iter()
-            .filter(|bucket_idx| !self.bucket_rows.contains_key(bucket_idx))
-            .count();
-        let bucket_table_bytes = self.hash_bucket_count.saturating_mul(8);
+        queries.sort_unstable_by_key(|query| query.0);
+        let by_bucket = queries.chunk_by(|left, right| left.0 == right.0);
+        let (bucket_count, missing_bucket_rows) = by_bucket.clone().fold(
+            (0usize, 0usize),
+            |(count, missing), group| {
+                let absent = self.buckets.is_none()
+                    && !self.bucket_rows.contains_key(&group[0].0);
+                (count + 1, missing + usize::from(absent))
+            },
+        );
+        self.prepare_hash_lookup(input, bucket_count, missing_bucket_rows)?;
+
+        let mut out = vec![Vec::new(); ids.len()];
+        for group in by_bucket {
+            let entries = self.load_hash_bucket_entries(input, group[0].0)?;
+            for &(_, fingerprint, index) in group {
+                out[index].extend(entries.iter().filter_map(|entry| {
+                    (entry.fingerprint == fingerprint).then_some(entry.ordinal)
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    fn prepare_hash_lookup(
+        &mut self,
+        input: &mut (impl Read + Seek),
+        bucket_count: usize,
+        missing_bucket_rows: usize,
+    ) -> io::Result<()>
+    {
+        let bucket_table_bytes = self.hash_bucket_count
+            .saturating_mul(HASH_BUCKET_ROW_BYTES as usize);
         if self.buckets.is_none()
-            && self
-                .bucket_rows
-                .len()
+            && self.bucket_rows.len()
                 .saturating_add(missing_bucket_rows)
                 .saturating_mul(HASH_RANDOM_READ_AMPLIFICATION_BYTES)
                 >= bucket_table_bytes
         {
             self.load_hash_buckets(input)?;
         }
-        let entry_table_bytes = self.hash_entry_count.saturating_mul(
-            usize::try_from(self.hash_entry_row_bytes).unwrap_or(usize::MAX),
-        );
-        let sparse_read_bytes = bucket_indices
-            .len()
+        let entry_table_bytes = self.hash_entry_count
+            .saturating_mul(self.hash_fingerprint_policy.row_bytes() as usize);
+        let sparse_read_bytes = bucket_count
             .saturating_mul(HASH_RANDOM_READ_AMPLIFICATION_BYTES);
         if entry_table_bytes <= HASH_FULL_CACHE_MAX_BYTES
             && sparse_read_bytes >= entry_table_bytes.saturating_mul(3)
         {
             self.load_full_hash_entries(input)?;
-        } else {
-            for &bucket_idx in &bucket_indices {
-                self.load_hash_bucket_entries(input, bucket_idx)?;
-            }
         }
-
-        let mut out = vec![Vec::new(); ids.len()];
-        for (query_idx, &(bucket_idx, fingerprint)) in hashes.iter().enumerate()
-        {
-            let entries = self.load_hash_bucket_entries(input, bucket_idx)?;
-            for entry in entries {
-                if entry.fingerprint != fingerprint {
-                    continue;
-                }
-                out[query_idx].push(entry.ordinal);
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
     fn load_hash_buckets<R>(&mut self, input: &mut R) -> io::Result<()>
@@ -2170,13 +2227,10 @@ impl RecordGroupStore
             ));
         }
 
-        let mut buckets = Vec::with_capacity(bucket_count);
-        for _ in 0..bucket_count {
-            buckets.push(HashBucket {
-                start: read_u32(input)?,
-                count: read_u32(input)?,
-            });
-        }
+        let buckets = read_hash_rows(
+            input, bucket_count, HASH_BUCKET_ROW_BYTES as usize,
+            |row| Ok(HashBucket::decode(row)),
+        )?;
         let mut expected_start = 0usize;
         for bucket in &buckets {
             if bucket.start as usize != expected_start {
@@ -2269,10 +2323,9 @@ impl RecordGroupStore
                 )
             })?;
         input.seek(SeekFrom::Start(byte_offset))?;
-        let bucket = HashBucket {
-            start: read_u32(input)?,
-            count: read_u32(input)?,
-        };
+        let mut row = [0; HASH_BUCKET_ROW_BYTES as usize];
+        input.read_exact(&mut row)?;
+        let bucket = HashBucket::decode(&row);
         let end = (bucket.start as usize)
             .checked_add(bucket.count as usize)
             .ok_or_else(|| {
@@ -2331,26 +2384,7 @@ impl RecordGroupStore
                     )
                 })?;
             input.seek(SeekFrom::Start(byte_offset))?;
-            let mut entries = Vec::with_capacity(bucket.count as usize);
-            for _ in 0..bucket.count {
-                let entry = match self.hash_fingerprint_policy {
-                    HashFingerprintPolicy::LegacyFp32 => HashEntry {
-                        fingerprint: read_u32(input)?,
-                        ordinal: read_u32(input)?,
-                    },
-                    HashFingerprintPolicy::Fp16 => HashEntry {
-                        fingerprint: u32::from(read_u16(input)?),
-                        ordinal: read_u32(input)?,
-                    },
-                };
-                if u64::from(entry.ordinal) >= self.record_count {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group hash entry ordinal is out of range",
-                    ));
-                }
-                entries.push(entry);
-            }
+            let entries = self.read_hash_entries(input, bucket.count as usize)?;
             self.bucket_entries.insert(bucket_idx, entries);
         }
 
@@ -2370,55 +2404,29 @@ impl RecordGroupStore
         }
         self.load_hash_buckets(input)?;
         input.seek(SeekFrom::Start(self.hash_entries_offset))?;
-        let row_bytes =
-            usize::try_from(self.hash_entry_row_bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash row size exceeds platform limits",
-                )
-            })?;
-        let encoded_len = self
-            .hash_entry_count
-            .checked_mul(row_bytes)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash entry table length overflow",
-                )
-            })?;
-        let mut encoded = vec![0u8; encoded_len];
-        input.read_exact(&mut encoded)?;
-        let mut entries = Vec::with_capacity(self.hash_entry_count);
-        for bytes in encoded.chunks_exact(row_bytes) {
-            let entry = match self.hash_fingerprint_policy {
-                HashFingerprintPolicy::LegacyFp32 => HashEntry {
-                    fingerprint: u32::from_le_bytes(
-                        bytes[..4].try_into().unwrap(),
-                    ),
-                    ordinal: u32::from_le_bytes(
-                        bytes[4..8].try_into().unwrap(),
-                    ),
-                },
-                HashFingerprintPolicy::Fp16 => HashEntry {
-                    fingerprint: u32::from(u16::from_le_bytes(
-                        bytes[..2].try_into().unwrap(),
-                    )),
-                    ordinal: u32::from_le_bytes(
-                        bytes[2..6].try_into().unwrap(),
-                    ),
-                },
-            };
+        let entries = self.read_hash_entries(input, self.hash_entry_count)?;
+        self.bucket_entries.clear();
+        self.full_hash_entries = Some(entries);
+        Ok(())
+    }
+
+    fn read_hash_entries(
+        &self,
+        input: &mut impl Read,
+        count: usize,
+    ) -> io::Result<Vec<HashEntry>>
+    {
+        let policy = self.hash_fingerprint_policy;
+        read_hash_rows(input, count, policy.row_bytes() as usize, |row| {
+            let entry = HashEntry::decode(row, policy);
             if u64::from(entry.ordinal) >= self.record_count {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "record-group hash entry ordinal is out of range",
                 ));
             }
-            entries.push(entry);
-        }
-        self.bucket_entries.clear();
-        self.full_hash_entries = Some(entries);
-        Ok(())
+            Ok(entry)
+        })
     }
 
     pub fn lookup_query_hits_by_group<R>(
@@ -4624,13 +4632,6 @@ fn read_u8<R: Read>(input: &mut R) -> io::Result<u8>
     let mut value = [0; 1];
     input.read_exact(&mut value)?;
     Ok(value[0])
-}
-
-fn read_u16<R: Read>(input: &mut R) -> io::Result<u16>
-{
-    let mut value = [0; 2];
-    input.read_exact(&mut value)?;
-    Ok(u16::from_le_bytes(value))
 }
 
 fn read_u32<R: Read>(input: &mut R) -> io::Result<u32>
@@ -7300,6 +7301,59 @@ mod tests
                 Some(ordinal as u32),
             );
         }
+    }
+
+    #[test]
+    fn hash_rows_are_read_in_bounded_blocks()
+    {
+        struct CountingReader<'a> {
+            input: Cursor<&'a [u8]>,
+            reads: usize,
+        }
+
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.input.read(output)
+            }
+        }
+
+        for policy in [HashFingerprintPolicy::LegacyFp32, HashFingerprintPolicy::Fp16] {
+            let width = policy.row_bytes() as usize;
+            let count = HASH_IO_BUFFER_BYTES / width + 7;
+            let expected = 0xabcdu32;
+            let bytes = (0..count as u32).flat_map(|ordinal| {
+                let mut row = expected.to_le_bytes()[..width - 4].to_vec();
+                row.extend_from_slice(&ordinal.to_le_bytes());
+                row
+            }).collect::<Vec<_>>();
+            let decode = |row: &[u8]| Ok(HashEntry::decode(row, policy));
+            let mut input = CountingReader {
+                input: Cursor::new(bytes.as_slice()),
+                reads: 0,
+            };
+            let rows = read_hash_rows(&mut input, count, width, decode).unwrap();
+            assert_eq!(input.reads, 2);
+            for (ordinal, row) in rows.into_iter().enumerate() {
+                assert_eq!(row.fingerprint, expected);
+                assert_eq!(row.ordinal, ordinal as u32);
+            }
+            let mut truncated = Cursor::new(&bytes[..bytes.len() - 1]);
+            let err = read_hash_rows(&mut truncated, count, width, decode).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        let bytes = [0; HASH_IO_BUFFER_BYTES];
+        let mut input = CountingReader {
+            input: Cursor::new(&bytes),
+            reads: 0,
+        };
+        let width = HASH_BUCKET_ROW_BYTES as usize;
+        let buckets = read_hash_rows(&mut input, bytes.len() / width, width, |row| {
+            Ok(HashBucket::decode(row))
+        }).unwrap();
+        assert_eq!(buckets.len(), bytes.len() / width);
+        assert_eq!(input.reads, 1);
     }
 
     #[test]
