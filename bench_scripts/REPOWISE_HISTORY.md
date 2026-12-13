@@ -62,6 +62,10 @@ under `target/repowise-audit/` in the local workspace.
 | 33 inspection and conversion diagnostics | `01b22fb` | `9675190` | Held | 0.64.0 / 48 | 6.29 | +0.12 | 7.86 | +0.09 |
 | 34 parallel window batches | `969345f` | `930b205` | Held | 0.64.0 / 48 | 6.21 | +0.04 | 7.81 | +0.04 |
 | 34 direct iteration | `5bc0b94` | `930b205` | Held | 0.64.0 / 48 | 6.21 | +0.04 | 7.81 | +0.04 |
+| 35 planner module | `6b9f2de` | `47a1b34` | Held | 0.64.0 / 48 | 6.22 | +0.05 | 7.81 | +0.04 |
+| 35 planner and archive stats | `e750357` | `47a1b34` | Held | 0.64.0 / 48 | 6.27 | +0.10 | 7.87 | +0.10 |
+| 35 archive stats | `18b3a20` | `47a1b34` | Landed | 0.64.0 / 48 | 6.22 | +0.05 | 7.82 | +0.05 |
+| 35 conversion diagnostics | `22598e9` | `18b3a20` | Held | 0.64.0 / 48 | 6.23 | +0.01 | 7.83 | +0.01 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -357,3 +361,31 @@ Both revisions matched reused-session and path-based retrieval results and
 passed all 332 workspace tests, including seven FUSE tests. The preload
 translator builds matched byte for byte and the installed checksums
 matched. Raw results are in `target/repowise-audit/pass34-bench/`.
+
+Pass 35 checked two ways to recover the window batch speedup. Callgrind
+counted about 838.8 million instructions in single-threaded FASTA conversion
+with both the baseline and the held pass 34 CLI. Thin LTO increased the
+baseline conversion wall time by 4.48–5.01%.
+
+Moving the planner into a private module cut 16,384-window batch wall time
+by 51.33–52.24% and brought the final FASTA wall and CPU measurements
+within 1%. Single-threaded FASTQ conversion took 3.75–5.57% longer in two
+confirmations. Adding the accounting change to that planner also slowed
+fast NovaSeq stats by 6.66–8.93% in two confirmations. Both stayed on hold.
+
+The standalone accounting change landed. The indexed legacy stats command
+took 3.64–6.89% less wall time in the longer confirmations, and tracing
+showed header index loads fall from two to one. Focused rechecks put fast
+NovaSeq stats and the four-worker reused-session guard within 1% on
+two core sets. FASTA and FASTQ conversion, export, and FUSE guards passed.
+
+Splitting conversion diagnostics cleared its findings and preserved the
+debug output. Single-threaded FASTQ conversion took 2.62–3.47% longer
+against the landed accounting revision in two interleaved confirmations.
+The same-binary controls stayed within 0.53% on wall time. The diagnostics
+revision stayed on hold.
+
+The landed revision passed 332 workspace tests, 11 release Python binding
+tests, 13 timestamp-normalized archive cases, and full ONT FASTQ export
+parity. Stats output and error diagnostics matched. Installed checksums
+matched. Raw results are in `target/repowise-audit/pass35-bench/`.
