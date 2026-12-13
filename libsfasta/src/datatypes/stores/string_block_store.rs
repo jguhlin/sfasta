@@ -445,6 +445,12 @@ impl StringBlockStore
         Ok(self.get(in_buf, &locs))
     }
 
+    pub(crate) fn encoded_record_index_len(&self) -> u64 {
+        self.record_index
+            .as_ref()
+            .map_or(0, PagedArray::encoded_total_len)
+    }
+
     pub fn record_index_pos(&self) -> u64
     {
         self.record_index_pos

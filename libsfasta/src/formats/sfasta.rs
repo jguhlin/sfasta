@@ -12,7 +12,6 @@ use std::{
 
 use crate::{
     datatypes::CompressionProfile,
-    index::paged_array::PagedArray,
     io::{MmapReader, PreadReader},
     libcompression::CompressionConfig,
     record_group::{
@@ -865,17 +864,7 @@ where
         offset,
         Some(stream_compression),
     )?;
-    let record_index_bytes = if store.record_index_pos() > 0 {
-        let record_index =
-            PagedArray::<crate::index::fixed_width::OffsetOnly>::from_buffer(
-                input,
-                store.record_index_pos(),
-            )
-            .map_err(|e| e.to_string())?;
-        record_index.encoded_total_len()
-    } else {
-        0
-    };
+    let record_index_bytes = store.encoded_record_index_len();
     stats.record_index_bytes = record_index_bytes;
     stats.total_bytes = stats.total_bytes.saturating_add(record_index_bytes);
     Ok(stats)
@@ -1048,82 +1037,52 @@ fn inspect_open_sfasta(
     let file_bytes = file.metadata().map_err(|error| error.to_string())?.len();
     let mut input = std::io::BufReader::new(file);
 
-    let mut magic = [0u8; 6];
-    input.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if &magic != b"sfasta" {
-        return Err("Invalid SFASTA magic header".to_string());
-    }
-
-    let version = read_u64_le(&mut input).map_err(|e| e.to_string())?;
-    if version != SFASTA_FORMAT_VERSION {
-        return Err(format!(
-            "Unsupported SFASTA version {version}; expected {}",
-            SFASTA_FORMAT_VERSION
-        ));
-    }
-
-    let header = ParsedArchiveHeader::read(&mut input).map_err(|error| {
-        format!("Unsupported SFASTA header layout for version 1: {error}")
-    })?;
+    let (version, header, header_bytes) =
+        read_inspection_header(&mut input, file_bytes)?;
     let directory = &header.directory;
-    directory.sanity_check(file_bytes)?;
-    let header_bytes =
-        input.stream_position().map_err(|error| error.to_string())?;
     let active_profile = header.active_profile();
     let record_group_offset = header.record_group_offset();
 
-    let sequences =
-        if directory.sequences_loc > 0 && record_group_offset.is_none() {
-            let offset = directory.sequences_loc;
-            Some(inspect_block_store(
+    let sequences = (directory.sequences_loc > 0
+        && record_group_offset.is_none())
+    .then(|| {
+        inspect_block_store(
+            &mut input,
+            directory.sequences_loc,
+            &active_profile.data.sequence,
+        )
+    })
+    .transpose()?;
+    let ids = (directory.ids_loc > 0)
+        .then(|| inspect_ordinal_id_store(&mut input, directory.ids_loc))
+        .transpose()?;
+    let headers = (directory.headers_loc > 0)
+        .then(|| {
+            inspect_string_store(
                 &mut input,
-                offset,
-                &active_profile.data.sequence,
-            )?)
-        } else {
-            None
-        };
-
-    let ids = if directory.ids_loc > 0 {
-        let offset = directory.ids_loc;
-        Some(inspect_ordinal_id_store(&mut input, offset)?)
-    } else {
-        None
-    };
-
-    let headers = if directory.headers_loc > 0 {
-        let offset = directory.headers_loc;
-        Some(inspect_string_store(
-            &mut input,
-            offset,
-            &active_profile.data.headers,
-        )?)
-    } else {
-        None
-    };
-
-    let scores = if directory.scores_loc > 0 {
-        let offset = directory.scores_loc;
-        Some(inspect_block_store(
-            &mut input,
-            offset,
-            &active_profile.data.quality,
-        )?)
-    } else {
-        None
-    };
-
-    let masking = if directory.masking_loc > 0 {
-        let offset = directory.masking_loc;
-        Some(inspect_block_store(
-            &mut input,
-            offset,
-            &active_profile.data.masking,
-        )?)
-    } else {
-        None
-    };
-
+                directory.headers_loc,
+                &active_profile.data.headers,
+            )
+        })
+        .transpose()?;
+    let scores = (directory.scores_loc > 0)
+        .then(|| {
+            inspect_block_store(
+                &mut input,
+                directory.scores_loc,
+                &active_profile.data.quality,
+            )
+        })
+        .transpose()?;
+    let masking = (directory.masking_loc > 0)
+        .then(|| {
+            inspect_block_store(
+                &mut input,
+                directory.masking_loc,
+                &active_profile.data.masking,
+            )
+        })
+        .transpose()?;
     let seqlocs = (directory.seqlocs_loc > 0)
         .then(|| {
             inspect_seqlocs(
@@ -1168,6 +1127,33 @@ fn inspect_open_sfasta(
         accounted_bytes,
         residual_bytes: file_bytes.saturating_sub(accounted_bytes),
     })
+}
+
+fn read_inspection_header(
+    input: &mut (impl Read + Seek),
+    file_bytes: u64,
+) -> Result<(u64, ParsedArchiveHeader, u64), String> {
+    let mut magic = [0u8; 6];
+    input.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != b"sfasta" {
+        return Err("Invalid SFASTA magic header".to_string());
+    }
+
+    let version = read_u64_le(input).map_err(|e| e.to_string())?;
+    if version != SFASTA_FORMAT_VERSION {
+        return Err(format!(
+            "Unsupported SFASTA version {version}; expected {}",
+            SFASTA_FORMAT_VERSION
+        ));
+    }
+
+    let header = ParsedArchiveHeader::read(input).map_err(|error| {
+        format!("Unsupported SFASTA header layout for version 1: {error}")
+    })?;
+    header.directory.sanity_check(file_bytes)?;
+    let header_bytes =
+        input.stream_position().map_err(|error| error.to_string())?;
+    Ok((version, header, header_bytes))
 }
 
 fn inspect_seqlocs<R: Read + Seek + BufRead>(
