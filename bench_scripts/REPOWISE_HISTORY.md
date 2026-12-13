@@ -58,6 +58,8 @@ under `target/repowise-audit/` in the local workspace.
 | 30 legacy lookup and compact length tests | `15e7963` | `484e742` | Landed | 0.64.0 / 48 | 6.12 | +0.03 | 7.73 | +0.06 |
 | 31 CRAM benchmark harness | `a8808f5` | `cd81dba` | Landed | 0.64.0 / 48 | 6.15 | +0.03 | 7.75 | +0.02 |
 | 32 random-window benchmark input | `e1b557d` | `053099d` | Landed | 0.64.0 / 48 | 6.17 | +0.02 | 7.77 | +0.02 |
+| 33 archive inspection | `a511d74` | `9675190` | Held | 0.64.0 / 48 | 6.28 | +0.11 | 7.85 | +0.08 |
+| 33 inspection and conversion diagnostics | `01b22fb` | `9675190` | Held | 0.64.0 / 48 | 6.29 | +0.12 | 7.86 | +0.09 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -317,3 +319,21 @@ release builds produced byte-identical CLI and translator binaries.
 Conversion, export, lookup, and FUSE copy and seek checks passed.
 The installed checksums matched. Raw results are in
 `target/repowise-audit/pass32-bench/`.
+
+Pass 33 moved archive inspection into its own module and reused the loaded
+legacy header index. The combined revision also split conversion diagnostics
+by layout. Both passed the high-severity gate. Tracing showed header index
+loads fell from two to one per stats invocation. In two ten-pair
+confirmations, the combined revision took 7.03–7.64% less wall time on the
+indexed legacy fixture.
+
+Single-threaded FASTA conversion took 2.20–3.98% longer with the combined
+revision and 3.97–5.05% longer with just the library change. The corresponding
+same-binary controls stayed within 0.87% on this workload. Both revisions
+stayed on hold under the 1% speed guard.
+
+Both revisions passed all 332 workspace tests, including seven FUSE tests.
+Fast and exact stats output, malformed archive diagnostics, conversion
+debug output, the 13 timestamp-normalized archive cases, and the full ONT
+FASTQ export matched the baseline. The installed checksums matched. Raw
+results are in `target/repowise-audit/pass33-bench/`.
