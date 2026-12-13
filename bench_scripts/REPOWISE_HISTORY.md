@@ -70,6 +70,7 @@ under `target/repowise-audit/` in the local workspace.
 | 36 AVX2 nibble lookup | `c813748` | `cbc2000` | Held | 0.64.0 / 48 | 6.23 | +0.01 | 7.82 | +0.00 |
 | 36 packing and ordinal-window planner | `33452a8` | `020e728` | Held | 0.64.0 / 48 | 6.28 | +0.05 | 7.87 | +0.05 |
 | 36 packing and conversion diagnostics | `13420bd` | `020e728` | Held | 0.64.0 / 48 | 6.24 | +0.01 | 7.84 | +0.02 |
+| 37 record-group unit test module | `90ed950` | `202c40e` | Landed | 0.64.0 / 48 | 6.56 | +0.34 | 8.04 | +0.22 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -426,3 +427,19 @@ revisions matched the 13 timestamp-normalized archive cases. The original
 packing and diagnostics revisions also passed 11 release Python binding
 tests and matched the full ONT FASTQ export. The installed checksums
 matched. Raw results are in `target/repowise-audit/pass36-bench/`.
+
+Pass 37 moved 52 record-group unit tests and their private fixtures into
+the record-group test module. All discovered test names matched the
+baseline. The production code-shape score rose from 7.82 to 8.04 and the
+high-severity gate passed.
+
+Matched Fat LTO release builds produced byte-identical CLI, preload
+translator, and Python extension binaries. The standalone query and
+window probes matched after removing static symbols and build IDs. Paired
+lookup runs showed no repeatable slowdown above 1%.
+
+All 332 workspace tests passed, including seven FUSE tests, along with
+11 release Python binding tests. All 13 timestamp-normalized archive cases
+and the full ONT FASTQ export matched. Conversion, stats, lookup, and
+preload copy and seek checks passed. The installed checksums matched.
+Raw results are in `target/repowise-audit/pass37-bench/`.
