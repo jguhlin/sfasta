@@ -60,6 +60,8 @@ under `target/repowise-audit/` in the local workspace.
 | 32 random-window benchmark input | `e1b557d` | `053099d` | Landed | 0.64.0 / 48 | 6.17 | +0.02 | 7.77 | +0.02 |
 | 33 archive inspection | `a511d74` | `9675190` | Held | 0.64.0 / 48 | 6.28 | +0.11 | 7.85 | +0.08 |
 | 33 inspection and conversion diagnostics | `01b22fb` | `9675190` | Held | 0.64.0 / 48 | 6.29 | +0.12 | 7.86 | +0.09 |
+| 34 parallel window batches | `969345f` | `930b205` | Held | 0.64.0 / 48 | 6.21 | +0.04 | 7.81 | +0.04 |
+| 34 direct iteration | `5bc0b94` | `930b205` | Held | 0.64.0 / 48 | 6.21 | +0.04 | 7.81 | +0.04 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -337,3 +339,21 @@ Fast and exact stats output, malformed archive diagnostics, conversion
 debug output, the 13 timestamp-normalized archive cases, and the full ONT
 FASTQ export matched the baseline. The installed checksums matched. Raw
 results are in `target/repowise-audit/pass33-bench/`.
+
+Pass 34 assigned contiguous ranges directly to ordinal-window workers and
+cleared the planner finding. Both versions reduced allocations from 16,442
+to five in the 16,384-request planner probe. Worker assignments matched
+across 3,612 cases, including both sides of the sharding threshold.
+
+In two ten-pair confirmations per revision, the four-worker reused-session
+batch took 59.38–59.76% less wall time, with same-binary controls within
+0.92%. The 4,096-window NovaSeq and ONT batches took 2.11–3.42% less time.
+
+Single-threaded FASTA conversion took 3.88–4.00% longer with the first
+revision and 3.94–4.62% longer with direct iteration. Both revisions stayed
+on hold under the 1% speed guard.
+
+Both revisions matched reused-session and path-based retrieval results and
+passed all 332 workspace tests, including seven FUSE tests. The preload
+translator builds matched byte for byte and the installed checksums
+matched. Raw results are in `target/repowise-audit/pass34-bench/`.
