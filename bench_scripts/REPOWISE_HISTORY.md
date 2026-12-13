@@ -66,6 +66,10 @@ under `target/repowise-audit/` in the local workspace.
 | 35 planner and archive stats | `e750357` | `47a1b34` | Held | 0.64.0 / 48 | 6.27 | +0.10 | 7.87 | +0.10 |
 | 35 archive stats | `18b3a20` | `47a1b34` | Landed | 0.64.0 / 48 | 6.22 | +0.05 | 7.82 | +0.05 |
 | 35 conversion diagnostics | `22598e9` | `18b3a20` | Held | 0.64.0 / 48 | 6.23 | +0.01 | 7.83 | +0.01 |
+| 36 AVX2 masked DNA packing | `020e728` | `cbc2000` | Held | 0.64.0 / 48 | 6.23 | +0.01 | 7.82 | +0.00 |
+| 36 AVX2 nibble lookup | `c813748` | `cbc2000` | Held | 0.64.0 / 48 | 6.23 | +0.01 | 7.82 | +0.00 |
+| 36 packing and ordinal-window planner | `33452a8` | `020e728` | Held | 0.64.0 / 48 | 6.28 | +0.05 | 7.87 | +0.05 |
+| 36 packing and conversion diagnostics | `13420bd` | `020e728` | Held | 0.64.0 / 48 | 6.24 | +0.01 | 7.84 | +0.02 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -389,3 +393,36 @@ The landed revision passed 332 workspace tests, 11 release Python binding
 tests, 13 timestamp-normalized archive cases, and full ONT FASTQ export
 parity. Stats output and error diagnostics matched. Installed checksums
 matched. Raw results are in `target/repowise-audit/pass35-bench/`.
+
+Pass 36 tested AVX2 masked DNA packing for blocks of 32 uppercase bases.
+The scalar path handles exceptions and partial blocks. The original
+revision cut single-threaded conversion wall time by 9.10–9.49% on the
+variable-length FASTQ fixture, 6.06–7.63% on the NovaSeq prefix, and
+22.79–23.80% on the FASTA fixture in two ten-pair confirmations. The DNA
+packing probe took 91–92% less time on canonical DNA and 49–50% less on
+DNA with sparse exceptions. The 32 KiB and 1 MiB RNA rechecks cleared the
+slowdown guard.
+
+Longer timings brought the original four-worker NovaSeq window lookup
+within the slowdown guard. Fast NovaSeq stats took 4.22–6.64% longer on two
+core sets, with same-binary wall controls of −0.62% and +0.13%. The nibble
+lookup variant cut variable-length FASTQ conversion wall time by 8.36–8.47%
+and had two four-worker NovaSeq lookup runs that took 2.38–3.47% longer.
+Its stats results varied across core sets. Both packing revisions stayed
+on hold under the 1% speed guard.
+
+The planner cut elapsed time for a reused-session batch of 16,384 ordinal
+windows by 51.95–57.43% in two confirmations with same-binary controls
+within 1%. All 3,612 worker assignments matched. Two single-threaded FASTA
+timings took 1.02–1.79% longer than the original packing revision. The
+diagnostics revision matched debug output and kept the single-threaded
+conversion gains. Its legacy lookup checks varied across core sets. Both
+follow-up revisions stayed on hold with packing.
+
+All four candidates passed the high-severity gate. Both packing revisions
+and the diagnostics revision passed 334 workspace tests, including seven
+FUSE tests. The non-SIMD masked-packing tests passed. Both packing
+revisions matched the 13 timestamp-normalized archive cases. The original
+packing and diagnostics revisions also passed 11 release Python binding
+tests and matched the full ONT FASTQ export. The installed checksums
+matched. Raw results are in `target/repowise-audit/pass36-bench/`.
