@@ -129,7 +129,7 @@ fn read_decompressor_into<R: Read>(
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
 #[cfg(feature = "simd")]
-use pulp::{Arch, Simd, WithSimd};
+use pulp::Arch;
 
 #[cfg(feature = "openzl")]
 use rust_openzl_sys as openzl_sys;
@@ -346,40 +346,26 @@ const fn ascii_upper_byte(value: u8) -> u8
     }
 }
 
-const fn build_pack2_masked_code_table() -> [u8; 256]
+// The low bits hold the packed code. Bit 7 marks a byte to restore verbatim.
+const PACK2_ESCAPE: u8 = 0x80;
+
+const fn build_pack2_masked_table(fourth: u8) -> [u8; 256]
 {
     let mut table = [0u8; 256];
     let mut idx = 0usize;
     while idx < 256 {
-        let upper = ascii_upper_byte(idx as u8);
-        table[idx] = match upper {
+        let base = idx as u8;
+        let code = match ascii_upper_byte(base) {
             b'C' => 1,
             b'G' => 2,
             b'T' | b'U' => 3,
             _ => 0,
         };
-        idx += 1;
-    }
-    table
-}
-
-const fn build_pack2_masked_escape_table() -> [bool; 256]
-{
-    let mut table = [true; 256];
-    let mut idx = 0usize;
-    while idx < 256 {
-        table[idx] = !matches!(idx as u8, b'A' | b'C' | b'G' | b'T');
-        idx += 1;
-    }
-    table
-}
-
-const fn build_pack2_masked_rna_escape_table() -> [bool; 256]
-{
-    let mut table = [true; 256];
-    let mut idx = 0usize;
-    while idx < 256 {
-        table[idx] = !matches!(idx as u8, b'A' | b'C' | b'G' | b'U');
+        table[idx] = if matches!(base, b'A' | b'C' | b'G') || base == fourth {
+            code
+        } else {
+            code | PACK2_ESCAPE
+        };
         idx += 1;
     }
     table
@@ -412,11 +398,8 @@ const fn build_unpack2_quad_table(fourth: u8) -> [[u8; 4]; 256]
     table
 }
 
-const PACK2_MASKED_CODE_TABLE: [u8; 256] = build_pack2_masked_code_table();
-const PACK2_MASKED_ESCAPE_TABLE: [bool; 256] =
-    build_pack2_masked_escape_table();
-const PACK2_MASKED_RNA_ESCAPE_TABLE: [bool; 256] =
-    build_pack2_masked_rna_escape_table();
+const PACK2_DNA_TABLE: [u8; 256] = build_pack2_masked_table(b'T');
+const PACK2_RNA_TABLE: [u8; 256] = build_pack2_masked_table(b'U');
 const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'T');
 const UNPACK2_RNA_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'U');
 
@@ -557,238 +540,64 @@ fn unpack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
 fn pack_nucleotides_2bit_masked(input: &[u8])
 -> Result<Vec<u8>, std::io::Error>
 {
-    let mut output =
-        Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
-    output.extend_from_slice(
-        &(u32::try_from(input.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "input too long for masked 2-bit packing",
-            )
-        })?)
-        .to_le_bytes(),
-    );
-
-    let mut escapes = Vec::new();
-    output.reserve(input.len().div_ceil(4));
-    pack_nucleotides_2bit_masked_fast(input, &mut output, &mut escapes)?;
-
-    output.extend_from_slice(
-        &(u32::try_from(escapes.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "too many masked 2-bit escapes",
-            )
-        })?)
-        .to_le_bytes(),
-    );
-
-    let mut prev_index = 0u32;
-    for (idx, base) in escapes {
-        encode_varint_u64(
-            u64::from(idx.saturating_sub(prev_index)),
-            &mut output,
-        );
-        output.push(base);
-        prev_index = idx;
-    }
-
-    Ok(output)
+    pack_nucleotides_2bit_masked_with_table(input, &PACK2_DNA_TABLE)
 }
 
 fn pack_nucleotides_2bit_masked_rna(
     input: &[u8],
 ) -> Result<Vec<u8>, std::io::Error>
 {
-    let mut output =
-        Vec::with_capacity(8 + (input.len() / 2).saturating_add(1));
-    output.extend_from_slice(
-        &(u32::try_from(input.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "input too long for RNA masked 2-bit packing",
-            )
-        })?)
-        .to_le_bytes(),
-    );
+    pack_nucleotides_2bit_masked_with_table(input, &PACK2_RNA_TABLE)
+}
 
+fn pack_nucleotides_2bit_masked_with_table(
+    input: &[u8],
+    table: &[u8; 256],
+) -> io::Result<Vec<u8>>
+{
+    let len = u32::try_from(input.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "input too long for masked 2-bit packing",
+        )
+    })?;
+    let mut output = Vec::with_capacity(8 + input.len().div_ceil(4));
+    output.extend_from_slice(&len.to_le_bytes());
     let mut escapes = Vec::new();
-    output.reserve(input.len().div_ceil(4));
-    pack_nucleotides_2bit_masked_scalar_with_tables(
-        input,
-        0,
-        &mut output,
-        &mut escapes,
-        &PACK2_MASKED_CODE_TABLE,
-        &PACK2_MASKED_RNA_ESCAPE_TABLE,
-    )?;
-
-    output.extend_from_slice(
-        &(u32::try_from(escapes.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "too many RNA masked 2-bit escapes",
-            )
-        })?)
-        .to_le_bytes(),
-    );
-
-    let mut prev_index = 0u32;
-    for (idx, base) in escapes {
-        encode_varint_u64(
-            u64::from(idx.saturating_sub(prev_index)),
-            &mut output,
-        );
-        output.push(base);
-        prev_index = idx;
-    }
-
-    Ok(output)
-}
-
-fn pack_nucleotides_2bit_masked_fast(
-    input: &[u8],
-    packed: &mut Vec<u8>,
-    escapes: &mut Vec<(u32, u8)>,
-) -> Result<(), std::io::Error>
-{
-    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
-    {
-        Arch::new().dispatch(Pack2BitMaskedOp {
-            input,
-            packed,
-            escapes,
-        })
-    }
-
-    #[cfg(any(not(feature = "simd"), target_arch = "wasm32"))]
-    {
-        pack_nucleotides_2bit_masked_scalar(input, 0, packed, escapes)
-    }
-}
-
-#[cfg(feature = "simd")]
-struct Pack2BitMaskedOp<'a>
-{
-    input: &'a [u8],
-    packed: &'a mut Vec<u8>,
-    escapes: &'a mut Vec<(u32, u8)>,
-}
-
-#[cfg(feature = "simd")]
-impl WithSimd for Pack2BitMaskedOp<'_>
-{
-    type Output = Result<(), std::io::Error>;
-
-    fn with_simd<S: Simd>(self, _simd: S) -> Self::Output
-    {
-        if S::U8_LANES >= 32 {
-            pack_nucleotides_2bit_masked_chunked::<32>(
-                self.input,
-                self.packed,
-                self.escapes,
-            )
-        } else if S::U8_LANES >= 16 {
-            pack_nucleotides_2bit_masked_chunked::<16>(
-                self.input,
-                self.packed,
-                self.escapes,
-            )
-        } else if S::U8_LANES >= 8 {
-            pack_nucleotides_2bit_masked_chunked::<8>(
-                self.input,
-                self.packed,
-                self.escapes,
-            )
-        } else {
-            pack_nucleotides_2bit_masked_scalar(
-                self.input,
-                0,
-                self.packed,
-                self.escapes,
-            )
-        }
-    }
-}
-
-#[cfg(feature = "simd")]
-fn pack_nucleotides_2bit_masked_chunked<const N: usize>(
-    input: &[u8],
-    packed: &mut Vec<u8>,
-    escapes: &mut Vec<(u32, u8)>,
-) -> Result<(), std::io::Error>
-{
-    let (chunks, remainder) = pulp::as_arrays::<N, _>(input);
-    let mut base_index = 0usize;
-    for chunk in chunks {
-        pack_nucleotides_2bit_masked_scalar(
-            chunk, base_index, packed, escapes,
-        )?;
-        base_index += N;
-    }
-    if !remainder.is_empty() {
-        pack_nucleotides_2bit_masked_scalar(
-            remainder, base_index, packed, escapes,
-        )?;
-    }
-    Ok(())
-}
-
-fn pack_nucleotides_2bit_masked_scalar(
-    input: &[u8],
-    base_index: usize,
-    packed: &mut Vec<u8>,
-    escapes: &mut Vec<(u32, u8)>,
-) -> Result<(), std::io::Error>
-{
-    pack_nucleotides_2bit_masked_scalar_with_tables(
-        input,
-        base_index,
-        packed,
-        escapes,
-        &PACK2_MASKED_CODE_TABLE,
-        &PACK2_MASKED_ESCAPE_TABLE,
-    )
-}
-
-fn pack_nucleotides_2bit_masked_scalar_with_tables(
-    input: &[u8],
-    base_index: usize,
-    packed: &mut Vec<u8>,
-    escapes: &mut Vec<(u32, u8)>,
-    code_table: &[u8; 256],
-    escape_table: &[bool; 256],
-) -> Result<(), std::io::Error>
-{
-    for (group_idx, group) in input.chunks(4).enumerate() {
-        let mut byte = 0u8;
-        for (lane, &value) in group.iter().enumerate() {
-            let index = value as usize;
-            byte |= code_table[index] << (6 - (lane as u8 * 2));
-            if escape_table[index] {
-                let absolute_index = base_index
-                    .checked_add(group_idx * 4 + lane)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "masked 2-bit escape index overflow",
-                        )
-                    })?;
-                escapes.push((
-                    u32::try_from(absolute_index).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "masked 2-bit escape index overflow",
-                        )
-                    })?,
-                    value,
-                ));
+    let mut escape_count = 0u32;
+    let mut previous = 0u32;
+    let mut pack_quad = |index: usize, bases: [u8; 4]| {
+        let codes = bases.map(|base| table[base as usize]);
+        let [first, second, third, fourth] = codes;
+        output.push((first << 6) | (second << 4) | (third << 2) | (fourth & 3));
+        if (first | second | third | fourth) & PACK2_ESCAPE != 0 {
+            for (lane, code) in codes.iter().enumerate() {
+                if code & PACK2_ESCAPE != 0 {
+                    // Each escape belongs to a real input byte; len fits u32.
+                    let position = (index * 4 + lane) as u32;
+                    encode_varint_u64(
+                        u64::from(position - previous),
+                        &mut escapes,
+                    );
+                    escapes.push(bases[lane]);
+                    escape_count += 1;
+                    previous = position;
+                }
             }
         }
-        packed.push(byte);
+    };
+    let (quads, tail) = input.as_chunks::<4>();
+    for (index, &quad) in quads.iter().enumerate() {
+        pack_quad(index, quad);
     }
-
-    Ok(())
+    if !tail.is_empty() {
+        let mut quad = [b'A'; 4]; // zero padding in either alphabet
+        quad[..tail.len()].copy_from_slice(tail);
+        pack_quad(quads.len(), quad);
+    }
+    output.extend_from_slice(&escape_count.to_le_bytes());
+    output.extend_from_slice(&escapes);
+    Ok(output)
 }
 
 fn unpack_nucleotides_2bit_masked(
@@ -1337,18 +1146,6 @@ fn unpack_nucleotides_2bit_range_into(
     Ok(())
 }
 
-#[inline]
-fn push_unpacked_2bit_base_with_table(
-    packed: &[u8],
-    position: usize,
-    output: &mut Vec<u8>,
-    unpack_table: &[[u8; 4]; 256],
-)
-{
-    let byte = packed[position / 4];
-    output.push(unpack_table[byte as usize][position % 4]);
-}
-
 fn unpack_nucleotides_2bit_base_range_into(
     packed: &[u8],
     decoded_start: usize,
@@ -1373,30 +1170,30 @@ fn unpack_nucleotides_2bit_base_range_into_with_table(
     unpack_table: &[[u8; 4]; 256],
 )
 {
-    output.clear();
-    output.reserve(decoded_end.saturating_sub(decoded_start));
-    let mut position = decoded_start;
-    while position < decoded_end && !position.is_multiple_of(4) {
-        push_unpacked_2bit_base_with_table(
-            packed,
-            position,
-            output,
-            unpack_table,
-        );
-        position += 1;
+    output.resize(decoded_end - decoded_start, 0);
+    let offset = decoded_start % 4;
+    let head_len = ((4 - offset) % 4).min(output.len());
+    let (head, rest) = output.split_at_mut(head_len);
+    if !head.is_empty() {
+        let quad = &unpack_table[packed[decoded_start / 4] as usize];
+        head.copy_from_slice(&quad[offset..offset + head_len]);
     }
-    while position.saturating_add(4) <= decoded_end {
-        output.extend_from_slice(&unpack_table[packed[position / 4] as usize]);
-        position += 4;
+
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    let packed_start = (decoded_start + head_len) / 4;
+    let packed_end = packed_start + quads.len();
+    let (packed_groups, packed_tail) =
+        packed[packed_start..packed_end].as_chunks::<8>();
+    let (output_groups, output_tail) = quads.as_chunks_mut::<8>();
+    for (group, bytes) in output_groups.iter_mut().zip(packed_groups) {
+        *group = bytes.map(|byte| unpack_table[byte as usize]);
     }
-    while position < decoded_end {
-        push_unpacked_2bit_base_with_table(
-            packed,
-            position,
-            output,
-            unpack_table,
-        );
-        position += 1;
+    for (quad, &byte) in output_tail.iter_mut().zip(packed_tail) {
+        *quad = unpack_table[byte as usize];
+    }
+    if !tail.is_empty() {
+        let quad = &unpack_table[packed[packed_end] as usize];
+        tail.copy_from_slice(&quad[..tail.len()]);
     }
 }
 
@@ -4088,6 +3885,23 @@ mod tests
         assert_eq!(
             parsed.pre_compression_transform,
             CompressionTransform::Pack2BitMaskedRna
+        );
+    }
+
+    #[test]
+    fn masked_pack_preserves_payload_padding_and_escape_deltas()
+    {
+        let input = b"AcgUTn";
+        let prefix = [6, 0, 0, 0, 0x1b, 0xc0, 4, 0, 0, 0];
+        let dna = [1, b'c', 1, b'g', 1, b'U', 2, b'n'];
+        let rna = [1, b'c', 1, b'g', 2, b'T', 1, b'n'];
+        assert_eq!(
+            pack_nucleotides_2bit_masked(input).unwrap(),
+            [prefix.as_slice(), &dna].concat()
+        );
+        assert_eq!(
+            pack_nucleotides_2bit_masked_rna(input).unwrap(),
+            [prefix.as_slice(), &rna].concat()
         );
     }
 

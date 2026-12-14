@@ -824,3 +824,26 @@ fn cli_parallel_fastq_view_preserves_order_across_bounded_jobs()
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn cli_faidx_preserves_lossy_text_at_line_boundaries()
+{
+    let dir = temp_dir("sfasta-cli-faidx-wrap");
+    let source = dir.join("wrap.fa");
+    let archive = dir.join("wrap.sfasta");
+    fs::write(&source, b">id note\xff\nA\xc3\xa9T\n").unwrap();
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert").arg("-o").arg(&archive).arg(&source);
+        cmd
+    });
+    for (flags, expected) in [
+        (&["--no-wrap"][..], ">id note�\nAéT\n"),
+        (&["--line-length", "2"][..], ">id note�\nA�\n�T\n\n"),
+    ] {
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx").args(flags).arg(&archive).arg("id");
+        assert_eq!(run_ok(cmd), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

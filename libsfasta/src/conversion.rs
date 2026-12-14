@@ -196,43 +196,39 @@ impl SequenceTransformSample
     {
         self.records = self.records.saturating_add(1);
         self.total_bases = self.total_bases.saturating_add(sequence.len());
-        for base in sequence {
-            if !matches!(*base, b'A' | b'C' | b'G' | b'T') {
-                self.masked_escape_bases =
-                    self.masked_escape_bases.saturating_add(1);
-            }
-            if !matches!(*base, b'A' | b'C' | b'G' | b'U') {
-                self.rna_masked_escape_bases =
-                    self.rna_masked_escape_bases.saturating_add(1);
-            }
-            if !matches!(*base, b'A' | b'C' | b'G' | b'T' | b'N') {
-                self.npos_incompatible_bases =
-                    self.npos_incompatible_bases.saturating_add(1);
-            }
-            match base.to_ascii_uppercase() {
-                b'A' | b'C' | b'G' => {
-                    self.canonical_bases =
-                        self.canonical_bases.saturating_add(1);
-                }
-                b'T' => {
-                    self.canonical_bases =
-                        self.canonical_bases.saturating_add(1);
-                    self.thymine_bases = self.thymine_bases.saturating_add(1);
-                }
-                b'U' => {
-                    self.canonical_bases =
-                        self.canonical_bases.saturating_add(1);
-                    self.uracil_bases = self.uracil_bases.saturating_add(1);
-                }
-                b'N' => {
-                    self.ambiguous_bases =
-                        self.ambiguous_bases.saturating_add(1);
-                }
-                _ => {
-                    self.other_bases = self.other_bases.saturating_add(1);
-                }
-            }
+        let mut counts = [0usize; 256];
+        for &base in sequence {
+            counts[base as usize] += 1;
         }
+        let count = |base: u8| counts[base as usize];
+        let upper_acg = count(b'A') + count(b'C') + count(b'G');
+        let upper_dna = upper_acg + count(b'T');
+        let upper_rna = upper_acg + count(b'U');
+        let thymine = count(b'T') + count(b't');
+        let uracil = count(b'U') + count(b'u');
+        let canonical = upper_acg
+            + count(b'a')
+            + count(b'c')
+            + count(b'g')
+            + thymine
+            + uracil;
+        let ambiguous = count(b'N') + count(b'n');
+        self.canonical_bases = self.canonical_bases.saturating_add(canonical);
+        self.ambiguous_bases = self.ambiguous_bases.saturating_add(ambiguous);
+        self.other_bases = self
+            .other_bases
+            .saturating_add(sequence.len() - canonical - ambiguous);
+        self.thymine_bases = self.thymine_bases.saturating_add(thymine);
+        self.uracil_bases = self.uracil_bases.saturating_add(uracil);
+        self.masked_escape_bases = self
+            .masked_escape_bases
+            .saturating_add(sequence.len() - upper_dna);
+        self.rna_masked_escape_bases = self
+            .rna_masked_escape_bases
+            .saturating_add(sequence.len() - upper_rna);
+        self.npos_incompatible_bases = self
+            .npos_incompatible_bases
+            .saturating_add(sequence.len() - upper_dna - count(b'N'));
     }
 
     fn should_stop(self) -> bool

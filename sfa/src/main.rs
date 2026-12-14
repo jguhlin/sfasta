@@ -850,7 +850,7 @@ fn run_faidx_batch(
     .map_err(|why| format!("Unable to execute faidx: {why}"))?;
 
     let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
+    let mut stdout = std::io::BufWriter::new(stdout.lock());
 
     let mut found = 0usize;
     for (id, maybe_sequence) in query_ids.iter().zip(sequences.iter()) {
@@ -861,12 +861,12 @@ fn run_faidx_batch(
         };
 
         found += 1;
-        let record = format_faidx_record(id, sequence, line_length);
-        stdout
-            .write_all(record.as_bytes())
+        write_faidx_record(&mut stdout, id, sequence, line_length)
             .map_err(|why| format!("Unable to write FASTA output: {why}"))?;
     }
 
+    stdout.flush()
+        .map_err(|why| format!("Unable to write FASTA output: {why}"))?;
     Ok((found, missing))
 }
 
@@ -1475,39 +1475,35 @@ fn faidx(
     Ok(())
 }
 
-fn format_faidx_record(
+fn write_faidx_record<W: Write>(
+    output: &mut W,
     query: &str,
     sequence: &Sequence,
     line_length: usize,
-) -> String
+) -> std::io::Result<()>
 {
-    let mut out = String::new();
-    let header = sequence.header.as_ref().map_or_else(String::new, |header| {
-        format!(" {}", String::from_utf8_lossy(header))
-    });
-
-    out.push('>');
-    out.push_str(query);
-    out.push_str(&header);
-    out.push('\n');
-    if let Some(sequence) = &sequence.sequence {
-        if line_length == usize::MAX {
-            out.push_str(&String::from_utf8_lossy(sequence));
-        } else {
-            let iter = sequence.chunks_exact(line_length);
-            let remainder = iter.remainder();
-            iter.for_each(|chunk| {
-                out.push_str(&String::from_utf8_lossy(chunk));
-                out.push('\n');
-            });
-            out.push_str(&String::from_utf8_lossy(remainder));
-        }
-        out.push('\n');
-    } else {
-        out.push('\n');
+    write!(output, ">{query}")?;
+    if let Some(header) = &sequence.header {
+        write!(output, " {}", String::from_utf8_lossy(header))?;
     }
-
-    out
+    output.write_all(b"\n")?;
+    if let Some(bases) = &sequence.sequence {
+        let mut write_line = |line: &[u8]| {
+            if line.is_ascii() {
+                output.write_all(line)?;
+            } else {
+                output.write_all(String::from_utf8_lossy(line).as_bytes())?;
+            }
+            output.write_all(b"\n")
+        };
+        let mut chunks = bases.chunks_exact(line_length);
+        for line in chunks.by_ref() {
+            write_line(line)?;
+        }
+        write_line(chunks.remainder())
+    } else {
+        output.write_all(b"\n")
+    }
 }
 
 const PARALLEL_VIEW_RECORDS_PER_JOB: usize = 8192;
