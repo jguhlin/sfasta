@@ -17,7 +17,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
     libcompression::*,
     record_group::{
         EncodedRecordGroup, PreparedRecordGroup, RecordGroupEncoder,
-        RecordGroupRecord, RecordGroupWriter,
+        RecordGroupRecord, RecordGroupWriter, order2,
     },
 };
 use std::cmp::Reverse;
@@ -55,6 +55,8 @@ pub struct Converter
 {
     index: bool,
     identifiers: bool,
+    raw_sequences: bool,
+    experimental_order2_quality: bool,
     threads: usize,
     dict: bool,
     dict_samples: u64,
@@ -498,6 +500,8 @@ impl Default for Converter
             threads: 8,
             index: true,
             identifiers: true,
+            raw_sequences: false,
+            experimental_order2_quality: false,
             dict: false,
             dict_samples: 100,
             dict_size: 110 * 1024,
@@ -1238,6 +1242,22 @@ impl Converter
         self
     }
 
+    /// Store sequence bytes without a packing transform. The configured
+    /// sequence codec still compresses those bytes.
+    pub fn with_raw_sequences(&mut self) -> &mut Self
+    {
+        self.raw_sequences = true;
+        self
+    }
+
+    /// Use the experimental previous-two rANS codec for FASTQ
+    /// qualities.
+    pub fn with_experimental_order2_quality(&mut self) -> &mut Self
+    {
+        self.experimental_order2_quality = true;
+        self
+    }
+
     /// Set the number of threads to use
     pub fn with_threads(&mut self, threads: usize) -> &mut Self
     {
@@ -1516,12 +1536,71 @@ impl Converter
     pub fn try_convert<'convert, W, R>(
         self,
         in_buf: &mut R,
-        mut out_fh: Box<W>,
+        out_fh: Box<W>,
     ) -> io::Result<Box<W>>
     where
         W: WriteAndSeek + 'static + Send + Sync,
         R: Read + Send + 'convert,
     {
+        self.try_convert_inner(in_buf, out_fh, None)
+    }
+
+    /// Train an experimental previous-two rANS quality model on a
+    /// bounded sample from the entire input, then rewind and
+    /// convert in source order.
+    pub fn try_convert_with_representative_quality<'convert, W, R>(
+        self,
+        in_buf: &mut R,
+        out_fh: Box<W>,
+    ) -> io::Result<Box<W>>
+    where
+        W: WriteAndSeek + 'static + Send + Sync,
+        R: Read + Seek + Send + 'convert,
+    {
+        let position = in_buf.stream_position()?;
+        let start = Instant::now();
+        let model = order2::Model::train_representative(&mut *in_buf);
+        in_buf.seek(SeekFrom::Start(position))?;
+        let model = model?;
+        log::info!(
+            "Trained representative previous-two rANS quality model in {:.3} s",
+            start.elapsed().as_secs_f64()
+        );
+        self.try_convert_inner(in_buf, out_fh, Some(model))
+    }
+
+    fn try_convert_inner<'convert, W, R>(
+        mut self,
+        in_buf: &mut R,
+        mut out_fh: Box<W>,
+        representative_model: Option<order2::Model>,
+    ) -> io::Result<Box<W>>
+    where
+        W: WriteAndSeek + 'static + Send + Sync,
+        R: Read + Send + 'convert,
+    {
+        if self.raw_sequences {
+            self.compression_profile
+                .data
+                .sequence
+                .pre_compression_transform = CompressionTransform::None;
+            self.compression_profile
+                .record_groups
+                .sequences
+                .pre_compression_transform = CompressionTransform::None;
+            self.compression_profile_kind = self.compression_profile.kind();
+        }
+        let order2_quality = representative_model.is_some()
+            || self.experimental_order2_quality
+            || self
+                .compression_profile
+                .record_groups
+                .qualities
+                .compression_type
+                == CompressionType::RansOrder2;
+        if order2_quality {
+            self.compression_profile_kind = CompressionProfileKind::Custom;
+        }
         let mut sfasta = Sfasta::default()
             .conversion()
             .block_size(self.compression_profile.block_size);
@@ -1613,10 +1692,14 @@ impl Converter
             }
         }
 
-        let transform = choose_record_group_sequence_transform(
-            &self.compression_profile,
-            sequence_sample,
-        );
+        let transform = if self.raw_sequences {
+            CompressionTransform::None
+        } else {
+            choose_record_group_sequence_transform(
+                &self.compression_profile,
+                sequence_sample,
+            )
+        };
         log::info!(
             "Record-group sequence transform {:?} after sampling {} records / {} bases",
             transform,
@@ -1657,6 +1740,13 @@ impl Converter
         if sequence_dictionary.is_some() {
             record_groups =
                 record_groups.with_sequence_dictionary(sequence_dictionary);
+        }
+        if let Some(model) = representative_model {
+            record_groups =
+                record_groups.with_experimental_order2_model(model)?;
+        } else if order2_quality {
+            record_groups = record_groups
+                .with_experimental_order2_qualities(&buffered_records)?;
         }
         let mut record_group_pipeline = RecordGroupConversionPipeline::new(
             self.threads,

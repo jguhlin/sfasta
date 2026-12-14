@@ -25,6 +25,8 @@ use crate::{
 
 mod accounting_summary;
 mod hash_deltas;
+pub(crate) mod order2;
+pub(crate) use order2::MAX_MODEL_BYTES as MAX_ORDER2_MODEL_BYTES;
 mod ordinal_lengths;
 
 use accounting_summary::{
@@ -157,8 +159,34 @@ pub struct RecordGroupCodecs
     ids: Arc<CompressionConfig>,
     headers: Arc<CompressionConfig>,
     sequences: Arc<CompressionConfig>,
-    qualities: Arc<CompressionConfig>,
+    qualities: Arc<QualityCodec>,
     metadata: Arc<CompressionConfig>,
+}
+
+#[derive(Debug)]
+struct QualityCodec
+{
+    config: CompressionConfig,
+    model: Option<order2::Model>,
+}
+
+impl QualityCodec
+{
+    fn ordinary(config: CompressionConfig) -> Self
+    {
+        Self {
+            config,
+            model: None,
+        }
+    }
+
+    fn from_file(config: CompressionConfig) -> io::Result<Self>
+    {
+        let model = (config.compression_type == CompressionType::RansOrder2)
+            .then(|| order2::Model::from_config(&config))
+            .transpose()?;
+        Ok(Self { config, model })
+    }
 }
 
 impl Default for RecordGroupCodecs
@@ -173,9 +201,9 @@ impl Default for RecordGroupCodecs
             sequences: Arc::new(
                 CompressionConfig::new().with_compression_level(9),
             ),
-            qualities: Arc::new(
+            qualities: Arc::new(QualityCodec::ordinary(
                 CompressionConfig::new().with_compression_level(9),
-            ),
+            )),
             metadata: Arc::new(
                 CompressionConfig::new().with_compression_level(1),
             ),
@@ -191,7 +219,9 @@ impl From<&RecordGroupCompressionProfile> for RecordGroupCodecs
             ids: Arc::new(profile.ids.clone()),
             headers: Arc::new(profile.headers.clone()),
             sequences: Arc::new(profile.sequences.clone()),
-            qualities: Arc::new(profile.qualities.clone()),
+            qualities: Arc::new(QualityCodec::ordinary(
+                profile.qualities.clone(),
+            )),
             metadata: Arc::new(profile.metadata.clone()),
         }
     }
@@ -204,7 +234,7 @@ fn record_group_dictionary_bytes(codecs: &RecordGroupCodecs)
         codecs.ids.as_ref(),
         codecs.headers.as_ref(),
         codecs.sequences.as_ref(),
-        codecs.qualities.as_ref(),
+        &codecs.qualities.config,
         codecs.metadata.as_ref(),
     ]
     .iter()
@@ -1665,7 +1695,9 @@ impl RecordGroupStore
             ids: Arc::new(read_compression_config(input)?),
             headers: Arc::new(read_compression_config(input)?),
             sequences: Arc::new(read_compression_config(input)?),
-            qualities: Arc::new(read_compression_config(input)?),
+            qualities: Arc::new(QualityCodec::from_file(
+                read_compression_config(input)?,
+            )?),
             metadata: Arc::new(read_compression_config(input)?),
         };
         let group_table_offset = read_u64(input)?;
@@ -5023,6 +5055,31 @@ impl RecordGroupWriter
         self
     }
 
+    pub(crate) fn with_experimental_order2_qualities(
+        self,
+        records: &[RecordGroupRecord],
+    ) -> io::Result<Self>
+    {
+        let model = order2::Model::train(
+            records
+                .iter()
+                .filter_map(|record| record.qualities.as_deref()),
+        )?;
+        self.with_experimental_order2_model(model)
+    }
+
+    pub(crate) fn with_experimental_order2_model(
+        mut self,
+        model: order2::Model,
+    ) -> io::Result<Self>
+    {
+        self.codecs.qualities = Arc::new(QualityCodec {
+            config: model.to_config()?,
+            model: Some(model),
+        });
+        Ok(self)
+    }
+
     pub fn with_sequence_dictionary(
         mut self,
         dictionary: Option<Vec<u8>>,
@@ -5225,7 +5282,10 @@ impl RecordGroupWriter
         write_compression_config(&mut section_header, &self.codecs.ids)?;
         write_compression_config(&mut section_header, &self.codecs.headers)?;
         write_compression_config(&mut section_header, &self.codecs.sequences)?;
-        write_compression_config(&mut section_header, &self.codecs.qualities)?;
+        write_compression_config(
+            &mut section_header,
+            &self.codecs.qualities.config,
+        )?;
         write_compression_config(&mut section_header, &self.codecs.metadata)?;
         write_u64(&mut section_header, group_table_offset)?;
         write_u64(&mut section_header, hash_index_offset)?;
@@ -5848,18 +5908,51 @@ fn compress_quality_chunks(
     parallel: bool,
 ) -> io::Result<Vec<EncodedChunk>>
 {
+    if let Some(model) = &codecs.qualities.model {
+        let lane =
+            |record: RecordMeta| (record.quality_start, record.quality_len);
+        let ranges = record_aligned_chunk_ranges(
+            records,
+            qualities.len(),
+            order2::CHUNK_BYTES,
+            lane,
+        );
+        return encode_chunk_ranges(
+            qualities,
+            ranges,
+            parallel,
+            |range, raw| {
+                let start = range.uncompressed_start as usize;
+                let end = start + raw.len();
+                let first = records.partition_point(|r| {
+                    (r.quality_start + r.quality_len) as usize <= start
+                });
+                let lengths: Vec<_> = records[first..]
+                    .iter()
+                    .take_while(|r| (r.quality_start as usize) < end)
+                    .map(|r| {
+                        end.min((r.quality_start + r.quality_len) as usize)
+                            .saturating_sub(start.max(r.quality_start as usize))
+                    })
+                    .filter(|&len| len != 0)
+                    .collect();
+                validate_len(lengths.iter().sum(), raw.len())?;
+                Ok(model.encode(raw, &lengths))
+            },
+        );
+    }
     let chunk_target =
         normalized_chunk_target(profile.quality_chunk_bytes, usize::MAX);
     match profile.random_access_layout {
         RecordGroupRandomAccessLayout::WholeGroup => compress_lane_chunks(
-            &codecs.qualities,
+            &codecs.qualities.config,
             qualities,
             usize::MAX,
             parallel,
         ),
         RecordGroupRandomAccessLayout::ByteChunks => {
             compress_record_aligned_chunks(
-                &codecs.qualities,
+                &codecs.qualities.config,
                 records,
                 qualities,
                 chunk_target,
@@ -5869,7 +5962,7 @@ fn compress_quality_chunks(
         }
         RecordGroupRandomAccessLayout::AdaptiveByteChunks => {
             compress_adaptive_record_aligned_chunks(
-                &codecs.qualities,
+                &codecs.qualities.config,
                 records,
                 qualities,
                 chunk_target,
@@ -5878,7 +5971,7 @@ fn compress_quality_chunks(
             )
         }
         RecordGroupRandomAccessLayout::RecordSlabs => compress_record_slabs(
-            &codecs.qualities,
+            &codecs.qualities.config,
             records,
             qualities,
             profile.record_slab_records,
@@ -5935,6 +6028,16 @@ fn compress_chunk_ranges(
     parallel: bool,
 ) -> io::Result<Vec<EncodedChunk>>
 {
+    encode_chunk_ranges(bytes, ranges, parallel, |_, raw| codec.compress(raw))
+}
+
+fn encode_chunk_ranges(
+    bytes: &[u8],
+    ranges: Vec<ChunkRange>,
+    parallel: bool,
+    compress: impl Fn(ChunkRange, &[u8]) -> io::Result<Vec<u8>> + Sync,
+) -> io::Result<Vec<EncodedChunk>>
+{
     let encode = |range: ChunkRange| {
         let start = range.uncompressed_start as usize;
         let end = start
@@ -5954,7 +6057,7 @@ fn compress_chunk_ranges(
         Ok(EncodedChunk {
             uncompressed_start: range.uncompressed_start,
             uncompressed_len: range.uncompressed_len,
-            compressed: codec.compress(&bytes[start..end])?,
+            compressed: compress(range, &bytes[start..end])?,
         })
     };
 
@@ -6003,8 +6106,24 @@ fn compress_record_aligned_chunks(
     parallel: bool,
 ) -> io::Result<Vec<EncodedChunk>>
 {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+    let ranges = record_aligned_chunk_ranges(
+        records,
+        bytes.len(),
+        chunk_target,
+        lane_range,
+    );
+    compress_chunk_ranges(codec, bytes, ranges, parallel)
+}
+
+fn record_aligned_chunk_ranges(
+    records: &[RecordMeta],
+    lane_len: usize,
+    chunk_target: usize,
+    lane_range: impl Fn(RecordMeta) -> (u32, u32),
+) -> Vec<ChunkRange>
+{
+    if lane_len == 0 {
+        return Vec::new();
     }
     let chunk_target = chunk_target.max(1);
     let mut ranges = Vec::new();
@@ -6035,13 +6154,13 @@ fn compress_record_aligned_chunks(
             chunk_start = chunk_end;
         }
     }
-    if chunk_start < bytes.len() {
+    if chunk_start < lane_len {
         ranges.push(ChunkRange {
             uncompressed_start: chunk_start as u32,
-            uncompressed_len: (bytes.len() - chunk_start) as u32,
+            uncompressed_len: (lane_len - chunk_start) as u32,
         });
     }
-    compress_chunk_ranges(codec, bytes, ranges, parallel)
+    ranges
 }
 
 fn compress_adaptive_record_aligned_chunks(
@@ -6435,21 +6554,101 @@ fn validate_chunk_layout(
     Ok(expected_payload_offset)
 }
 
+trait ChunkDecoder
+{
+    fn config(&self) -> &CompressionConfig;
+
+    fn validate_chunk_size(&self, chunk: &ChunkMeta) -> io::Result<()>
+    {
+        if self.config().compression_type == CompressionType::RansOrder2
+            && (chunk.uncompressed_len == 0
+                || chunk.uncompressed_len as usize > order2::CHUNK_BYTES
+                || chunk.compressed_len == 0
+                || chunk.compressed_len
+                    > chunk.uncompressed_len.saturating_add(1))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid previous-two quality chunk size",
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode_chunk(
+        &self,
+        bytes: &[u8],
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        decompress_known_len_into(self.config(), bytes, len, out)
+    }
+}
+
+impl ChunkDecoder for CompressionConfig
+{
+    fn config(&self) -> &CompressionConfig
+    {
+        self
+    }
+}
+
+impl ChunkDecoder for QualityCodec
+{
+    fn config(&self) -> &CompressionConfig
+    {
+        &self.config
+    }
+
+    fn decode_chunk(
+        &self,
+        bytes: &[u8],
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        if let Some(model) = &self.model {
+            model.decode(bytes, len, out)
+        } else {
+            self.config.decode_chunk(bytes, len, out)
+        }
+    }
+}
+
+impl<T: ChunkDecoder> ChunkDecoder for Arc<T>
+{
+    fn config(&self) -> &CompressionConfig
+    {
+        self.as_ref().config()
+    }
+
+    fn decode_chunk(
+        &self,
+        bytes: &[u8],
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        self.as_ref().decode_chunk(bytes, len, out)
+    }
+}
+
 fn read_chunk_payload<R>(
     input: &mut R,
-    codec: &CompressionConfig,
+    decoder: &impl ChunkDecoder,
     chunk: &ChunkMeta,
     compressed: &mut Vec<u8>,
 ) -> io::Result<Vec<u8>>
 where
     R: Read + Seek,
 {
+    decoder.validate_chunk_size(chunk)?;
     input.seek(SeekFrom::Start(chunk.payload_offset))?;
     compressed.resize(chunk.compressed_len as usize, 0);
     input.read_exact(compressed)?;
     let mut decoded = Vec::new();
-    decompress_known_len_into(
-        codec,
+    decoder.decode_chunk(
         compressed,
         chunk.uncompressed_len as usize,
         &mut decoded,
@@ -6462,7 +6661,7 @@ where
 
 fn read_lane_range_cached<R>(
     input: &mut R,
-    codec: &CompressionConfig,
+    decoder: &impl ChunkDecoder,
     chunks: &[ChunkMeta],
     start: u32,
     len: u32,
@@ -6472,6 +6671,7 @@ fn read_lane_range_cached<R>(
 where
     R: Read + Seek,
 {
+    let codec = decoder.config();
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -6601,7 +6801,7 @@ where
                 continue;
             }
             let decoded =
-                read_chunk_payload(input, codec, chunk, compressed_scratch)?;
+                read_chunk_payload(input, decoder, chunk, compressed_scratch)?;
             if decoded.len() > cache.max_bytes {
                 out.extend_from_slice(&decoded[take_start..take_end]);
                 continue;
@@ -6893,7 +7093,7 @@ where
 fn decode_full_group_record<R>(
     input: &mut R,
     sequence_codec: &CompressionConfig,
-    quality_codec: &CompressionConfig,
+    quality_codec: &QualityCodec,
     group_index: usize,
     group: &GroupCore,
     meta: RecordMeta,
@@ -7201,7 +7401,7 @@ where
 
 fn read_full_lane_from_current_chunks<R>(
     input: &mut R,
-    codec: &CompressionConfig,
+    decoder: &impl ChunkDecoder,
     expected_len: usize,
     chunks: &[ChunkMeta],
 ) -> io::Result<Vec<u8>>
@@ -7212,10 +7412,10 @@ where
     let mut compressed = Vec::new();
     let mut decoded = Vec::new();
     for chunk in chunks {
+        decoder.validate_chunk_size(chunk)?;
         compressed.resize(chunk.compressed_len as usize, 0);
         input.read_exact(&mut compressed)?;
-        decompress_known_len_into(
-            codec,
+        decoder.decode_chunk(
             &compressed,
             chunk.uncompressed_len as usize,
             &mut decoded,
@@ -7957,6 +8157,55 @@ mod tests
                     worker.ordinal_lengths.as_ref().unwrap()
                 )
         );
+    }
+
+    #[test]
+    fn order2_quality_chunks_are_skipped_by_base_only_reads()
+    {
+        let records = [
+            RecordGroupRecord {
+                id: b"empty".to_vec(),
+                qualities: Some(Vec::new()),
+                ..RecordGroupRecord::default()
+            },
+            RecordGroupRecord {
+                id: b"read".to_vec(),
+                header: None,
+                sequence: b"ACGT".repeat(3000),
+                qualities: Some(b"IIIA".repeat(3000)),
+            },
+        ];
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None)
+            .with_experimental_order2_qualities(&records)
+            .unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        for record in records {
+            writer.push(&mut bytes, record).unwrap();
+        }
+        let section_offset = writer.finish(&mut bytes).unwrap();
+        let mut reader =
+            RecordGroupStore::from_reader(&mut bytes, section_offset).unwrap();
+        assert_eq!(
+            reader.sequences_by_ordinals(&mut bytes, &[0]).unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .scores,
+            None
+        );
+        let group = reader.load_group_core(&mut bytes, 0).unwrap();
+        assert_eq!(group.quality_chunks.len(), 2);
+        let first_quality_byte =
+            group.quality_chunks[0].payload_offset as usize;
+        bytes.get_mut()[first_quality_byte] = 255;
+        let mut reader =
+            RecordGroupStore::from_reader(&mut bytes, section_offset).unwrap();
+        assert_eq!(
+            reader
+                .sequence_windows_by_ordinals(&mut bytes, &[(1, 1, 4)])
+                .unwrap(),
+            vec![Some(b"CGT".to_vec())],
+        );
+        assert!(reader.sequences_by_ordinals(&mut bytes, &[1]).is_err());
     }
 
     #[test]

@@ -109,7 +109,7 @@ fn inspect_incompatible_sfasta_profile(
 
     let compatibility = compression_profile.compatibility_matrix();
     let msg = format!(
-        "Input file {input} uses a custom/unknown compression profile: {} ({})",
+        "Input file {input} uses an unsupported compression profile: {} ({})",
         compression_profile.short_name(),
         compatibility.description
     );
@@ -135,11 +135,7 @@ fn inspect_incompatible_sfasta_profile(
         return Err(full);
     }
 
-    log::warn!(
-        "Input file {input} uses a custom/unknown compression profile: {} ({})",
-        compression_profile.short_name(),
-        compatibility.description
-    );
+    log::warn!("{msg}");
     if !compatibility.id_index_lookup_supported {
         log::warn!(
             "  ID index lookup compatibility is not guaranteed for this profile."
@@ -250,6 +246,19 @@ enum Commands
         #[clap(long)]
         sequence_only: bool,
 
+        /// Compress original sequence bytes without nucleotide packing
+        #[clap(long)]
+        raw_sequences: bool,
+
+        /// Use the experimental previous-two rANS quality codec for FASTQ
+        #[clap(long)]
+        experimental_quality_rans2: bool,
+
+        /// Train previous-two rANS on a sample across the FASTQ
+        /// before encoding
+        #[clap(long, conflicts_with = "experimental_quality_rans2")]
+        experimental_quality_rans2_representative: bool,
+
         /// Number of compression threads (Total usage will be this +
         /// 2, typically)
         #[clap(short, long)]
@@ -288,6 +297,10 @@ enum Commands
         /// and masked 2-bit packing
         #[clap(long)]
         archive_dna: bool,
+        /// DNA archive profile with first-order rANS and 8 KiB FASTQ
+        /// quality chunks
+        #[clap(long)]
+        archive_dna_rans: bool,
         /// Archive-oriented Zstd-22 profile with 4 MiB whole groups
         #[clap(long)]
         archive: bool,
@@ -477,6 +490,9 @@ fn main()
             output,
             temp_dir,
             sequence_only,
+            raw_sequences,
+            experimental_quality_rans2,
+            experimental_quality_rans2_representative,
             threads,
             noindex,
             fast,
@@ -487,6 +503,7 @@ fn main()
             archive,
             archive_xz,
             archive_dna,
+            archive_dna_rans,
             profile,
             rg_compact,
             rg_balanced,
@@ -514,6 +531,9 @@ fn main()
             output,
             temp_dir,
             sequence_only,
+            raw_sequences,
+            experimental_quality_rans2,
+            experimental_quality_rans2_representative,
             threads as usize,
             noindex,
             fast,
@@ -524,6 +544,7 @@ fn main()
             archive,
             archive_xz,
             archive_dna,
+            archive_dna_rans,
             profile,
             rg_compact,
             rg_balanced,
@@ -2133,6 +2154,9 @@ fn built_in_compression_profile(
         CompressionProfileKind::Archive => CompressionProfile::archive(),
         CompressionProfileKind::ArchiveXz => CompressionProfile::archive_xz(),
         CompressionProfileKind::ArchiveDna => CompressionProfile::archive_dna(),
+        CompressionProfileKind::ArchiveDnaRans => {
+            CompressionProfile::archive_dna_rans()
+        }
         CompressionProfileKind::Custom => {
             unreachable!("custom profiles are loaded from YAML")
         }
@@ -2229,6 +2253,9 @@ fn convert(
     output: Option<PathBuf>,
     temp_dir: Option<PathBuf>,
     sequence_only: bool,
+    raw_sequences: bool,
+    experimental_quality_rans2: bool,
+    experimental_quality_rans2_representative: bool,
     threads: usize,
     noindex: bool,
     fast: bool,
@@ -2239,6 +2266,7 @@ fn convert(
     archive: bool,
     archive_xz: bool,
     archive_dna: bool,
+    archive_dna_rans: bool,
     profile: Option<String>,
     rg_compact: bool,
     rg_balanced: bool,
@@ -2288,6 +2316,11 @@ fn convert(
                 archive_dna,
                 CompressionProfileKind::ArchiveDna,
                 "--archive-dna",
+            ),
+            (
+                archive_dna_rans,
+                CompressionProfileKind::ArchiveDnaRans,
+                "--archive-dna-rans",
             ),
         ],
         "base compression profile",
@@ -2368,6 +2401,18 @@ fn convert(
         compression_profile.override_codecs(codec, level);
     }
 
+    if !experimental_quality_rans2
+        && !experimental_quality_rans2_representative
+        && compression_profile.record_groups.qualities.compression_type
+            == CompressionType::Rans
+        && !CompressionType::rans_available()
+    {
+        return Err(
+            "rANS quality compression requires a Unix build with the rans feature"
+                .to_string(),
+        );
+    }
+
     let metadata =
         if let Some(metadata_path) = metadata.as_ref() {
             let yaml =
@@ -2417,6 +2462,12 @@ fn convert(
 
     let mut converter = Converter::default();
     converter.with_compression_profile(compression_profile);
+    if raw_sequences {
+        converter.with_raw_sequences();
+    }
+    if experimental_quality_rans2 {
+        converter.with_experimental_order2_quality();
+    }
     converter.with_threads(threads);
     log::info!("Using {} threads", threads);
     if sequence_only {
@@ -2462,16 +2513,18 @@ fn convert(
         )?;
     let staging_path = atomic_output.temporary_path().to_path_buf();
     let out_fh = Box::new(std::io::BufWriter::new(output_file));
-    let out_fh =
-        converter
-            .try_convert(&mut in_buf, out_fh)
-            .map_err(|reason| {
-                format!(
-                    "Unable to convert {} into staging file {}: {reason}",
-                    fasta_filename,
-                    staging_path.display()
-                )
-            })?;
+    let conversion = if experimental_quality_rans2_representative {
+        converter.try_convert_with_representative_quality(&mut in_buf, out_fh)
+    } else {
+        converter.try_convert(&mut in_buf, out_fh)
+    };
+    let out_fh = conversion.map_err(|reason| {
+        format!(
+            "Unable to convert {} into staging file {}: {reason}",
+            fasta_filename,
+            staging_path.display()
+        )
+    })?;
     let output_file = (*out_fh).into_inner().map_err(|reason| {
         format!(
             "Unable to flush conversion staging file {}: {}",

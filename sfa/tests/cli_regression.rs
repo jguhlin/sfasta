@@ -604,6 +604,220 @@ fn cli_record_group_layout_composes_with_base_profile()
     let _ = fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_archive_dna_rans_fastq_roundtrip()
+{
+    let dir = temp_dir("sfasta-cli-rans");
+    let input = dir.join("reads.fastq");
+    let archive = dir.join("reads.sfasta");
+    let sequence = "ACGTNacgt".repeat(455);
+    let qualities = "!###AABBBBBBBCCDDDDIII".repeat(196);
+    let qualities = &qualities[..sequence.len()];
+    let mut fastq = String::new();
+    for id in ["read1", "read2", "read3", "read4", "read5"] {
+        fastq.push_str(&format!(
+            "@{id} description\n{sequence}\n+\n{qualities}\n"
+        ));
+    }
+    fs::write(&input, &fastq).expect("write generated FASTQ");
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--archive-dna-rans")
+            .arg("--output")
+            .arg(&archive)
+            .arg(&input);
+        cmd
+    });
+    let stats = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("stats").arg("--exact").arg(&archive);
+        cmd
+    });
+    assert!(stats.contains("compression profile: archive-dna-rans\n"));
+    let view = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--threads")
+            .arg("2")
+            .arg("--strict")
+            .arg(&archive);
+        cmd
+    });
+    assert_eq!(view, fastq);
+    let query = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("faidx").arg("--no-wrap").arg(&archive).arg("read3");
+        cmd
+    });
+    assert_eq!(query, format!(">read3 description\n{sequence}\n"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_experimental_quality_rans2_roundtrips_indexed_fastq()
+{
+    for mode in [
+        "--experimental-quality-rans2",
+        "--experimental-quality-rans2-representative",
+    ] {
+        check_quality_rans2_roundtrip(mode);
+    }
+}
+
+fn check_quality_rans2_roundtrip(mode: &str)
+{
+    use libsfasta::prelude::SfastaParser;
+
+    let dir = temp_dir("sfasta-cli-order2-quality");
+    let representative = mode.ends_with("-representative");
+    let input = dir.join(if representative {
+        "reads.fastq.gz"
+    } else {
+        "reads.fastq"
+    });
+    let output = dir.join("reads.sfasta");
+    let a = "ACGTacgtn".repeat(2193);
+    let b = "AGCUYR".repeat(119);
+    let qa = "IIIIIABBI".repeat(2193);
+    let qb = "#AAAII".repeat(119);
+    let fastq = format!("@long record\n{a}\n+\n{qa}\n@short\n{b}\n+\n{qb}\n");
+    if representative {
+        use std::io::Write;
+
+        let mut gzip = flate2::write::GzEncoder::new(
+            fs::File::create(&input).unwrap(),
+            flate2::Compression::fast(),
+        );
+        gzip.write_all(fastq.as_bytes()).unwrap();
+        gzip.finish().unwrap();
+    } else {
+        fs::write(&input, &fastq).unwrap();
+    }
+
+    run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg("--archive-dna")
+            .arg("--raw-sequences")
+            .arg(mode)
+            .arg("--threads")
+            .arg("4")
+            .arg("--output")
+            .arg(&output)
+            .arg(&input);
+        cmd
+    });
+    let mut reader = SfastaParser::open_pread(&output).unwrap();
+    let by_ordinal = reader.get_sequence_by_index(0).unwrap().unwrap();
+    assert_eq!(by_ordinal.sequence.as_deref(), Some(a.as_bytes()));
+    assert_eq!(by_ordinal.scores.as_deref(), Some(qa.as_bytes()));
+    let by_name = reader.get_sequence_by_id("short").unwrap().unwrap();
+    assert_eq!(by_name.scores.as_deref(), Some(qb.as_bytes()));
+    let rendered = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("view")
+            .arg("--fastq")
+            .arg("--no-wrap")
+            .arg("--threads")
+            .arg("4")
+            .arg(&output);
+        cmd
+    });
+    assert_eq!(rendered, fastq);
+    let fasta = dir.join("sequence.fa");
+    fs::write(&fasta, format!(">seq\n{b}\n")).unwrap();
+    let error = run_err({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.arg("convert")
+            .arg(mode)
+            .arg("--output")
+            .arg(&output)
+            .arg(&fasta);
+        cmd
+    });
+    assert!(error.contains("requires FASTQ qualit"), "{error}");
+    let mut reader = SfastaParser::open_pread(&output).unwrap();
+    assert_eq!(
+        reader
+            .get_sequence_by_id("short")
+            .unwrap()
+            .unwrap()
+            .scores
+            .as_deref(),
+        Some(qb.as_bytes()),
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_raw_sequences_overrides_packing_and_preserves_fastq()
+{
+    use libsfasta::index::compression::CompressionConfig;
+
+    let dir = temp_dir("sfasta-cli-raw-sequences");
+    let input = dir.join("reads.fastq");
+    let archive = dir.join("reads.sfasta");
+    let sequence = "ACGTACGTacgtUNRys".repeat(80);
+    let qualities = "I".repeat(sequence.len());
+    let fastq = format!("@read1 description\n{sequence}\n+\n{qualities}\n");
+    fs::write(&input, &fastq).expect("write generated FASTQ");
+
+    for profile in ["--archive", "--archive-dna"] {
+        run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("convert")
+                .arg(profile)
+                .arg("--raw-sequences")
+                .arg("--output")
+                .arg(&archive)
+                .arg(&input);
+            cmd
+        });
+        let stats = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("stats").arg("--exact").arg(&archive);
+            cmd
+        });
+        let expected_payload_len = CompressionConfig::new()
+            .with_compression_level(22)
+            .compress(sequence.as_bytes())
+            .expect("compress raw sequence bytes")
+            .len();
+        let seq_stats = stats
+            .lines()
+            .find(|line| line.trim_start().starts_with("seq_payload "))
+            .expect("sequence lane in archive stats");
+        assert_eq!(
+            seq_stats
+                .split_whitespace()
+                .nth_back(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            expected_payload_len
+        );
+        let view = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("view")
+                .arg("--fastq")
+                .arg("--no-wrap")
+                .arg(&archive);
+            cmd
+        });
+        assert_eq!(view, fastq);
+        let indexed = run_ok({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("faidx").arg("--no-wrap").arg(&archive).arg("read1");
+            cmd
+        });
+        assert_eq!(indexed, format!(">read1 description\n{sequence}\n"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn cli_fastq_view_roundtrip()
 {

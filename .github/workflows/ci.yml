@@ -4,24 +4,34 @@ on:
   push:
   pull_request:
 
-env: 
+env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.92"
 
 jobs:
   build_and_test:
-    name: Sfasta
+    name: SFASTA on Linux
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        toolchain:
-          - stable
-          - nightly
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libclang-dev zlib1g-dev
+      - run: rustup toolchain install 1.92 --profile minimal
       - uses: swatinem/rust-cache@v2
-      - run: cargo build --verbose
-      - run: cargo build -p sfasta-python --verbose
-      - run: cargo test --verbose
-      - run: python3 -m unittest python/tests/test_sfasta_bindings.py
-      - run: cargo bench -p libsfasta --bench front_coded
+      - run: cargo test --workspace --locked
+      - run: cargo check --locked --manifest-path bench_helpers/sfasta_random_fetch/Cargo.toml --bins
+      - name: Build and test the Python wheel
+        run: |
+          wheel_test_dir=$(mktemp -d "$RUNNER_TEMP/sfasta-wheel.XXXXXX")
+          python -m venv "$wheel_test_dir/venv"
+          wheel_python="$wheel_test_dir/venv/bin/python"
+          "$wheel_python" -m pip install maturin==1.16.0
+          "$wheel_test_dir/venv/bin/maturin" build --manifest-path python/Cargo.toml \
+            --locked --profile dev --interpreter "$wheel_python" --out "$wheel_test_dir/wheels"
+          "$wheel_python" -m pip install --no-deps "$wheel_test_dir"/wheels/sfasta-*.whl
+          SFASTA_TEST_INSTALLED=1 "$wheel_python" -m unittest python/tests/test_sfasta_bindings.py

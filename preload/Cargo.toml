@@ -11,7 +11,7 @@ binseq-backend = ["dep:binseq"]
 libc = "0.2"
 mimalloc = "0.1.52"
 libsfasta = { path = "../libsfasta", version = "0.3.5" }
-binseq = { path = "../../binseq", optional = true, default-features = false, features = ["anyhow"] }
+binseq = { version = "=0.9.0", optional = true, default-features = false, features = ["anyhow"] }
 
 # Unix only
 [target.'cfg(unix)'.dependencies]

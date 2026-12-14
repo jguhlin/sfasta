@@ -20,6 +20,7 @@ pub enum CompressionProfileKind
     Archive = 6,
     ArchiveXz = 7,
     ArchiveDna = 8,
+    ArchiveDnaRans = 9,
     Custom = 255,
 }
 
@@ -51,6 +52,7 @@ impl CompressionProfileKind
             6 => Self::Archive,
             7 => Self::ArchiveXz,
             8 => Self::ArchiveDna,
+            9 => Self::ArchiveDnaRans,
             _ => Self::Custom,
         }
     }
@@ -58,7 +60,7 @@ impl CompressionProfileKind
     /// Decodes a defined on-disk preset discriminator.
     ///
     /// `255` is the stable discriminator for a self-described custom
-    /// profile. Values `9..=254` are unassigned and return `None`,
+    /// profile. Values `10..=254` are unassigned and return `None`,
     /// allowing readers to reject future profile kinds they do
     /// not understand.
     pub const fn try_from_u8(value: u8) -> Option<Self>
@@ -73,6 +75,7 @@ impl CompressionProfileKind
             6 => Some(Self::Archive),
             7 => Some(Self::ArchiveXz),
             8 => Some(Self::ArchiveDna),
+            9 => Some(Self::ArchiveDnaRans),
             255 => Some(Self::Custom),
             _ => None,
         }
@@ -98,6 +101,16 @@ impl CompressionProfileKind
                 custom_profile: false,
                 description: "Built-in profile",
             },
+            Self::ArchiveDnaRans => {
+                let supported = CompressionType::rans_available();
+                CompressionProfileCompatibility {
+                    decode_supported: supported,
+                    id_index_lookup_supported: supported,
+                    async_lookup_supported: supported,
+                    custom_profile: false,
+                    description: "Built-in profile requiring rANS support",
+                }
+            }
             Self::Custom => CompressionProfileCompatibility {
                 decode_supported: true,
                 id_index_lookup_supported: true,
@@ -128,6 +141,7 @@ impl CompressionProfileKind
             Self::Archive => "archive",
             Self::ArchiveXz => "archive-xz",
             Self::ArchiveDna => "archive-dna",
+            Self::ArchiveDnaRans => "archive-dna-rans",
             Self::Custom => "custom",
         }
     }
@@ -332,6 +346,19 @@ impl CompressionProfile
         yaml_serde::from_str(Self::profile_yaml("archive_dna")).unwrap()
     }
 
+    /// DNA archival policy with first-order rANS and 8 KiB quality
+    /// blocks for random FASTQ access.
+    pub fn archive_dna_rans() -> Self
+    {
+        let mut profile = Self::archive_dna();
+        profile.apply_record_group_layout(RecordGroupPreset::Random);
+        profile.record_groups.qualities = CompressionConfig::new()
+            .with_compression_type(CompressionType::Rans)
+            .with_compression_level(1);
+        profile.record_groups.quality_chunk_bytes = 8 * 1024;
+        profile
+    }
+
     /// Applies only the group/chunk/slab geometry from a record-group
     /// preset. Per-lane codecs, transforms, and dictionaries are
     /// preserved.
@@ -443,6 +470,9 @@ impl CompressionProfile
         }
         if self.matches_builtin_policy(Self::archive_dna()) {
             return CompressionProfileKind::ArchiveDna;
+        }
+        if self.matches_builtin_policy(Self::archive_dna_rans()) {
+            return CompressionProfileKind::ArchiveDnaRans;
         }
         CompressionProfileKind::Custom
     }
@@ -1103,11 +1133,15 @@ mod tests
             CompressionProfileKind::try_from_u8(255),
             Some(CompressionProfileKind::Custom)
         );
-        assert_eq!(CompressionProfileKind::try_from_u8(9), None);
+        assert_eq!(
+            CompressionProfileKind::try_from_u8(9),
+            Some(CompressionProfileKind::ArchiveDnaRans)
+        );
+        assert_eq!(CompressionProfileKind::try_from_u8(10), None);
         assert_eq!(CompressionProfileKind::try_from_u8(254), None);
         // Keep the pre-checked-parser, lossy helper source-compatible.
         assert_eq!(
-            CompressionProfileKind::from_u8(9),
+            CompressionProfileKind::from_u8(10),
             CompressionProfileKind::Custom
         );
         assert_eq!(

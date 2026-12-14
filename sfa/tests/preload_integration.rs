@@ -1,12 +1,17 @@
-#[cfg(unix)]
-mod unix_only
+#[cfg(target_os = "linux")]
+mod linux
 {
     use std::{
-        fs,
+        env, fs,
         io::Write,
         path::{Path, PathBuf},
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use binseq::{
+        cbq::{ColumnarBlockWriter, FileHeaderBuilder},
+        SequencingRecordBuilder,
     };
 
     fn sfa_bin() -> &'static str
@@ -47,60 +52,29 @@ mod unix_only
         String::from_utf8(output.stdout).expect("utf8 stdout")
     }
 
-    fn build_preload_lib() -> Option<PathBuf>
+    fn build_preload_lib() -> PathBuf
     {
-        let status = Command::new("cargo")
-            .arg("build")
-            .arg("-p")
-            .arg("preload")
-            .arg("--quiet")
-            .current_dir(workspace_root())
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
-        let lib = workspace_root().join("target/debug/libsfasta_translator.so");
-        lib.exists().then_some(lib)
+        let workspace = workspace_root();
+        let target = env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || workspace.join("target"),
+            |dir| workspace.join(dir),
+        );
+        run_ok({
+            let mut cmd = Command::new("cargo");
+            cmd.args(["build", "--locked", "-p", "preload", "--quiet"])
+                .current_dir(&workspace);
+            cmd
+        });
+        let lib = target.join("debug/libsfasta_translator.so");
+        assert!(lib.is_file(), "preload library missing: {}", lib.display());
+        lib
     }
 
-    fn write_cbq(input: &Path, output: &Path) -> bool
+    fn compile_zlib_reader(dir: &Path) -> PathBuf
     {
-        Command::new("cargo")
-            .arg("run")
-            .arg("--manifest-path")
-            .arg("../binseq/Cargo.toml")
-            .arg("--example")
-            .arg("write")
-            .arg("--release")
-            .arg("--quiet")
-            .arg("--")
-            .arg("--output")
-            .arg(output.as_os_str())
-            .arg("--format")
-            .arg("cbq")
-            .arg("--threads")
-            .arg("1")
-            .arg("--exclude-quality")
-            .arg("--blocksize")
-            .arg("8192")
-            .arg(input.as_os_str())
-            .current_dir(workspace_root())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-
-    fn compile_zlib_reader(dir: &Path) -> Option<PathBuf>
-    {
-        let gcc = match Command::new("gcc").arg("--version").output() {
-            Ok(output) if output.status.success() => "gcc",
-            _ => return None,
-        };
-
         let src = dir.join("read_gz.c");
         let exe = dir.join("read_gz");
-        let mut fh = fs::File::create(&src).ok()?;
+        let mut fh = fs::File::create(&src).expect("create zlib helper");
         fh.write_all(
             br#"#include <stdio.h>
 #include <zlib.h>
@@ -124,29 +98,18 @@ int main(int argc, char **argv) {
 }
 "#,
         )
-        .ok()?;
+        .expect("write C helper");
 
-        let status = Command::new(gcc)
-            .arg(src.as_os_str())
-            .arg("-lz")
-            .arg("-O2")
-            .arg("-o")
-            .arg(exe.as_os_str())
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
-        Some(exe)
+        run_ok({
+            let mut cmd = Command::new("gcc");
+            cmd.arg(&src).arg("-lz").args(["-O2", "-o"]).arg(&exe);
+            cmd
+        });
+        exe
     }
 
-    fn compile_plain_readers(dir: &Path) -> Option<(PathBuf, PathBuf)>
+    fn compile_plain_readers(dir: &Path) -> (PathBuf, PathBuf)
     {
-        let gcc = match Command::new("gcc").arg("--version").output() {
-            Ok(output) if output.status.success() => "gcc",
-            _ => return None,
-        };
-
         let fopen_src = dir.join("read_plain_fopen.c");
         let fopen_exe = dir.join("read_plain_fopen");
         fs::write(
@@ -165,17 +128,12 @@ int main(int argc, char **argv) {
 }
 "#,
         )
-        .ok()?;
-        let status = Command::new(gcc)
-            .arg(fopen_src.as_os_str())
-            .arg("-O2")
-            .arg("-o")
-            .arg(fopen_exe.as_os_str())
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
+        .expect("write C helper");
+        run_ok({
+            let mut cmd = Command::new("gcc");
+            cmd.arg(&fopen_src).args(["-O2", "-o"]).arg(&fopen_exe);
+            cmd
+        });
 
         let open_src = dir.join("read_plain_open.c");
         let open_exe = dir.join("read_plain_open");
@@ -201,30 +159,20 @@ int main(int argc, char **argv) {
 }
 "#,
         )
-        .ok()?;
-        let status = Command::new(gcc)
-            .arg(open_src.as_os_str())
-            .arg("-O2")
-            .arg("-o")
-            .arg(open_exe.as_os_str())
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
+        .expect("write C helper");
+        run_ok({
+            let mut cmd = Command::new("gcc");
+            cmd.arg(&open_src).args(["-O2", "-o"]).arg(&open_exe);
+            cmd
+        });
 
-        Some((fopen_exe, open_exe))
+        (fopen_exe, open_exe)
     }
 
     #[test]
     fn sfa_run_preload_serves_missing_gz_from_sfasta()
     {
-        let Some(preload_lib) = build_preload_lib() else {
-            eprintln!(
-                "skipping preload integration: preload library not available"
-            );
-            return;
-        };
+        let preload_lib = build_preload_lib();
 
         let dir = temp_dir("sfasta-preload-e2e");
         let fasta = dir.join("assembly.fasta");
@@ -250,13 +198,7 @@ int main(int argc, char **argv) {
             "missing gz fixture should stay absent"
         );
 
-        let Some(helper) = compile_zlib_reader(&dir) else {
-            eprintln!(
-                "skipping preload integration: gcc/zlib toolchain unavailable"
-            );
-            let _ = fs::remove_dir_all(dir);
-            return;
-        };
+        let helper = compile_zlib_reader(&dir);
 
         let output = run_ok({
             let mut cmd = Command::new(sfa_bin());
@@ -277,12 +219,7 @@ int main(int argc, char **argv) {
     #[test]
     fn sfa_run_preload_serves_direct_sfasta_to_plain_file_consumers()
     {
-        let Some(preload_lib) = build_preload_lib() else {
-            eprintln!(
-                "skipping preload integration: preload library not available"
-            );
-            return;
-        };
+        let preload_lib = build_preload_lib();
 
         let dir = temp_dir("sfasta-preload-plain-e2e");
         let fasta = dir.join("assembly.fasta");
@@ -299,14 +236,7 @@ int main(int argc, char **argv) {
             cmd
         });
 
-        let Some((fopen_helper, open_helper)) = compile_plain_readers(&dir)
-        else {
-            eprintln!(
-                "skipping preload integration: gcc toolchain unavailable"
-            );
-            let _ = fs::remove_dir_all(dir);
-            return;
-        };
+        let (fopen_helper, open_helper) = compile_plain_readers(&dir);
 
         let fopen_output = run_ok({
             let mut cmd = Command::new(sfa_bin());
@@ -338,34 +268,24 @@ int main(int argc, char **argv) {
     #[test]
     fn sfa_run_preload_serves_direct_cbq_to_plain_file_consumers()
     {
-        let Some(preload_lib) = build_preload_lib() else {
-            eprintln!(
-                "skipping preload integration: preload library not available"
-            );
-            return;
-        };
+        let preload_lib = build_preload_lib();
 
         let dir = temp_dir("sfasta-preload-cbq-plain-e2e");
-        let fasta = dir.join("assembly.fasta");
         let cbq = dir.join("assembly.cbq");
-        fs::write(&fasta, b">seq1 demo header\nACGTACGTACGT\n")
-            .expect("write fasta");
-        if !write_cbq(&fasta, &cbq) {
-            eprintln!(
-                "skipping preload integration: binseq writer unavailable"
-            );
-            let _ = fs::remove_dir_all(dir);
-            return;
-        }
+        let header = FileHeaderBuilder::default().with_qualities(false).build();
+        let file = fs::File::create(&cbq).expect("create CBQ fixture");
+        let mut writer =
+            ColumnarBlockWriter::new(file, header).expect("write CBQ header");
+        let record = SequencingRecordBuilder::default()
+            .s_header(b"seq1 demo header")
+            .s_seq(b"ACGTACGTACGT")
+            .build()
+            .expect("build CBQ record");
+        assert!(writer.push(record).expect("write CBQ record"));
+        writer.finish().expect("finish CBQ fixture");
+        drop(writer);
 
-        let Some((fopen_helper, open_helper)) = compile_plain_readers(&dir)
-        else {
-            eprintln!(
-                "skipping preload integration: gcc toolchain unavailable"
-            );
-            let _ = fs::remove_dir_all(dir);
-            return;
-        };
+        let (fopen_helper, open_helper) = compile_plain_readers(&dir);
 
         let fopen_output = run_ok({
             let mut cmd = Command::new(sfa_bin());

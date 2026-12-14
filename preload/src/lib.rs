@@ -237,8 +237,7 @@ impl VirtualReader
         output_mode: VirtualOutputMode,
     ) -> io::Result<Self>
     {
-        let (backend, total) =
-            open_virtual_backend(path, format, output_mode)?;
+        let (backend, total) = open_virtual_backend(path, format, output_mode)?;
 
         Ok(Self {
             backend,
@@ -1225,7 +1224,8 @@ fn spawn_plain_virtual_fd(
 
 fn open_plain_virtual_fd(path: &str) -> io::Result<Option<c_int>>
 {
-    let Some((resolved, format, output_mode)) = direct_plain_virtual_backend(path)
+    let Some((resolved, format, output_mode)) =
+        direct_plain_virtual_backend(path)
     else {
         return Ok(None);
     };

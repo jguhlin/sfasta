@@ -52,6 +52,9 @@ yaml_serde = "0.10.7"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+binseq = { version = "=0.9.0", default-features = false, features = ["anyhow"] }
+
 [dependencies.clap]
 version = "4.6.10"
 features = [ "suggestions", "derive", "cargo", "color", "wrap_help"]
