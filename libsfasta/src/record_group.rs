@@ -403,6 +403,17 @@ struct GroupMeta
     fixed_sequence_len: u32,
 }
 
+impl GroupMeta
+{
+    // Checked against the group bounds when the directory is opened.
+    fn sequence_payload_offset(&self) -> u64
+    {
+        self.sequence_metadata_offset
+            + u64::from(self.sequence_metadata_compressed_len)
+            + u64::from(self.sequence_chunk_count) * CHUNK_TABLE_ROW_BYTES
+    }
+}
+
 fn validate_fixed_group_sequence_layout(group: &GroupMeta) -> io::Result<()>
 {
     if group.sequence_metadata_len != 0 {
@@ -1329,6 +1340,7 @@ impl RecordGroupStatic
 #[derive(Debug)]
 pub struct RecordGroupStore
 {
+    pub(crate) read_ahead: Option<crate::io::ReadAhead>,
     shared: Arc<RecordGroupStatic>,
     buckets: Option<Vec<HashBucket>>,
     bucket_rows: HashMap<usize, HashBucket>,
@@ -1706,23 +1718,28 @@ impl RecordGroupStore
 
         input.seek(SeekFrom::Start(group_table_offset))?;
         let mut groups = Vec::with_capacity(group_count);
+        // The hash header normally follows the group directory. A bounded
+        // buffer covers both on a cold open, including through generic
+        // readers.
+        let capacity = group_table_bytes
+            .saturating_add(HASH_HEADER_BYTES)
+            .min(64 * 1024) as usize;
+        let mut directory =
+            std::io::BufReader::with_capacity(capacity, &mut *input);
         for _ in 0..group_count {
             groups.push(GroupMeta {
-                first_ordinal: read_u32(input)?,
-                record_count: read_u32(input)?,
-                payload_offset: read_u64(input)?,
-                payload_len: read_u64(input)?,
-                sequences_len: read_u32(input)?,
-                sequence_metadata_len: read_u32(input)?,
-                sequence_metadata_offset: read_u64(input)?,
-                sequence_metadata_compressed_len: read_u32(input)?,
-                sequence_chunk_count: read_u32(input)?,
-                fixed_sequence_len: read_u32(input)?,
+                first_ordinal: read_u32(&mut directory)?,
+                record_count: read_u32(&mut directory)?,
+                payload_offset: read_u64(&mut directory)?,
+                payload_len: read_u64(&mut directory)?,
+                sequences_len: read_u32(&mut directory)?,
+                sequence_metadata_len: read_u32(&mut directory)?,
+                sequence_metadata_offset: read_u64(&mut directory)?,
+                sequence_metadata_compressed_len: read_u32(&mut directory)?,
+                sequence_chunk_count: read_u32(&mut directory)?,
+                fixed_sequence_len: read_u32(&mut directory)?,
             });
         }
-        let group_table_end = input.stream_position()?;
-        debug_assert_eq!(group_table_end, expected_group_table_end);
-
         let mut expected_first_ordinal = 0u64;
         for group in &groups {
             if u64::from(group.first_ordinal) != expected_first_ordinal {
@@ -1813,13 +1830,15 @@ impl RecordGroupStore
             hash_index_end,
             hash_entry_row_bytes,
         ) = if hash_index_present {
-            input.seek(SeekFrom::Start(hash_index_offset))?;
+            if expected_group_table_end != hash_index_offset {
+                directory.seek(SeekFrom::Start(hash_index_offset))?;
+            }
             let mut magic = [0u8; 4];
-            input.read_exact(&mut magic)?;
+            directory.read_exact(&mut magic)?;
             let hash_entry_row_bytes = hash_deltas::row_bytes(magic, version)?;
-            let bucket_count = read_u32(input)? as usize;
-            let entry_count =
-                usize::try_from(read_u64(input)?).map_err(|_| {
+            let bucket_count = read_u32(&mut directory)? as usize;
+            let entry_count = usize::try_from(read_u64(&mut directory)?)
+                .map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "record-group hash entry count exceeds platform limits",
@@ -1834,7 +1853,7 @@ impl RecordGroupStore
                     "record-group hash index counts are inconsistent",
                 ));
             }
-            let hash_header_end = input.stream_position()?;
+            let hash_header_end = directory.stream_position()?;
             let bucket_table_bytes = u64::try_from(bucket_count)
                 .ok()
                 .and_then(|count| count.checked_mul(HASH_BUCKET_ROW_BYTES))
@@ -1975,7 +1994,7 @@ impl RecordGroupStore
                     .footer_offset()
                     .saturating_add(ORDINAL_LENGTH_FOOTER_BYTES as u64)
             }))
-            .chain([group_table_end, hash_index_end, header_end])
+            .chain([expected_group_table_end, hash_index_end, header_end])
             .chain(has_accounting_summary.then_some(
                 accounting_footer_offset.saturating_add(
                     RECORD_GROUP_ACCOUNTING_SUMMARY_BYTES as u64,
@@ -2022,6 +2041,7 @@ impl RecordGroupStore
 
         Ok(Self {
             shared,
+            read_ahead: None,
             buckets: None,
             bucket_rows: HashMap::new(),
             bucket_entries: HashMap::new(),
@@ -2055,6 +2075,7 @@ impl RecordGroupStore
 
         Self {
             shared: Arc::clone(&self.shared),
+            read_ahead: self.read_ahead.clone(),
             buckets: None,
             bucket_rows: HashMap::new(),
             bucket_entries: HashMap::new(),
@@ -2497,6 +2518,7 @@ impl RecordGroupStore
         hits.sort_unstable_by_key(|(group_idx, ordinal, query_idx)| {
             (*group_idx, *ordinal, *query_idx)
         });
+        self.advise_id_groups(hits.iter().map(|hit| hit.0), false);
 
         let mut out = vec![None; ids.len()];
         let mut cursor = 0usize;
@@ -2520,6 +2542,43 @@ impl RecordGroupStore
             }
         }
         Ok(out)
+    }
+
+    fn advise_id_groups(
+        &self,
+        indices: impl ExactSizeIterator<Item = usize>,
+        with_sequences: bool,
+    )
+    {
+        if indices.len() >= 16
+            && let Some(ahead) = &self.read_ahead
+        {
+            let mut previous = None;
+            let ranges = indices
+                .filter(|&index| previous.replace(index) != Some(index))
+                .filter(|&index| {
+                    !self
+                        .id_sequence_cache
+                        .iter()
+                        .any(|core| core.group_index == index)
+                        && !self
+                            .cache
+                            .iter()
+                            .any(|core| core.group_index == index)
+                })
+                .map(|index| {
+                    let g = &self.groups[index];
+                    let end = g.sequence_payload_offset();
+                    let end = if with_sequences {
+                        end.saturating_add(64 * 1024)
+                            .min(g.payload_offset + g.payload_len)
+                    } else {
+                        end
+                    };
+                    g.payload_offset..end
+                });
+            ahead.request_dense_ranges(ranges, 224 * 1024);
+        }
     }
 
     fn lookup_candidate_ordinals<R>(
@@ -2567,6 +2626,27 @@ impl RecordGroupStore
                     .saturating_mul(HASH_BUCKET_ROW_BYTES as usize)
         {
             self.load_hash_buckets(input)?;
+        }
+
+        if queries.len() >= 16
+            && self.full_hash_entries.is_none()
+            && let (Some(buckets), Some(ahead)) =
+                (&self.buckets, &self.read_ahead)
+        {
+            // Only requested buckets are decoded. For a dense batch, the
+            // kernel can fetch nearby rows before the first synchronous seek.
+            let ranges = by_bucket()
+                .map(|g| g[0].0)
+                .filter(|index| !self.bucket_entries.contains_key(index))
+                .map(|index| {
+                    let bucket = buckets[index];
+                    let start = self.hash_entries_offset
+                        + u64::from(bucket.start) * self.hash_entry_row_bytes;
+                    let len =
+                        u64::from(bucket.count) * self.hash_entry_row_bytes;
+                    start..start + len
+                });
+            ahead.request_dense_ranges(ranges, 64 * 1024);
         }
 
         let mut out = vec![Vec::new(); ids.len()];
@@ -3196,6 +3276,7 @@ impl RecordGroupStore
         hits.sort_unstable_by_key(|(group_idx, ordinal, query_idx)| {
             (*group_idx, *ordinal, *query_idx)
         });
+        self.advise_id_groups(hits.iter().map(|hit| hit.0), true);
 
         let sequence_codec = self.codecs.sequences.clone();
         self.with_sequence_decode_state(|store, chunk_cache, compressed| {
@@ -3590,6 +3671,8 @@ impl RecordGroupStore
         hits.sort_unstable_by_key(|(group_idx, ordinal, query_idx)| {
             (*group_idx, *ordinal, *query_idx)
         });
+
+        self.advise_id_groups(hits.iter().map(|hit| hit.0), true);
 
         let sequence_codec = self.codecs.sequences.clone();
         let quality_codec = self.codecs.qualities.clone();
@@ -4028,6 +4111,7 @@ impl RecordGroupStore
                 (*group_idx, *ordinal, *start, *end, *query_idx)
             },
         );
+        self.advise_id_groups(hits.iter().map(|hit| hit.0), true);
 
         let sequence_codec = self.codecs.sequences.clone();
         let mut sequence_chunk_cache =
@@ -4599,54 +4683,24 @@ impl RecordGroupStore
 
         let meta = &self.groups[group_index];
         input.seek(SeekFrom::Start(meta.payload_offset))?;
-        expect_magic(input, GROUP_MAGIC)?;
-        let record_count = read_u32(input)? as usize;
-        validate_len(record_count, meta.record_count as usize)?;
-        let ids_len = read_usize(input, "ID lane length")?;
-        let headers_len = read_usize(input, "header lane length")?;
-        let sequences_len = read_usize(input, "sequence lane length")?;
-        let qualities_len = read_usize(input, "quality lane length")?;
-        let metadata_len = read_usize(input, "metadata lane length")?;
-        let _sequence_metadata_len =
-            read_usize(input, "sequence metadata lane length")?;
-        let sequence_chunk_count = read_u32(input)? as usize;
-        let _quality_chunk_count = read_u32(input)? as usize;
-        let ids = read_compressed_lane(input, &self.codecs.ids, ids_len)?;
-        skip_compressed_lane(input)?;
-        let metadata =
-            read_compressed_lane(input, &self.codecs.metadata, metadata_len)?;
-        skip_compressed_lane(input)?;
-        let records = decode_record_metadata(&metadata, record_count)?;
-        validate_record_metadata_lanes(
-            &records,
-            ids_len,
-            headers_len,
-            sequences_len,
-            qualities_len,
-        )?;
-        let sequence_chunks = read_chunk_table(input, sequence_chunk_count)?;
-        let payload_end = meta
-            .payload_offset
-            .checked_add(meta.payload_len)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group payload range overflow",
-                )
-            })?;
-        validate_chunk_layout(
-            &sequence_chunks,
-            sequences_len,
-            input.stream_position()?,
-            payload_end,
-        )?;
-
-        self.id_sequence_cache.push_back(IdSequenceGroupCore {
-            group_index,
-            ids,
-            records,
-            sequence_chunks,
-        });
+        // For split headers, one read avoids repeated cold seeks across the
+        // compressed ID, metadata and chunk-table fields. Stream unusually
+        // large prefixes so a sparse lookup cannot force a large allocation.
+        let prefix_len = meta.sequence_payload_offset() - meta.payload_offset;
+        let core = if prefix_len > 8 * 1024 && prefix_len <= 64 * 1024 {
+            let mut bytes = vec![0; prefix_len as usize];
+            input.read_exact(&mut bytes)?;
+            read_id_sequence_core(
+                &mut Cursor::new(bytes),
+                meta.payload_offset,
+                group_index,
+                meta,
+                &self.codecs,
+            )?
+        } else {
+            read_id_sequence_core(input, 0, group_index, meta, &self.codecs)?
+        };
+        self.id_sequence_cache.push_back(core);
         trim_core_cache(&mut self.id_sequence_cache);
         Ok(self.id_sequence_cache.back().unwrap())
     }
@@ -6187,6 +6241,64 @@ where
     Ok(())
 }
 
+fn read_id_sequence_core<R: Read + Seek>(
+    input: &mut R,
+    origin: u64,
+    group_index: usize,
+    meta: &GroupMeta,
+    codecs: &RecordGroupCodecs,
+) -> io::Result<IdSequenceGroupCore>
+{
+    expect_magic(input, GROUP_MAGIC)?;
+    let record_count = read_u32(input)? as usize;
+    validate_len(record_count, meta.record_count as usize)?;
+    let ids_len = read_usize(input, "ID lane length")?;
+    let headers_len = read_usize(input, "header lane length")?;
+    let sequences_len = read_usize(input, "sequence lane length")?;
+    let qualities_len = read_usize(input, "quality lane length")?;
+    let metadata_len = read_usize(input, "metadata lane length")?;
+    let _sequence_metadata_len =
+        read_usize(input, "sequence metadata lane length")?;
+    let sequence_chunk_count = read_u32(input)? as usize;
+    let _quality_chunk_count = read_u32(input)? as usize;
+    let ids = read_compressed_lane(input, &codecs.ids, ids_len)?;
+    skip_compressed_lane(input)?;
+    let metadata = read_compressed_lane(input, &codecs.metadata, metadata_len)?;
+    skip_compressed_lane(input)?;
+    let records = decode_record_metadata(&metadata, record_count)?;
+    validate_record_metadata_lanes(
+        &records,
+        ids_len,
+        headers_len,
+        sequences_len,
+        qualities_len,
+    )?;
+    validate_len(sequence_chunk_count, meta.sequence_chunk_count as usize)?;
+    let table_offset = meta.sequence_metadata_offset
+        + u64::from(meta.sequence_metadata_compressed_len);
+    if input.stream_position()? != table_offset - origin {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group sequence table offset differs from directory",
+        ));
+    }
+    let payload_start = meta.sequence_payload_offset();
+    let sequence_chunks =
+        read_chunk_rows(input, sequence_chunk_count, payload_start)?;
+    validate_chunk_layout(
+        &sequence_chunks,
+        sequences_len,
+        payload_start,
+        meta.payload_offset + meta.payload_len,
+    )?;
+    Ok(IdSequenceGroupCore {
+        group_index,
+        ids,
+        records,
+        sequence_chunks,
+    })
+}
+
 fn read_chunk_table<R>(
     input: &mut R,
     count: usize,
@@ -6200,7 +6312,7 @@ where
             "record-group chunk table size overflow",
         )
     })?;
-    let mut payload_offset = input
+    let payload_offset = input
         .stream_position()?
         .checked_add(table_bytes)
         .ok_or_else(|| {
@@ -6209,6 +6321,15 @@ where
                 "record-group chunk payload offset overflow",
             )
         })?;
+    read_chunk_rows(input, count, payload_offset)
+}
+
+fn read_chunk_rows<R: Read>(
+    input: &mut R,
+    count: usize,
+    mut payload_offset: u64,
+) -> io::Result<Vec<ChunkMeta>>
+{
     let mut uncompressed_start = 0u64;
     let mut chunks = Vec::with_capacity(count);
     // Buffer the length pairs together, including when the caller is a
@@ -9780,6 +9901,67 @@ mod tests
     }
 
     #[test]
+    fn buffered_id_metadata_keeps_absolute_chunk_offsets()
+    {
+        let mut profile = RecordGroupCompressionProfile::balanced();
+        profile.sequence_chunk_bytes = 128;
+        profile.random_access_layout =
+            RecordGroupRandomAccessLayout::ByteChunks;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile,
+            CompressionTransform::None,
+        );
+        let mut output = Cursor::new(vec![0; 321]);
+        output.seek(SeekFrom::End(0)).unwrap();
+        let mut state = 5331u32;
+        let header = (0..32_768)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                b'!' + (state % 90) as u8
+            })
+            .collect();
+        let sequence: Vec<_> =
+            (0..512 * 1024).map(|i| b"ACGTN"[i % 5]).collect();
+        writer
+            .push(
+                &mut output,
+                RecordGroupRecord {
+                    id: b"check".to_vec(),
+                    header: Some(header),
+                    sequence: sequence.clone(),
+                    qualities: None,
+                },
+            )
+            .unwrap();
+        let section = writer.finish(&mut output).unwrap();
+        let mut input = CountingCursor::new(output.into_inner());
+        let mut store =
+            RecordGroupStore::from_reader(&mut input, section).unwrap();
+        let g = &store.groups[0];
+        let prefix = g.sequence_payload_offset() - g.payload_offset;
+        assert!((8193..=65536).contains(&prefix));
+        assert!(g.sequence_chunk_count > 1);
+        input.fail_next_read();
+        assert!(store.id_by_ordinal(&mut input, 0).is_err());
+        assert!(store.id_sequence_cache.is_empty());
+        input.reset_counts();
+        assert_eq!(store.id_by_ordinal(&mut input, 0).unwrap(), "check");
+        assert_eq!((input.read_calls, input.bytes_read), (1, prefix as usize));
+        let boundary = store.id_sequence_cache.back().unwrap().sequence_chunks
+            [1]
+        .uncompressed_start;
+        let (start, end) = (boundary - 10, boundary + 10);
+        assert_eq!(
+            store
+                .sequence_windows_by_ids(&mut input, &[("check", start, end)])
+                .unwrap(),
+            vec![Some(sequence[start as usize..end as usize].to_vec())]
+        );
+    }
+
+    #[test]
     fn v5_fp16_collision_is_resolved_by_exact_id_verification()
     {
         let mut seen = HashMap::<u16, Vec<u8>>::new();
@@ -9909,6 +10091,7 @@ mod tests
                 ordinal_lengths: None,
                 persisted_accounting: None,
             }),
+            read_ahead: None,
             buckets: None,
             bucket_rows: HashMap::new(),
             bucket_entries: HashMap::new(),

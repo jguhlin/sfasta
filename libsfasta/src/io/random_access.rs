@@ -22,6 +22,125 @@ use std::sync::Mutex;
 
 const DEFAULT_PREAD_BUFFER_BYTES: usize = 8 * 1024;
 
+/// Optional read-ahead on the already-open file or mapping. A hint
+/// never changes the reader's cursor and is not required for
+/// correctness.
+#[derive(Debug, Clone)]
+pub(crate) enum ReadAhead
+{
+    #[cfg(target_os = "linux")]
+    File(Arc<File>),
+    #[cfg(unix)]
+    Map(Arc<memmap2::Mmap>),
+}
+
+impl ReadAhead
+{
+    pub(crate) fn for_file(file: &Arc<File>) -> Option<Self>
+    {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Self::File(Arc::clone(file)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
+    pub(crate) fn request_dense_ranges(
+        &self,
+        ranges: impl Iterator<Item = std::ops::Range<u64>>,
+        max_bytes_per_request: u64,
+    )
+    {
+        advise_dense_ranges(ranges, max_bytes_per_request, |start, len| {
+            self.request(start, len)
+        });
+    }
+
+    fn request(&self, start: u64, len: u64)
+    {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::File(file) => {
+                if let (Ok(offset), Ok(length)) =
+                    (i64::try_from(start), i64::try_from(len))
+                {
+                    let _ = nix::fcntl::posix_fadvise(
+                        file,
+                        offset,
+                        length,
+                        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+            #[cfg(unix)]
+            Self::Map(map) => {
+                if let (Ok(offset), Ok(length)) =
+                    (usize::try_from(start), usize::try_from(len))
+                    && offset
+                        .checked_add(length)
+                        .is_some_and(|end| end <= map.len())
+                {
+                    let _ = map.advise_range(
+                        memmap2::Advice::WillNeed,
+                        offset,
+                        length,
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            _ => {
+                let _ = start;
+            }
+        }
+    }
+}
+
+// Group nearby, ordered requests before issuing hints. Cap both the
+// acceptable gap and the average bytes per request to avoid
+// speculative I/O for scattered hits. The per-call budget also bounds
+// cache pressure.
+fn advise_dense_ranges(
+    ranges: impl Iterator<Item = std::ops::Range<u64>>,
+    max_bytes_per_request: u64,
+    mut advise: impl FnMut(u64, u64),
+)
+{
+    let mut ranges = ranges.filter(|r| !r.is_empty()).peekable();
+    let mut budget = 32 * 1024 * 1024u64;
+    while let Some(mut range) = ranges.next() {
+        let mut count = 1;
+        while let Some(next) = ranges.next_if(|next| {
+            next.start >= range.start
+                && next.start.saturating_sub(range.end)
+                    <= 4 * max_bytes_per_request
+                && next.end - range.start <= 8 * 1024 * 1024
+        }) {
+            range.end = range.end.max(next.end);
+            count += 1;
+        }
+        let span = range.end - range.start;
+        if count >= 8 && span <= count * max_bytes_per_request {
+            let bytes = span.min(budget);
+            // Kernels may cap a single WILLNEED request. Submit bounded
+            // pieces so later parts of a dense range can start in parallel.
+            let limit = range.start + bytes;
+            while range.start < limit {
+                let len = (limit - range.start).min(512 * 1024);
+                advise(range.start, len);
+                range.start += len;
+            }
+            budget -= bytes;
+            if budget == 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn resolve_seek(current: u64, len: u64, seek: SeekFrom) -> io::Result<u64>
 {
     let (base, offset) = match seek {
@@ -64,6 +183,18 @@ pub struct MmapReader
 
 impl MmapReader
 {
+    pub(crate) fn read_ahead(&self) -> Option<ReadAhead>
+    {
+        #[cfg(unix)]
+        {
+            Some(ReadAhead::Map(self.mapping.clone()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Map a file with the operating system's normal access policy
     /// and create a cursor positioned at byte zero.
     ///
@@ -287,6 +418,18 @@ impl Clone for PreadReader
 
 impl PreadReader
 {
+    pub(crate) fn read_ahead(&self) -> Option<ReadAhead>
+    {
+        #[cfg(target_os = "linux")]
+        {
+            ReadAhead::for_file(&self.file)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     /// Open a file using an 8 KiB read-ahead buffer.
     pub fn open<P>(path: P) -> io::Result<Self>
     where
@@ -506,6 +649,36 @@ mod tests
     }
 
     #[cfg(any(unix, windows))]
+    #[test]
+    fn dense_hints_skip_sparse_ranges_and_bound_speculative_io()
+    {
+        let mut hints = Vec::new();
+        let stride = 64 * 1024u64;
+        advise_dense_ranges(
+            (0..8192).map(|i| i * stride..i * stride + 100),
+            stride,
+            |offset, len| hints.push(offset..offset + len),
+        );
+        assert_eq!(
+            hints.iter().map(|r| r.end - r.start).sum::<u64>(),
+            32 * 1024 * 1024
+        );
+        assert!(
+            hints
+                .iter()
+                .all(|r| r.start < r.end && r.end - r.start <= 512 * 1024)
+        );
+        assert!(hints.windows(2).all(|r| r[0].end <= r[1].start));
+
+        hints.clear();
+        advise_dense_ranges(
+            (0..128).map(|i| i * stride..i * stride + 100),
+            1024,
+            |start, len| hints.push(start..start + len),
+        );
+        assert!(hints.is_empty());
+    }
+
     #[test]
     fn mmap_reader_supports_read_seek_bufread_and_independent_clones()
     {

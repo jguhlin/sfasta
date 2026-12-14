@@ -13,7 +13,7 @@ use std::{
 use crate::{
     datatypes::CompressionProfile,
     index::paged_array::PagedArray,
-    io::{MmapReader, PreadReader},
+    io::{MmapReader, PreadReader, ReadAhead},
     libcompression::CompressionConfig,
     record_group::{
         CompactOrdinalLengths, FixedWindowBatch, RecordGroupQueryHit,
@@ -4248,6 +4248,17 @@ enum SfastaSessionReader
     Mmap(MmapReader),
 }
 
+impl SfastaSessionReader
+{
+    fn read_ahead(&self) -> Option<ReadAhead>
+    {
+        match self {
+            Self::Pread(r) => r.read_ahead(),
+            Self::Mmap(r) => r.read_ahead(),
+        }
+    }
+}
+
 impl Read for SfastaSessionReader
 {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize>
@@ -4312,7 +4323,8 @@ impl SfastaReadSession
         parsed: &Sfasta<'_>,
     ) -> Option<Self>
     {
-        let coordinator = parsed.record_groups.as_ref()?.fresh_worker();
+        let mut coordinator = parsed.record_groups.as_ref()?.fresh_worker();
+        coordinator.read_ahead = reader.read_ahead();
         Some(Self {
             worker_reader: reader.clone(),
             coordinator_reader: reader,
@@ -4324,7 +4336,10 @@ impl SfastaReadSession
         reader: SfastaSessionReader,
     ) -> Result<Option<Self>, String>
     {
-        let mut parsed = SfastaParser::open_from_buffer(reader.clone())?;
+        let mut parsed = SfastaParser::open_with_read_ahead(
+            reader.clone(),
+            reader.read_ahead(),
+        )?;
         let Some(coordinator) = parsed.record_groups.take() else {
             return Ok(None);
         };
@@ -4987,8 +5002,9 @@ impl<'sfa> SfastaParser<'sfa>
         let in_buf = std::fs::File::open(&path).unwrap_or_else(|_| {
             panic!("Unable to open file: {}", path.as_ref().display())
         });
-        let in_buf = std::io::BufReader::new(in_buf);
-        SfastaParser::open_from_buffer(in_buf)
+        let in_buf = Arc::new(in_buf);
+        let ahead = ReadAhead::for_file(&in_buf);
+        Self::open_with_read_ahead(std::io::BufReader::new(in_buf), ahead)
     }
 
     /// Open an `.sfasta` file through one persistent read-only memory
@@ -5012,7 +5028,10 @@ impl<'sfa> SfastaParser<'sfa>
     {
         let path = path.as_ref();
         match crate::io::MmapReader::open(path) {
-            Ok(reader) => Self::open_from_buffer(reader),
+            Ok(reader) => {
+                let ahead = reader.read_ahead();
+                Self::open_with_read_ahead(reader, ahead)
+            }
             Err(error) => {
                 log::debug!(
                     "Unable to memory-map {} ({error}); falling back to positional reads",
@@ -5045,7 +5064,10 @@ impl<'sfa> SfastaParser<'sfa>
     {
         let path = path.as_ref();
         match crate::io::MmapReader::open_random(path) {
-            Ok(reader) => Self::open_from_buffer(reader),
+            Ok(reader) => {
+                let ahead = reader.read_ahead();
+                Self::open_with_read_ahead(reader, ahead)
+            }
             Err(error) => {
                 log::debug!(
                     "Unable to memory-map {} with random advice ({error}); falling back to positional reads",
@@ -5071,12 +5093,23 @@ impl<'sfa> SfastaParser<'sfa>
         let reader = crate::io::PreadReader::open(path).map_err(|error| {
             format!("Unable to open file {}: {error}", path.display())
         })?;
-        Self::open_from_buffer(reader)
+        let ahead = reader.read_ahead();
+        Self::open_with_read_ahead(reader, ahead)
     }
 
     // NOTE: parallel load path can be revisited if needed.
     /// Open an `.sfasta` reader from any `Read + Seek` buffer.
-    pub fn open_from_buffer<R>(mut in_buf: R) -> Result<Sfasta<'sfa>, String>
+    pub fn open_from_buffer<R>(in_buf: R) -> Result<Sfasta<'sfa>, String>
+    where
+        R: 'sfa + Read + Seek + Send + Sync + BufRead,
+    {
+        Self::open_with_read_ahead(in_buf, None)
+    }
+
+    fn open_with_read_ahead<R>(
+        mut in_buf: R,
+        ahead: Option<ReadAhead>,
+    ) -> Result<Sfasta<'sfa>, String>
     where
         R: 'sfa + Read + Seek + Send + Sync + BufRead,
     {
@@ -5158,11 +5191,12 @@ impl<'sfa> SfastaParser<'sfa>
         if sfasta.directory.seqlocs_loc.is_none()
             && let Some(record_groups_loc) = sfasta.directory.sequences_loc
         {
-            let record_groups = RecordGroupStore::from_reader(
+            let mut record_groups = RecordGroupStore::from_reader(
                 &mut in_buf,
                 record_groups_loc.get(),
             )
             .map_err(|x| format!("Error reading SFASTA record groups: {x}"))?;
+            record_groups.read_ahead = ahead;
             sfasta.record_groups = Some(record_groups);
             sfasta.buf = Some(RwLock::new(Box::new(in_buf)));
             log::info!("Record-group file open complete");

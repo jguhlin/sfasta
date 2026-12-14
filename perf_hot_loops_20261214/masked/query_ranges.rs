@@ -14,9 +14,9 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>>
 {
     let args: Vec<_> = env::args().collect();
-    if args.len() != 4 {
+    if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: query_ranges ARCHIVE id|ordinal|index|scalar-index MANIFEST".into()
+            "usage: query_ranges ARCHIVE id|ordinal|index|scalar-index MANIFEST [pread|buffered|mmap]".into()
         );
     }
     let manifest = fs::read_to_string(&args[3])?;
@@ -36,9 +36,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
         });
     }
     let ids: Vec<_> = by_id.iter().map(|request| request.id).collect();
-    let mut reader = SfastaParser::open_pread(&args[1])?;
+    let opening = Instant::now();
+    let mut reader = match args.get(4).map(String::as_str) {
+        None | Some("pread") => SfastaParser::open_pread(&args[1])?,
+        Some("buffered") => SfastaParser::open(&args[1])?,
+        Some("mmap") => SfastaParser::open_mmap(&args[1])?,
+        _ => return Err("unknown reader".into()),
+    };
+    let open_ns = opening.elapsed().as_nanos();
     let start = Instant::now();
     let mut output = io::BufWriter::new(io::stdout().lock());
+    let report = || {
+        let query_ns = start.elapsed().as_nanos();
+        if args.len() == 5 {
+            eprintln!("{open_ns} {query_ns}");
+        } else {
+            eprintln!("{query_ns}");
+        }
+    };
     if matches!(args[2].as_str(), "index" | "scalar-index") {
         let rows = if args[2] == "scalar-index" {
             ids.iter()
@@ -47,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
         } else {
             reader.lookup_ordinals(&ids)?
         };
-        eprintln!("{}", start.elapsed().as_nanos());
+        report();
         for row in rows {
             output.write_all(&row.unwrap_or(u32::MAX).to_le_bytes())?;
         }
@@ -57,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
             "ordinal" => reader.get_sequence_slices_by_ordinals(&by_ordinal)?,
             _ => return Err("unknown query mode".into()),
         };
-        eprintln!("{}", start.elapsed().as_nanos());
+        report();
         for row in rows {
             match row {
                 Some(bytes) => {

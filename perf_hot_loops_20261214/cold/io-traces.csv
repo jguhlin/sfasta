@@ -1,0 +1,17 @@
+dataset,shape,reader,directory_reads,hash_index_reads,group_reads,group_bytes,hints,hint_bytes
+short,single,previous,11,2,1,8192,0,0
+short,single,candidate,4,2,1,8192,0,0
+short,mixed,previous,11,232,213,1744896,0,0
+short,mixed,candidate,4,232,213,1744896,30,14822315
+short,miss,previous,11,239,1,8192,0,0
+short,miss,candidate,4,239,1,8192,19,9617155
+short,dense,previous,11,1001,1160,9502720,0,0
+short,dense,candidate,4,1001,1160,9502720,85,43547237
+protein,single,previous,11,2,2,16384,0,0
+protein,single,candidate,8,2,1,28153,0,0
+protein,mixed,previous,11,160,455,3727360,0,0
+protein,mixed,candidate,8,160,179,6200672,6,2836885
+protein,miss,previous,11,168,2,16384,0,0
+protein,miss,candidate,8,168,1,27479,6,2842910
+protein,dense,previous,11,357,1316,10781720,0,0
+protein,dense,candidate,8,357,532,17464076,65,33554432
