@@ -63,3 +63,28 @@ jobs:
         with:
           name: sfasta-linux-glibc
           path: sfasta-linux-glibc.tar.gz
+
+  release_artifacts:
+    name: Build release distributions from the tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build_and_test, fuse_integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev zlib1g-dev patchelf
+      - run: rustup toolchain install 1.92 --profile minimal
+      - uses: swatinem/rust-cache@v2
+      - run: python -m pip install maturin==1.16.0
+      - run: scripts/build-linux-release.sh "$RUNNER_TEMP/dist"
+      - name: Verify the tag and checksums
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(target/release/sfa --version | cut -d' ' -f2)"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sfasta-${{ github.ref_name }}-linux
+          path: ${{ runner.temp }}/dist/

@@ -20,6 +20,10 @@ CMake, libclang, and the zlib development headers. Run
 to build `target/release/sfa`. Run `cargo test --workspace --locked` to check
 the workspace. The Linux FUSE compatibility suite runs separately.
 
+To reproduce the release artifacts, install Maturin 1.16.0 and run
+`scripts/build-linux-release.sh`. It builds the CLI bundle, both Rust crates,
+the Python source distribution, a wheel built from that source, and SHA-256 checksums.
+
 ## Usage
 
 ### Compression
