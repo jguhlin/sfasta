@@ -52,13 +52,14 @@ impl Table
         for &i in order.iter().take(unassigned) {
             frequencies[i] += 1;
         }
-        Self::from_frequencies(frequencies).expect("normalized quality counts")
+        Self::from_frequencies(frequencies.into_iter()).expect("normalized quality counts")
     }
 
-    fn from_frequencies(freq: impl IntoIterator<Item = u16>)
+    fn from_frequencies(freq: impl ExactSizeIterator<Item = u16>)
     -> io::Result<Self>
     {
-        let mut cumulative = vec![0];
+        let mut cumulative = Vec::with_capacity(freq.len() + 1);
+        cumulative.push(0);
         let mut sum = 0u32;
         for value in freq {
             sum += u32::from(value);
@@ -293,6 +294,14 @@ impl Model
 
     pub(super) fn from_config(config: &CompressionConfig) -> io::Result<Self>
     {
+        let packed = Self::model_payload(config)?;
+        let mut decoded = Vec::with_capacity(MAX_MODEL_BYTES);
+        model_compression().decompress_into(packed, &mut decoded)?;
+        Self::read_model(&decoded)
+    }
+
+    fn model_payload(config: &CompressionConfig) -> io::Result<&[u8]>
+    {
         if config.compression_level != 1
             || config.pre_compression_transform != CompressionTransform::None
         {
@@ -308,8 +317,11 @@ impl Model
         if bytes.len() > MAX_MODEL_BYTES || packed.is_empty() {
             return Err(invalid("invalid previous-two rANS model length"));
         }
-        let mut decoded = Vec::with_capacity(MAX_MODEL_BYTES);
-        model_compression().decompress_into(packed, &mut decoded)?;
+        Ok(packed)
+    }
+
+    fn read_model(decoded: &[u8]) -> io::Result<Self>
+    {
         let Some((&n, mut body)) = decoded.split_first() else {
             return Err(invalid("empty quality model"));
         };
@@ -425,75 +437,158 @@ impl Model
         {
             return Err(invalid("invalid previous-two quality frame length"));
         }
-        let Some((&mode, mut body)) = frame.split_first() else {
+        let Some((&mode, body)) = frame.split_first() else {
             return Err(invalid("missing previous-two quality frame tag"));
         };
-        if mode == 0 && body.len() == expected {
-            output.extend_from_slice(body);
-            return Ok(());
+        match mode {
+            0 if body.len() == expected => {
+                output.extend_from_slice(body);
+                Ok(())
+            }
+            1 => self.decode_coded(CodedFrame::parse(body, expected)?, output),
+            _ => Err(invalid("invalid previous-two quality frame tag")),
         }
-        if mode != 1 {
-            return Err(invalid("invalid previous-two quality frame tag"));
-        }
+    }
 
-        let mut runs = Vec::new();
-        let mut remaining = expected;
-        while remaining > 0 {
-            let run = read_chunk_number(&mut body)?;
-            let len = read_chunk_number(&mut body)?;
-            let bytes = run
-                .checked_mul(len)
-                .filter(|&bytes| bytes != 0 && bytes <= remaining)
-                .ok_or_else(|| invalid("invalid quality fragment lengths"))?;
-            runs.push((run, len));
-            remaining -= bytes;
+    fn decode_coded(
+        &self,
+        frame: CodedFrame<'_>,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        let CodedFrame { runs, mut payload } = frame;
+        for (run, len) in runs {
+            for _ in 0..run {
+                self.decode_fragment(&mut payload, len, output)?;
+            }
         }
+        payload.finish()
+    }
+
+    fn decode_fragment(
+        &self,
+        payload: &mut RansPayload<'_>,
+        len: usize,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()>
+    {
+        let escape = self.alphabet.len();
+        let bos = escape + 1;
+        let (mut older, mut previous) = (bos, bos);
+        for _ in 0..len {
+            let symbol = payload.decode_symbol(self.table(older, previous))?;
+            let byte = if symbol == escape {
+                self.decode_literal(&mut payload.literals, escape)?
+            } else {
+                self.alphabet[symbol]
+            };
+            output.push(byte);
+            (older, previous) = (previous, symbol);
+        }
+        Ok(())
+    }
+
+    fn decode_literal(
+        &self,
+        literals: &mut &[u8],
+        escape: usize,
+    ) -> io::Result<u8>
+    {
+        let Some((&literal, remaining)) = literals.split_first() else {
+            return Err(invalid("missing escaped quality byte"));
+        };
+        if usize::from(self.indices[literal as usize]) != escape {
+            return Err(invalid(
+                "escaped quality byte is in the model alphabet",
+            ));
+        }
+        *literals = remaining;
+        Ok(literal)
+    }
+}
+
+struct CodedFrame<'a>
+{
+    runs: Vec<(usize, usize)>,
+    payload: RansPayload<'a>,
+}
+
+impl<'a> CodedFrame<'a>
+{
+    fn parse(mut body: &'a [u8], expected: usize) -> io::Result<Self>
+    {
+        let runs = read_fragment_runs(&mut body, expected)?;
         let literal_count = read_chunk_number(&mut body)?;
         if literal_count > expected {
             return Err(invalid("invalid count of escaped quality bytes"));
         }
-        let mut literals = take(&mut body, literal_count)?.iter().copied();
-        let mut state =
-            u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
+        let literals = take(&mut body, literal_count)?;
+        let state = u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
         if !(RANS_L..RANS_L << 8).contains(&state) {
             return Err(invalid("invalid previous-two rANS state"));
         }
-        let escape = self.alphabet.len();
-        let bos = escape + 1;
-        for (run, len) in runs {
-            for _ in 0..run {
-                let (mut older, mut previous) = (bos, bos);
-                for _ in 0..len {
-                    let table = self.table(older, previous);
-                    let residue = state & (TOTAL - 1);
-                    let symbol = table.0[1..]
-                        .partition_point(|&high| u32::from(high) <= residue);
-                    let (low, freq) = table.interval(symbol);
-                    state = freq * (state >> PRECISION) + residue - low;
-                    while state < RANS_L {
-                        state =
-                            (state << 8) | u32::from(take(&mut body, 1)?[0]);
-                    }
-                    let byte = if symbol == escape {
-                        let literal = literals.next().ok_or_else(|| {
-                            invalid("missing escaped quality byte")
-                        })?;
-                        if usize::from(self.indices[literal as usize]) != escape
-                        {
-                            return Err(invalid(
-                                "escaped quality byte is in the model alphabet",
-                            ));
-                        }
-                        literal
-                    } else {
-                        self.alphabet[symbol]
-                    };
-                    output.push(byte);
-                    (older, previous) = (previous, symbol);
-                }
-            }
+
+        Ok(Self {
+            runs,
+            payload: RansPayload {
+                state,
+                literals,
+                renormalization: body,
+            },
+        })
+    }
+}
+
+fn read_fragment_runs(
+    body: &mut &[u8],
+    mut remaining: usize,
+) -> io::Result<Vec<(usize, usize)>>
+{
+    let mut runs = Vec::new();
+    while remaining > 0 {
+        let run = read_chunk_number(body)?;
+        let len = read_chunk_number(body)?;
+        let bytes = run
+            .checked_mul(len)
+            .filter(|&bytes| bytes != 0 && bytes <= remaining)
+            .ok_or_else(|| invalid("invalid quality fragment lengths"))?;
+        runs.push((run, len));
+        remaining -= bytes;
+    }
+    Ok(runs)
+}
+
+struct RansPayload<'a>
+{
+    state: u32,
+    literals: &'a [u8],
+    renormalization: &'a [u8],
+}
+
+impl RansPayload<'_>
+{
+    #[inline]
+    fn decode_symbol(&mut self, table: &Table) -> io::Result<usize>
+    {
+        let residue = self.state & (TOTAL - 1);
+        let symbol =
+            table.0[1..].partition_point(|&high| u32::from(high) <= residue);
+        let (low, freq) = table.interval(symbol);
+        let mut state = freq * (self.state >> PRECISION) + residue - low;
+        while state < RANS_L {
+            state = (state << 8)
+                | u32::from(take(&mut self.renormalization, 1)?[0]);
         }
-        if state != RANS_L || !body.is_empty() || literals.next().is_some() {
+        self.state = state;
+        Ok(symbol)
+    }
+
+    fn finish(self) -> io::Result<()>
+    {
+        if self.state != RANS_L
+            || !self.renormalization.is_empty()
+            || !self.literals.is_empty()
+        {
             return Err(invalid(
                 "invalid previous-two quality frame termination",
             ));
@@ -561,6 +656,22 @@ fn invalid(message: &'static str) -> io::Error
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn decoded_model_tables_reject_zero_and_incomplete_frequencies()
+    {
+        for frequencies in [[0, 4096], [1, 4094], [1, 4096]] {
+            let mut body = frequencies.into_iter().flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            assert!(read_table(&mut body.as_slice(), 2).is_err());
+            body.pop();
+            assert!(read_table(&mut body.as_slice(), 2).is_err());
+        }
+        let mut body: &[u8] = &[1, 0, 255, 15];
+        let table = read_table(&mut body, 2).unwrap();
+        assert_eq!(table.0, [0, 1, 4096]);
+        assert!(body.is_empty());
+    }
 
     #[test]
     fn representative_sample_preserves_boundaries_and_limits_bytes()
@@ -647,6 +758,61 @@ mod tests
         assert_eq!(decoded, b"J");
         for malformed in [&[0, 1, 2][..], &[1, 0, 1], &[1, 0x80, 0], &[2]] {
             assert!(model.decode(malformed, 1, &mut decoded).is_err());
+        }
+    }
+
+    #[test]
+    fn order2_full_chunk_reuses_output_after_a_decode_error()
+    {
+        let training = b"IIAII".repeat(CHUNK_BYTES / 5);
+        let model = Model::train([training.as_slice()].into_iter()).unwrap();
+        let lengths = [1024, 1024, 2048, 4096];
+        let mut scores = training.repeat(2);
+        scores.truncate(CHUNK_BYTES);
+        for ordinal in [0, 1023, 1024, CHUNK_BYTES - 1] {
+            scores[ordinal] = b'J';
+        }
+        let frame = model.encode(&scores, &lengths);
+        assert_eq!(frame[0], 1);
+        let mut decoded = Vec::with_capacity(CHUNK_BYTES);
+        let capacity = decoded.capacity();
+        model.decode(&frame, CHUNK_BYTES, &mut decoded).unwrap();
+        assert_eq!(decoded, scores);
+
+        let mut extra = frame.clone();
+        extra.push(0);
+        for malformed in [&frame[..frame.len() - 1], extra.as_slice()] {
+            assert_eq!(
+                model
+                    .decode(malformed, CHUNK_BYTES, &mut decoded)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+            );
+            model.decode(&frame, CHUNK_BYTES, &mut decoded).unwrap();
+            assert_eq!(decoded, scores);
+            assert_eq!(decoded.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn order2_rejects_invalid_coded_frame_metadata()
+    {
+        let model = Model::train([b"IIAII".as_slice()].into_iter()).unwrap();
+        for frame in [
+            &[1, 0, 1][..],                  // Empty run.
+            &[1, 1, 0][..],                  // Empty fragment.
+            &[1, 2, 0x80, 2][..],            // Run exceeds decoded length.
+            &[1, 1, 0x80][..],               // Truncated length.
+            &[1, 1, 0x80, 2, 0x81, 2],       // Too many literals.
+            &[1, 1, 0x80, 2, 0, 0, 0, 0, 0], // Initial state below RANS_L.
+        ] {
+            let mut decoded = vec![0; 256];
+            assert_eq!(
+                model.decode(frame, 256, &mut decoded).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+            );
+            assert!(decoded.is_empty());
         }
     }
 

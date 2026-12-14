@@ -393,39 +393,50 @@ fn cli_early_failure_preserves_destination_and_leaves_no_temporary_file()
     assert!(stderr.contains("--threads must be at least 1"));
     assert!(!zero_thread_output.exists());
 
+    let mut cmd = Command::new(sfa_bin());
+    cmd.args(["convert", "--parse-buffer-kb", "0", "--output"])
+        .arg(&output)
+        .arg("--temp-dir")
+        .arg(&staging_dir)
+        .arg(&same_path);
+    let stderr = run_err(cmd);
+    assert!(stderr.contains("--parse-buffer-kb must be at least 1"));
+    assert_eq!(fs::read(&output).unwrap(), b"existing destination");
+    assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
+
     let malformed_input = dir.join("malformed.fastq");
     let malformed_output = dir.join("malformed.sfasta");
-    fs::write(
-        &malformed_input,
-        b"@valid\nACGT\n+\nIIII\n@truncated\nACGT\n+\nII\n",
-    )
-    .expect("write malformed FASTQ");
-    fs::write(&malformed_output, b"keep this destination")
-        .expect("write malformed-output sentinel");
-    let stderr = run_err({
-        let mut cmd = Command::new(sfa_bin());
-        cmd.arg("convert")
-            .arg("--threads")
-            .arg("2")
-            .arg("--output")
-            .arg(malformed_output.as_os_str())
-            .arg("--temp-dir")
-            .arg(staging_dir.as_os_str())
-            .arg(malformed_input.as_os_str());
-        cmd
-    });
-    assert!(stderr.contains("Unable to convert"));
-    assert!(stderr.contains("unable to parse FASTA/Q record"));
-    assert_eq!(
-        fs::read(&malformed_output).expect("read malformed-output sentinel"),
-        b"keep this destination"
-    );
-    assert_eq!(
-        fs::read_dir(&staging_dir)
-            .expect("read staging dir after failed conversion")
-            .count(),
-        0
-    );
+    for valid_records in [1, 2049] {
+        let mut fastq = b"@valid\nACGT\n+\nIIII\n".repeat(valid_records);
+        fastq.extend_from_slice(b"@truncated\nACGT\n+\nII\n");
+        fs::write(&malformed_input, fastq).expect("write malformed FASTQ");
+        fs::write(&malformed_output, b"keep this destination")
+            .expect("write malformed-output sentinel");
+        let stderr = run_err({
+            let mut cmd = Command::new(sfa_bin());
+            cmd.arg("convert")
+                .arg("--threads")
+                .arg("2")
+                .arg("--output")
+                .arg(malformed_output.as_os_str())
+                .arg("--temp-dir")
+                .arg(staging_dir.as_os_str())
+                .arg(malformed_input.as_os_str());
+            cmd
+        });
+        assert!(stderr.contains("Unable to convert"));
+        assert!(stderr.contains("unable to parse FASTA/Q record"));
+        assert_eq!(
+            fs::read(&malformed_output).expect("read malformed-output sentinel"),
+            b"keep this destination"
+        );
+        assert_eq!(
+            fs::read_dir(&staging_dir)
+                .expect("read staging dir after failed conversion")
+                .count(),
+            0
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -1036,6 +1047,63 @@ fn cli_parallel_fastq_view_preserves_order_across_bounded_jobs()
     assert!(parallel.contains("@read_08192 metadata_08192\n"));
     assert!(parallel.contains("@read_08299 metadata_08299\n"));
 
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_faidx_keeps_source_order_across_streamed_batches()
+{
+    use std::{io::Write, process::Stdio};
+
+    let fixture = workspace_root()
+        .join("libsfasta/test_data/test_sequence_conversion.sfasta");
+    let dir = temp_dir("sfasta-cli-faidx-sources");
+    let ids_file = dir.join("query-ids.txt");
+    fs::write(&ids_file, "test3 ".repeat(4097) + "missing-file\n")
+        .expect("write query IDs");
+
+    let mut child = Command::new(sfa_bin())
+        .args(["faidx", "--no-wrap", "--stdin", "--ids-file"])
+        .arg(&ids_file)
+        .arg(&fixture)
+        .args(["test4", "missing-positional"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn faidx");
+    child.stdin.take().unwrap()
+        .write_all("test2\u{3000}test4 missing-stdin\n".as_bytes())
+        .expect("write query IDs to stdin");
+    let output = child.wait_with_output().expect("wait for faidx");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        concat!(
+            "warning: ID not found: missing-positional\n",
+            "warning: ID not found: missing-file\n",
+            "warning: ID not found: missing-stdin\n",
+            "warning: 3 / 4103 IDs not found\n",
+        )
+    );
+    let expected = run_ok({
+        let mut cmd = Command::new(sfa_bin());
+        cmd.args(["faidx", "--no-wrap"]).arg(&fixture)
+            .arg("test4").args(std::iter::repeat_n("test3", 4097))
+            .args(["test2", "test4"]);
+        cmd
+    });
+    assert_eq!(output.stdout, expected.as_bytes());
+
+    let empty = Command::new(sfa_bin())
+        .args(["faidx", "--stdin"])
+        .arg(fixture)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run faidx with no IDs");
+    assert!(!empty.status.success());
+    assert!(empty.stdout.is_empty());
+    assert_eq!(empty.stderr, b"No query IDs provided\n");
     let _ = fs::remove_dir_all(dir);
 }
 

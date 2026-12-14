@@ -7,6 +7,6 @@ publish = false
 [workspace]
 
 [dependencies]
-binseq = { path = "../../../binseq" }
+binseq = { version = "=0.9.0" }
 memmap2 = "0.9.12"
 zstd-safe = "7.4.2"

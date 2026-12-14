@@ -1,18 +1,18 @@
 use super::{
     Key, Value,
-    codec::{
-        encode_front_coded_string_u32,
-        encode_front_coded_string_u32_with_restart,
-    },
+    codec::encode_front_coded_string_u32_with_restart,
     compression::{CompressionConfig, CompressionTransform, CompressionType},
 };
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     io,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
 };
 
 const MAGIC: u32 = 0x4250_4c43;
+const TREE_HEADER_BYTES: usize = 4 + 9 * 8;
+const TREE_PAGE_ROW_BYTES: usize = 4 + 4 + 8 + 8 + 4 + 8 + 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Summary metadata for a serialized bulk-built B+ tree.
@@ -55,6 +55,42 @@ pub struct BPlusPageMeta
 
 impl BPlusPageMeta
 {
+    fn encode(&self, output: &mut impl Write) -> io::Result<()>
+    {
+        let mut row = [0; TREE_PAGE_ROW_BYTES];
+        let flags =
+            u64::from(self.is_leaf) | (u64::from(self.front_coded_leaf) << 1);
+        row[..4].copy_from_slice(&self.level.to_le_bytes());
+        row[8..16].copy_from_slice(&self.page_id.to_le_bytes());
+        row[16..24].copy_from_slice(&flags.to_le_bytes());
+        row[24..28].copy_from_slice(&self.compression_marker.to_le_bytes());
+        row[28..36].copy_from_slice(&self.byte_offset.to_le_bytes());
+        row[36..44].copy_from_slice(&self.byte_len.to_le_bytes());
+        output.write_all(&row)
+    }
+
+    fn decode(input: &mut impl Read) -> io::Result<Self>
+    {
+        let mut row = [0; TREE_PAGE_ROW_BYTES];
+        input.read_exact(&mut row)?;
+        let read_u32 = |start| {
+            u32::from_le_bytes(row[start..start + 4].try_into().unwrap())
+        };
+        let read_u64 = |start| {
+            u64::from_le_bytes(row[start..start + 8].try_into().unwrap())
+        };
+        let flags = read_u64(16);
+        Ok(Self {
+            level: read_u32(0),
+            page_id: read_u64(8),
+            is_leaf: flags & 1 != 0,
+            front_coded_leaf: flags & 2 != 0,
+            compression_marker: read_u32(24),
+            byte_offset: read_u64(28),
+            byte_len: read_u64(36),
+        })
+    }
+
     /// Decodes the page compression marker into a concrete
     /// compression config.
     pub fn tree_compression(&self) -> io::Result<Option<CompressionConfig>>
@@ -86,6 +122,12 @@ struct StoredPage
     page_id: u64,
     is_leaf: bool,
     bytes: Vec<u8>,
+}
+
+struct PreparedPage<'a>
+{
+    meta: BPlusPageMeta,
+    payload: Cow<'a, [u8]>,
 }
 
 #[derive(Debug)]
@@ -188,33 +230,12 @@ where
     }
 
     /// Enables front-coded leaf pages for `Vec<u8> -> u32` mappings.
-    pub fn with_front_coded_string_u32_leaves(mut self) -> Self
+    pub fn with_front_coded_string_u32_leaves(self) -> Self
     where
         K: AsRef<[u8]>,
         V: Into<u32> + Copy,
     {
-        let serializer = move |keys: &[K], values: &[V]| {
-            if keys.len() != values.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "leaf key/value length mismatch",
-                ));
-            }
-
-            let mut pairs = Vec::with_capacity(keys.len());
-            for (key, value) in keys.iter().zip(values.iter()) {
-                pairs.push((key.as_ref().to_vec(), (*value).into()));
-            }
-
-            let mut buf = encode_front_coded_string_u32(pairs)?;
-            buf.insert(0, 0x46);
-            Ok(buf)
-        };
-
-        self.leaf_serializer =
-            LeafSerializer::FrontCodedStringU32(Box::new(serializer));
-        self.front_coded_leaves = true;
-        self
+        self.with_front_coded_string_u32_leaves_with_restart(0)
     }
 
     /// Enables front-coded leaf pages with a custom restart interval.
@@ -234,11 +255,10 @@ where
                 ));
             }
 
-            let mut pairs = Vec::with_capacity(keys.len());
-            for (key, value) in keys.iter().zip(values.iter()) {
-                pairs.push((key.as_ref().to_vec(), (*value).into()));
-            }
-
+            let pairs = keys
+                .iter()
+                .zip(values)
+                .map(|(key, value)| (key.as_ref(), (*value).into()));
             let mut buf = encode_front_coded_string_u32_with_restart(
                 pairs,
                 Some(interval),
@@ -426,157 +446,92 @@ where
     {
         let meta = self.finish()?;
         let start = out.stream_position()?;
-
-        const MAGIC_LEN: usize = 4;
-        const HEADER_LEN: usize = 9 * 8;
-        const DIRECTORY_ENTRY_LEN: usize = 4 + 4 + 8 + 8 + 8 + 8 + 4;
-        let header_len =
-            u64::try_from(MAGIC_LEN + HEADER_LEN).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "header len")
-            })?;
-        let directory_len = u64::try_from(
-            self.stored_pages.len().saturating_mul(DIRECTORY_ENTRY_LEN),
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "directory size overflow",
-            )
-        })?;
-        let mut current_data_offset = start + header_len + directory_len;
-        let mut page_dirs: Vec<(u32, u64, bool, bool, u32, u64, u64)> =
-            Vec::with_capacity(self.stored_pages.len());
-        let mut page_payloads: Vec<Vec<u8>> =
-            Vec::with_capacity(self.stored_pages.len());
-        for page in &self.stored_pages {
-            let page_payload: Vec<u8> = match &self.page_compression {
-                Some(compression) => {
-                    compression.compress(&page.bytes).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unable to compress page payload",
-                        )
-                    })?
-                }
-                None => page.bytes.clone(),
-            };
-
-            let byte_len = u64::try_from(page_payload.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "page byte length overflow",
-                )
-            })?;
-
-            let compression_marker =
-                page_compression_marker(self.page_compression.as_ref());
-
-            page_dirs.push((
-                page.level,
-                page.page_id,
-                page.is_leaf,
-                self.front_coded_leaves && page.is_leaf,
-                compression_marker,
-                current_data_offset,
-                byte_len,
-            ));
-            page_payloads.push(page_payload);
-            current_data_offset =
-                current_data_offset.checked_add(byte_len).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "page payload offset overflow",
-                    )
-                })?;
+        if let Some(codec) = &self.page_compression
+            && codec.compression_type == CompressionType::ZSTD
+        {
+            let (directory, payload) = self.prepare_zstd_pages(codec, start)?;
+            meta.encode(out)?;
+            for page in directory {
+                page.encode(out)?;
+            }
+            out.write_all(&payload)?;
+            return Ok(start);
         }
+        let pages = self.prepare_pages(start)?;
+        meta.encode(out)?;
+        for page in &pages {
+            page.meta.encode(out)?;
+        }
+        for page in pages {
+            out.write_all(&page.payload)?;
+        }
+        Ok(start)
+    }
 
-        out.write_all(&MAGIC.to_le_bytes())?;
-        out.write_all(
-            &u64::try_from(meta.order)
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "order overflow")
-                })?
-                .to_le_bytes(),
-        )?;
-        out.write_all(
-            &u64::try_from(meta.branch_factor)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "branch_factor overflow",
-                    )
-                })?
-                .to_le_bytes(),
-        )?;
-        out.write_all(
-            &u64::try_from(meta.entries)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "entry count overflow",
-                    )
-                })?
-                .to_le_bytes(),
-        )?;
-        out.write_all(
-            &u64::try_from(meta.leaf_pages)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "leaf page count overflow",
-                    )
-                })?
-                .to_le_bytes(),
-        )?;
-        out.write_all(
-            &u64::try_from(meta.internal_pages)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "internal page count overflow",
-                    )
-                })?
-                .to_le_bytes(),
-        )?;
-        out.write_all(&meta.root_page.to_le_bytes())?;
-        out.write_all(
-            &u64::from(meta.duplicate_policy == DuplicatePolicy::Reject)
-                .to_le_bytes(),
-        )?;
-        out.write_all(&u64::from(meta.pages_sorted_by_id).to_le_bytes())?;
-        out.write_all(&u64::from(meta.page_ids_contiguous).to_le_bytes())?;
+    fn prepare_pages(&self, start: u64) -> io::Result<Vec<PreparedPage<'_>>>
+    {
+        let mut offset = payload_start(start, self.stored_pages.len())?;
+        let marker = page_compression_marker(self.page_compression.as_ref());
+        let mut pages = Vec::with_capacity(self.stored_pages.len());
+        for page in &self.stored_pages {
+            let payload = match &self.page_compression {
+                Some(codec) => {
+                    Cow::Owned(codec.compress(&page.bytes).map_err(|_| {
+                        invalid_tree("unable to compress page payload")
+                    })?)
+                }
+                None => Cow::Borrowed(page.bytes.as_slice()),
+            };
+            let meta =
+                self.page_metadata(page, marker, &mut offset, payload.len())?;
+            pages.push(PreparedPage { meta, payload });
+        }
+        Ok(pages)
+    }
 
-        for (
-            level,
-            page_id,
-            is_leaf,
-            front_coded_leaf,
-            compression_marker,
+    fn prepare_zstd_pages(
+        &self,
+        codec: &CompressionConfig,
+        start: u64,
+    ) -> io::Result<(Vec<BPlusPageMeta>, Vec<u8>)>
+    {
+        let mut offset = payload_start(start, self.stored_pages.len())?;
+        let marker = page_compression_marker(Some(codec));
+        let mut pages = Vec::with_capacity(self.stored_pages.len());
+        let mut payload = Vec::new();
+        for page in &self.stored_pages {
+            let len = codec
+                .append_zstd_frame(&page.bytes, &mut payload)
+                .map_err(|_| invalid_tree("unable to compress page payload"))?;
+            let meta = self.page_metadata(page, marker, &mut offset, len)?;
+            pages.push(meta);
+        }
+        Ok((pages, payload))
+    }
+
+    fn page_metadata(
+        &self,
+        page: &StoredPage,
+        marker: u32,
+        offset: &mut u64,
+        len: usize,
+    ) -> io::Result<BPlusPageMeta>
+    {
+        let byte_len = u64::try_from(len)
+            .map_err(|_| invalid_tree("page byte length overflow"))?;
+        let byte_offset = *offset;
+        *offset = byte_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| invalid_tree("page payload offset overflow"))?;
+        Ok(BPlusPageMeta {
+            level: page.level,
+            page_id: page.page_id,
+            is_leaf: page.is_leaf,
+            front_coded_leaf: self.front_coded_leaves && page.is_leaf,
+            compression_marker: marker,
             byte_offset,
             byte_len,
-        ) in page_dirs
-        {
-            out.write_all(&level.to_le_bytes())?;
-            out.write_all(&0u32.to_le_bytes())?;
-            out.write_all(&page_id.to_le_bytes())?;
-            let mut flags = 0u64;
-            if is_leaf {
-                flags |= 1u64;
-                if front_coded_leaf {
-                    flags |= 2u64;
-                }
-            }
-            out.write_all(&flags.to_le_bytes())?;
-            out.write_all(&compression_marker.to_le_bytes())?;
-            out.write_all(&byte_offset.to_le_bytes())?;
-            out.write_all(&byte_len.to_le_bytes())?;
-        }
-
-        for payload in page_payloads {
-            out.write_all(&payload)?;
-        }
-
-        Ok(start)
+        })
     }
 
     fn leaf_capacity(&self) -> usize
@@ -893,18 +848,21 @@ where
     }
 }
 
-fn read_u32(input: &mut impl Read) -> io::Result<u32>
+fn payload_start(start: u64, page_count: usize) -> io::Result<u64>
 {
-    let mut bytes = [0u8; std::mem::size_of::<u32>()];
-    input.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
+    let directory_bytes = u64::try_from(page_count)
+        .ok()
+        .and_then(|count| count.checked_mul(TREE_PAGE_ROW_BYTES as u64))
+        .ok_or_else(|| invalid_tree("directory size overflow"))?;
+    start
+        .checked_add(TREE_HEADER_BYTES as u64)
+        .and_then(|end| end.checked_add(directory_bytes))
+        .ok_or_else(|| invalid_tree("page payload offset overflow"))
 }
 
-fn read_u64(input: &mut impl Read) -> io::Result<u64>
+fn invalid_tree(message: &'static str) -> io::Error
 {
-    let mut bytes = [0u8; std::mem::size_of::<u64>()];
-    input.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
@@ -953,6 +911,32 @@ fn compression_config_from_marker(
 
 impl BPlusTreeMeta
 {
+    fn encode(&self, output: &mut impl Write) -> io::Result<()>
+    {
+        let size = |value| {
+            u64::try_from(value)
+                .map_err(|_| invalid_tree("tree header size overflow"))
+        };
+        let fields = [
+            size(self.order)?,
+            size(self.branch_factor)?,
+            size(self.entries)?,
+            size(self.leaf_pages)?,
+            size(self.internal_pages)?,
+            self.root_page,
+            u64::from(self.duplicate_policy == DuplicatePolicy::Reject),
+            u64::from(self.pages_sorted_by_id),
+            u64::from(self.page_ids_contiguous),
+        ];
+
+        let mut header = [0; TREE_HEADER_BYTES];
+        header[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        for (target, value) in header[4..].chunks_exact_mut(8).zip(fields) {
+            target.copy_from_slice(&value.to_le_bytes());
+        }
+        output.write_all(&header)
+    }
+
     pub fn pages(&self) -> usize
     {
         self.leaf_pages.saturating_add(self.internal_pages)
@@ -971,96 +955,28 @@ impl BPlusTreeMeta
         R: Read + Seek,
     {
         input.seek(SeekFrom::Start(pos))?;
-        let magic = read_u32(input)?;
-        if magic != MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid B+ tree magic",
-            ));
-        }
-
-        let order = usize::try_from(read_u64(input)?).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "order exceeds usize")
-        })?;
-        let branch_factor =
-            usize::try_from(read_u64(input)?).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "branch_factor exceeds usize",
-                )
-            })?;
-        let entries = usize::try_from(read_u64(input)?).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "entries exceed usize")
-        })?;
-        let leaf_pages = usize::try_from(read_u64(input)?).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "leaf page count exceeds usize",
-            )
-        })?;
-        let internal_pages =
-            usize::try_from(read_u64(input)?).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "internal page count exceeds usize",
-                )
-            })?;
-        let root_page = read_u64(input)?;
-        let duplicate_policy = match read_u64(input)? {
-            0 => DuplicatePolicy::Allow,
-            1 => DuplicatePolicy::Reject,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid duplicate policy",
-                ));
-            }
-        };
-        let pages_sorted_by_id = match read_u64(input)? {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid page order flag",
-                ));
-            }
-        };
-        let page_ids_contiguous = match read_u64(input)? {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid page id flag",
-                ));
-            }
-        };
-
-        let page_count = leaf_pages.saturating_add(internal_pages);
-        let mut pages = Vec::with_capacity(page_count);
-
+        let meta = Self::decode_header(input)?;
+        let page_count = meta
+            .leaf_pages
+            .checked_add(meta.internal_pages)
+            .ok_or_else(|| invalid_tree("page count overflow"))?;
+        let mut pages = Vec::new();
         for _ in 0..page_count {
-            let level = read_u32(input)?;
-            let _reserved = read_u32(input)?;
-            let page_id = read_u64(input)?;
-            let flags = read_u64(input)?;
-            let compression_marker = read_u32(input)?;
-            let byte_offset = read_u64(input)?;
-            let byte_len = read_u64(input)?;
-
-            pages.push(BPlusPageMeta {
-                level,
-                page_id,
-                is_leaf: (flags & 1) != 0,
-                front_coded_leaf: (flags & 2) != 0,
-                compression_marker,
-                byte_offset,
-                byte_len,
-            });
+            let page = BPlusPageMeta::decode(input)?;
+            pages.try_reserve(1).map_err(io::Error::other)?;
+            pages.push(page);
         }
+        Ok((meta, pages))
+    }
 
-        let meta = BPlusTreeMeta {
+    fn decode_header(input: &mut impl Read) -> io::Result<Self>
+    {
+        let mut header = [0; TREE_HEADER_BYTES];
+        input.read_exact(&mut header)?;
+        if u32::from_le_bytes(header[..4].try_into().unwrap()) != MAGIC {
+            return Err(invalid_tree("invalid B+ tree magic"));
+        }
+        let [
             order,
             branch_factor,
             entries,
@@ -1068,11 +984,39 @@ impl BPlusTreeMeta
             internal_pages,
             root_page,
             duplicate_policy,
-            pages_sorted_by_id,
-            page_ids_contiguous,
+            sorted,
+            contiguous,
+        ] = std::array::from_fn(|index| {
+            let start = 4 + index * 8;
+            u64::from_le_bytes(header[start..start + 8].try_into().unwrap())
+        });
+        let size = |field| {
+            usize::try_from(field)
+                .map_err(|_| invalid_tree("tree header size exceeds usize"))
         };
-
-        Ok((meta, pages))
+        let flag = |value, message| match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_tree(message)),
+        };
+        Ok(Self {
+            order: size(order)?,
+            branch_factor: size(branch_factor)?,
+            entries: size(entries)?,
+            leaf_pages: size(leaf_pages)?,
+            internal_pages: size(internal_pages)?,
+            root_page,
+            duplicate_policy: if flag(
+                duplicate_policy,
+                "invalid duplicate policy",
+            )? {
+                DuplicatePolicy::Reject
+            } else {
+                DuplicatePolicy::Allow
+            },
+            pages_sorted_by_id: flag(sorted, "invalid page order flag")?,
+            page_ids_contiguous: flag(contiguous, "invalid page id flag")?,
+        })
     }
 }
 
@@ -1082,6 +1026,28 @@ mod tests
     use super::*;
     use crate::index::{SearchFrame, find_front_coded_string_u32_value};
     use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    #[test]
+    fn bplus_tree_rejects_truncated_metadata()
+    {
+        let mut tree = BPlusTreeBuilder::<u32, u32>::new(4, 4);
+        tree.append_sorted(1, 2).unwrap();
+        let mut buffer = Cursor::new(Vec::new());
+        tree.write_to_buffer(&mut buffer).unwrap();
+        let bytes = buffer.into_inner();
+
+        for end in [
+            TREE_HEADER_BYTES - 1,
+            TREE_HEADER_BYTES + TREE_PAGE_ROW_BYTES - 1,
+        ] {
+            let error = BPlusTreeMeta::decode_from_reader(
+                &mut Cursor::new(&bytes[..end]),
+                0,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
 
     #[test]
     fn bplus_tree_builder_allows_equal_keys()
@@ -1157,6 +1123,81 @@ mod tests
             SearchFrame::from_front_coded_leaf(leaf.page_id, &bytes).unwrap();
         assert_eq!(frame.keys, vec![b"chr1".to_vec(), b"chr2".to_vec()]);
         assert_eq!(frame.values, vec![10u32, 20u32]);
+    }
+
+    #[test]
+    fn bplus_tree_writes_pages_at_nonzero_offsets()
+    {
+        let mut builder = BPlusTreeBuilder::<u32, u32>::new(2, 2);
+        for key in 0..5 {
+            builder.append_sorted(key, key * 2).unwrap();
+        }
+        let prefix = b"existing bytes";
+        let mut output = Cursor::new(prefix.to_vec());
+        output.set_position(prefix.len() as u64);
+        let start = builder.write_to_buffer(&mut output).unwrap();
+        assert_eq!(start, prefix.len() as u64);
+        assert!(output.get_ref().starts_with(prefix));
+        let (tree, pages) =
+            BPlusTreeMeta::decode_from_reader(&mut output, start).unwrap();
+        assert_eq!(tree.entries, 5);
+        let first_payload = start
+            + TREE_HEADER_BYTES as u64
+            + (pages.len() * TREE_PAGE_ROW_BYTES) as u64;
+        let mut next = first_payload;
+        for page in pages {
+            assert_eq!(page.byte_offset, next);
+            next += page.byte_len;
+        }
+        assert_eq!(next, output.get_ref().len() as u64);
+    }
+
+    #[test]
+    fn bplus_tree_offset_overflow_fails_before_writing()
+    {
+        struct FarWriter
+        {
+            offset: u64,
+            bytes_written: usize,
+        }
+
+        impl Seek for FarWriter
+        {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64>
+            {
+                assert_eq!(position, SeekFrom::Current(0));
+                Ok(self.offset)
+            }
+        }
+
+        impl Write for FarWriter
+        {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+            {
+                self.bytes_written += bytes.len();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()>
+            {
+                Ok(())
+            }
+        }
+
+        let mut builder = BPlusTreeBuilder::<u32, u32>::new(2, 2);
+        builder.append_sorted(1, 2).unwrap();
+        for offset in [
+            u64::MAX,
+            u64::MAX - (TREE_HEADER_BYTES + TREE_PAGE_ROW_BYTES) as u64,
+        ] {
+            let mut output = FarWriter {
+                offset,
+                bytes_written: 0,
+            };
+            let error = builder.write_to_buffer(&mut output).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(output.bytes_written, 0);
+        }
     }
 
     #[test]

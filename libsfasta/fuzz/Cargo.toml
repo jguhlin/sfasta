@@ -21,9 +21,6 @@ default-features = false
 [workspace]
 members = ["."]
 
-[patch.crates-io]
-bincode = { path = "../../../bincode" }
-
 [[bin]]
 name = "parse_fasta"
 path = "fuzz_targets/parse_fasta.rs"

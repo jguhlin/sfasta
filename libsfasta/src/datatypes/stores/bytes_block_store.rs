@@ -1,5 +1,6 @@
 // NOTE: kept small notes for bytes crate dependency alignment.
 
+use crate::libcompression::compression::legacy;
 use std::{
     collections::VecDeque,
     io::{BufRead, Read, Seek, SeekFrom, Write},
@@ -648,8 +649,11 @@ impl BytesBlockStore
         in_buf
             .read_exact(&mut self.compressed_scratch[..compressed_len])
             .unwrap();
-        self.compression_config
-            .decompress_into(&self.compressed_scratch[..compressed_len], buffer)
+        legacy::decompress_into(
+            &self.compression_config,
+            &self.compressed_scratch[..compressed_len],
+            buffer,
+        )
             .unwrap();
         if self.compressed_scratch.capacity() > BLOCK_CACHE_MAX_RETAINED_BYTES {
             self.compressed_scratch = Vec::new();

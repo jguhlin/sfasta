@@ -279,108 +279,182 @@ static void copy_full_read(const bam1_t *record, FullRead *target)
     }
 }
 
+static int required_fields(const Worker *work)
+{
+    if (work->full) return SAM_SEQ | SAM_QNAME | SAM_QUAL;
+    return SAM_SEQ | (work->reader->names ? SAM_QNAME : 0);
+}
+
+static size_t end_of_container_run(const Worker *work, size_t first)
+{
+    size_t end = first + 1;
+    while (end < work->end &&
+           work->jobs[end].container == work->jobs[end - 1].container + 1)
+        end++;
+    return end;
+}
+
+static void copy_request(const Worker *work, const bam1_t *record, size_t slot)
+{
+    const Request *request = &work->requests[slot];
+    if (request->name && strcmp(request->name, bam_get_qname(record))) return;
+
+    if (work->full) {
+        copy_full_read(record, &work->full[slot]);
+    } else {
+        size_t length = record->core.l_qseq;
+        if (request->start > length || work->width > length - request->start)
+            return;
+        const uint8_t *sequence = bam_get_seq(record);
+        unsigned char *target = work->output + slot * work->width;
+        for (size_t j = 0; j < work->width; j++)
+            target[j] = seq_nt16_str[bam_seqi(sequence, request->start + j)];
+    }
+    work->valid[slot] = 1;
+}
+
+static void read_container_run(const Worker *work, bam1_t *record, int fields,
+                               size_t first, size_t last)
+{
+    htsFile *file = sam_open(work->reader->archive, "r");
+    require(file && hts_set_opt(file, CRAM_OPT_REQUIRED_FIELDS, fields) == 0,
+            "cannot select CRAM data series");
+    sam_hdr_t *header = sam_hdr_read(file);
+    Container start = work->reader->containers[work->jobs[first].container];
+    require(header && cram_seek(file->fp.cram, start.offset, SEEK_SET) == 0,
+            "CRAM seek failed");
+
+    size_t candidate = work->jobs[first].begin;
+    size_t end = work->jobs[last].end;
+    for (uint64_t ordinal = start.first; candidate < end; ordinal++) {
+        require(sam_read1(file, header, record) >= 0, "CRAM seek reached an invalid record");
+        while (candidate < end && work->candidates[candidate].ordinal == ordinal)
+            copy_request(work, record, work->candidates[candidate++].request);
+    }
+    sam_hdr_destroy(header);
+    require(sam_close(file) == 0, "cannot close CRAM read stream");
+}
+
 static void *query_worker(void *pointer)
 {
-    Worker *work = pointer;
-    int fields = SAM_SEQ;
-    if (work->reader->names || work->full) fields |= SAM_QNAME;
-    if (work->full) fields |= SAM_QUAL;
+    const Worker *work = pointer;
+    int fields = required_fields(work);
     bam1_t *record = bam_init1();
     require(record != NULL, "record allocation failed");
-    for (size_t job = work->begin; job < work->end;) {
-        size_t last = job;
-        while (last + 1 < work->end && work->jobs[last + 1].container == work->jobs[last].container + 1)
-            last++;
-        htsFile *file = sam_open(work->reader->archive, "r");
-        require(file && hts_set_opt(file, CRAM_OPT_REQUIRED_FIELDS, fields) == 0, "cannot select CRAM data series");
-        sam_hdr_t *header = sam_hdr_read(file);
-        Container start = work->reader->containers[work->jobs[job].container];
-        require(header && cram_seek(file->fp.cram, start.offset, SEEK_SET) == 0, "CRAM seek failed");
-        size_t candidate = work->jobs[job].begin, end = work->jobs[last].end;
-        for (uint64_t ordinal = start.first; candidate < end; ordinal++) {
-            require(sam_read1(file, header, record) >= 0, "CRAM seek reached an invalid record");
-            while (candidate < end && work->candidates[candidate].ordinal == ordinal) {
-                size_t i = work->candidates[candidate++].request;
-                Request request = work->requests[i];
-                if (request.name && strcmp(request.name, bam_get_qname(record))) continue;
-                if (work->full) {
-                    copy_full_read(record, &work->full[i]);
-                } else {
-                    if ((uint64_t)request.start + work->width > (uint32_t)record->core.l_qseq) continue;
-                    const uint8_t *sequence = bam_get_seq(record);
-                    for (size_t j = 0; j < work->width; j++)
-                        work->output[i * work->width + j] = seq_nt16_str[bam_seqi(sequence, request.start + j)];
-                }
-                work->valid[i] = 1;
-            }
-        }
-        sam_hdr_destroy(header);
-        require(sam_close(file) == 0, "cannot close CRAM read stream");
-        job = last + 1;
+    for (size_t first = work->begin; first < work->end;) {
+        size_t end = end_of_container_run(work, first);
+        read_container_run(work, record, fields, first, end - 1);
+        first = end;
     }
     bam_destroy1(record);
     return NULL;
+}
+
+typedef struct {
+    Candidate *items;
+    size_t count, capacity;
+} CandidateList;
+
+static void add_candidate(CandidateList *candidates, uint64_t ordinal, size_t slot)
+{
+    if (candidates->count == candidates->capacity) {
+        require(candidates->capacity <= SIZE_MAX / sizeof(Candidate) / 2,
+                "candidate growth overflow");
+        candidates->capacity *= 2;
+        Candidate *items = realloc(candidates->items, candidates->capacity * sizeof(*items));
+        require(items != NULL, "candidate growth failed");
+        candidates->items = items;
+    }
+    candidates->items[candidates->count++] = (Candidate){ordinal, slot};
+}
+
+static void collect_name_candidates(const Reader *reader, const char *name,
+                                    size_t slot, CandidateList *candidates)
+{
+    require(reader->names != NULL, "read-name lookup requested without an index");
+    uint64_t hash = XXH3_64bits(name, strlen(name));
+    size_t bucket = hash & (reader->bucket_count - 1);
+    require(reader->buckets[bucket] <= reader->buckets[bucket + 1]
+            && reader->buckets[bucket + 1] <= reader->header->records,
+            "invalid name bucket");
+    for (size_t row = reader->buckets[bucket]; row < reader->buckets[bucket + 1]; row++) {
+        const unsigned char *entry = reader->names + row * NAME_ROW_BYTES;
+        uint16_t fingerprint;
+        memcpy(&fingerprint, entry, sizeof(fingerprint));
+        if (fingerprint != hash >> 48) continue;
+        uint32_t ordinal;
+        memcpy(&ordinal, entry + sizeof(fingerprint), sizeof(ordinal));
+        require(ordinal < reader->header->records, "invalid indexed ordinal");
+        add_candidate(candidates, ordinal, slot);
+    }
+}
+
+static CandidateList collect_candidates(const Reader *reader, const Request *requests,
+                                        size_t count)
+{
+    CandidateList candidates = {allocate(count, sizeof(Candidate)), 0, count};
+    for (size_t slot = 0; slot < count; slot++) {
+        const Request *request = &requests[slot];
+        if (request->name) {
+            collect_name_candidates(reader, request->name, slot, &candidates);
+        } else if (request->ordinal < reader->header->records) {
+            add_candidate(&candidates, request->ordinal, slot);
+        }
+    }
+    return candidates;
+}
+
+static size_t group_by_container(const Reader *reader, const CandidateList *candidates,
+                                 Job *jobs)
+{
+    size_t count = 0;
+    for (size_t begin = 0; begin < candidates->count;) {
+        size_t container = find_container(reader, candidates->items[begin].ordinal);
+        uint64_t limit = container + 1 == reader->header->entries
+            ? reader->header->records : reader->containers[container + 1].first;
+        size_t end = begin + 1;
+        while (end < candidates->count && candidates->items[end].ordinal < limit)
+            end++;
+        jobs[count++] = (Job){begin, end, container};
+        begin = end;
+    }
+    return count;
+}
+
+static void run_workers(Worker spec, size_t job_count)
+{
+    size_t max_workers = spec.full ? 1 : WORKER_COUNT;
+    size_t workers = job_count < max_workers ? job_count : max_workers;
+    Worker work[WORKER_COUNT];
+    pthread_t pool[WORKER_COUNT];
+    for (size_t i = 0; i < workers; i++) {
+        work[i] = spec;
+        work[i].begin = job_count * i / workers;
+        work[i].end = job_count * (i + 1) / workers;
+        if (i) require(pthread_create(&pool[i], NULL, query_worker, &work[i]) == 0,
+                       "cannot start CRAM worker");
+    }
+    query_worker(&work[0]);
+    for (size_t i = 1; i < workers; i++)
+        require(pthread_join(pool[i], NULL) == 0, "cannot join CRAM worker");
 }
 
 static void query(void *opaque, const Request *requests, size_t count, size_t width,
                   unsigned char *output, unsigned char *valid, FullRead *full)
 {
     Reader *reader = opaque;
-    size_t used = 0, capacity = count;
-    Candidate *candidates = allocate(capacity, sizeof(*candidates));
-    for (size_t i = 0; i < count; i++) {
-        if (!requests[i].name) {
-            if (requests[i].ordinal < reader->header->records)
-                candidates[used++] = (Candidate){requests[i].ordinal, i};
-            continue;
-        }
-        require(reader->names != NULL, "read-name lookup requested without an index");
-        uint64_t hash = XXH3_64bits(requests[i].name, strlen(requests[i].name));
-        size_t bucket = hash & (reader->bucket_count - 1);
-        require(reader->buckets[bucket] <= reader->buckets[bucket + 1]
-                && reader->buckets[bucket + 1] <= reader->header->records, "invalid name bucket");
-        for (size_t row = reader->buckets[bucket]; row < reader->buckets[bucket + 1]; row++) {
-            const unsigned char *entry = reader->names + row * NAME_ROW_BYTES;
-            uint16_t fingerprint;
-            uint32_t ordinal;
-            memcpy(&fingerprint, entry, sizeof(fingerprint));
-            if (fingerprint != hash >> 48) continue;
-            memcpy(&ordinal, entry + sizeof(fingerprint), sizeof(ordinal));
-            require(ordinal < reader->header->records, "invalid indexed ordinal");
-            if (used == capacity) {
-                capacity *= 2;
-                candidates = realloc(candidates, capacity * sizeof(*candidates));
-                require(candidates != NULL, "candidate growth failed");
-            }
-            candidates[used++] = (Candidate){ordinal, i};
-        }
-    }
-    if (used) {
-        qsort(candidates, used, sizeof(*candidates), compare_ordinals);
-        Job *jobs = allocate(used, sizeof(*jobs));
-        size_t job_count = 0;
-        for (size_t begin = 0; begin < used;) {
-            size_t container = find_container(reader, candidates[begin].ordinal);
-            uint64_t limit = container + 1 == reader->header->entries ? reader->header->records : reader->containers[container + 1].first;
-            size_t end = begin + 1;
-            while (end < used && candidates[end].ordinal < limit) end++;
-            jobs[job_count++] = (Job){begin, end, container};
-            begin = end;
-        }
-        size_t max_workers = full ? 1 : WORKER_COUNT;
-        size_t workers = job_count < max_workers ? job_count : max_workers;
-        Worker work[WORKER_COUNT];
-        pthread_t pool[WORKER_COUNT];
-        for (size_t i = 0; i < workers; i++) {
-            work[i] = (Worker){reader, requests, candidates, jobs, job_count * i / workers,
-                              job_count * (i + 1) / workers, width, output, valid, full};
-            if (i) require(pthread_create(&pool[i], NULL, query_worker, &work[i]) == 0, "cannot start CRAM worker");
-        }
-        query_worker(&work[0]);
-        for (size_t i = 1; i < workers; i++) require(pthread_join(pool[i], NULL) == 0, "cannot join CRAM worker");
+    CandidateList candidates = collect_candidates(reader, requests, count);
+    if (candidates.count) {
+        qsort(candidates.items, candidates.count, sizeof(Candidate), compare_ordinals);
+        Job *jobs = allocate(candidates.count, sizeof(*jobs));
+        size_t job_count = group_by_container(reader, &candidates, jobs);
+        run_workers((Worker){
+            .reader = reader, .requests = requests, .candidates = candidates.items,
+            .jobs = jobs, .width = width, .output = output, .valid = valid, .full = full,
+        }, job_count);
         free(jobs);
     }
-    free(candidates);
+    free(candidates.items);
 }
 
 void cram_query(void *opaque, const Request *requests, size_t count, size_t width,

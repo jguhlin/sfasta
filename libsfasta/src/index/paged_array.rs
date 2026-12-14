@@ -1,13 +1,77 @@
-use crate::index::{
-    compression::{CompressionConfig, CompressionTransform, CompressionType},
-    fixed_width::FixedWidthValue,
+use crate::{
+    index::{
+        compression::{
+            CompressionConfig, CompressionTransform, CompressionType,
+        },
+        fixed_width::FixedWidthValue,
+    },
+    libcompression::compression::legacy,
 };
-use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
-    mem::size_of,
-};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const PAGED_ARRAY_MAGIC: u32 = 0x5041_4745;
+const PAGE_META_BYTES: usize = 8 + 8 + 4 + 8 + 4;
+
+struct PageArrayHeader
+{
+    logical_items_per_page: usize,
+    len: usize,
+    page_count: usize,
+    compression: Option<CompressionConfig>,
+}
+
+impl PageArrayHeader
+{
+    fn read(input: &mut impl Read) -> io::Result<Self>
+    {
+        let mut header = [0; 4 + 8 + 8 + 8 + 1];
+        input.read_exact(&mut header)?;
+        if u32::from_le_bytes(header[..4].try_into().unwrap())
+            != PAGED_ARRAY_MAGIC
+        {
+            return Err(invalid_array("invalid paged array magic"));
+        }
+        let read_size = |bytes: &[u8]| {
+            usize::try_from(u64::from_le_bytes(bytes.try_into().unwrap()))
+                .map_err(|_| invalid_array("paged array size exceeds usize"))
+        };
+        let logical_items_per_page = read_size(&header[4..12])?;
+        let len = read_size(&header[12..20])?;
+        let page_count = read_size(&header[20..28])?;
+        if logical_items_per_page == 0
+            || page_count != len.div_ceil(logical_items_per_page)
+        {
+            return Err(invalid_array(
+                "invalid paged array page size or count",
+            ));
+        }
+
+        let compression = match header[28] {
+            0 => None,
+            1 => {
+                let mut codec = [0; 2];
+                input.read_exact(&mut codec)?;
+                Some(CompressionConfig {
+                    compression_type: CompressionType::from_code(codec[0])?,
+                    compression_level: i8::from_le_bytes([codec[1]]),
+                    pre_compression_transform: CompressionTransform::None,
+                    compression_dict: None,
+                })
+            }
+            _ => {
+                return Err(invalid_array(
+                    "invalid paged array compression marker",
+                ));
+            }
+        };
+        Ok(Self {
+            logical_items_per_page,
+            len,
+            page_count,
+            compression,
+        })
+    }
+}
 
 /// Metadata for one packed page in a `PagedArray`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,18 +103,14 @@ impl PageMeta
 
     fn decode(input: &mut impl Read) -> io::Result<Self>
     {
-        let page_index = read_u64(input)?;
-        let start_key = read_u64(input)?;
-        let item_count = read_u32(input)?;
-        let byte_offset = read_u64(input)?;
-        let byte_len = read_u32(input)?;
-
+        let mut row = [0; PAGE_META_BYTES];
+        input.read_exact(&mut row)?;
         Ok(Self {
-            page_index,
-            start_key,
-            item_count,
-            byte_offset,
-            byte_len,
+            page_index: u64::from_le_bytes(row[..8].try_into().unwrap()),
+            start_key: u64::from_le_bytes(row[8..16].try_into().unwrap()),
+            item_count: u32::from_le_bytes(row[16..20].try_into().unwrap()),
+            byte_offset: u64::from_le_bytes(row[20..28].try_into().unwrap()),
+            byte_len: u32::from_le_bytes(row[28..32].try_into().unwrap()),
         })
     }
 }
@@ -233,7 +293,7 @@ impl<T: FixedWidthValue> PagedArray<T>
     const HEADER_LEN_NO_COMPRESSION: u64 = 4 + 8 + 8 + 8 + 1;
     const HEADER_LEN_WITH_COMPRESSION: u64 =
         Self::HEADER_LEN_NO_COMPRESSION + 1 + 1;
-    const PAGE_META_ENCODED_LEN: u64 = 8 + 8 + 4 + 8 + 4;
+    const PAGE_META_ENCODED_LEN: u64 = PAGE_META_BYTES as u64;
 
     pub fn len(&self) -> usize
     {
@@ -377,171 +437,26 @@ impl<T: FixedWidthValue> PagedArray<T>
         R: Read + Seek,
     {
         input.seek(SeekFrom::Start(pos))?;
-
-        let magic = read_u32(input)?;
-        if magic != PAGED_ARRAY_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid paged array magic",
-            ));
-        }
-
-        let logical_items_per_page = usize::try_from(read_u64(input)?)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "logical_items_per_page exceeds usize",
-                )
-            })?;
-
-        let len = usize::try_from(read_u64(input)?).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "length exceeds usize")
-        })?;
-
-        let page_count = usize::try_from(read_u64(input)?).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "page count exceeds usize",
-            )
-        })?;
-
-        let page_compression = match read_u8(input)? {
-            0 => None,
-            1 => Some(CompressionConfig {
-                compression_type: compression_type_from_code(read_u8(input)?)?,
-                compression_level: read_i8(input)?,
-                pre_compression_transform: CompressionTransform::None,
-                compression_dict: None,
-            }),
-            marker => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "unsupported paged array compression marker: {marker}"
-                    ),
-                ));
+        let header = PageArrayHeader::read(input)?;
+        let (mut page_meta, encoded_len) =
+            read_page_directory::<T>(input, &header)?;
+        let page_data = match &header.compression {
+            Some(codec) => {
+                decode_page_payloads::<T>(input, codec, &mut page_meta)?
+            }
+            None => {
+                let mut bytes = Vec::new();
+                read_payload(input, encoded_len, &mut bytes)?;
+                bytes
             }
         };
 
-        let logical_items_per_page_u64 = u64::try_from(logical_items_per_page)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "logical_items_per_page exceeds u64",
-                )
-            })?;
-
-        let mut raw_page_meta = Vec::with_capacity(page_count);
-        for page_index in 0..page_count {
-            let meta = PageMeta::decode(input)?;
-            if meta.page_index != page_index as u64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "paged array pages are not contiguous",
-                ));
-            }
-            if meta.start_key
-                != (page_index as u64) * logical_items_per_page_u64
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "paged array start_key is invalid",
-                ));
-            }
-
-            raw_page_meta.push(meta);
-        }
-
-        let mut page_meta = Vec::with_capacity(raw_page_meta.len());
-        let mut page_data = Vec::new();
-        let mut page_offset = 0u64;
-
-        for mut meta in raw_page_meta {
-            let mut page_payload =
-                vec![
-                    0u8;
-                    usize::try_from(meta.byte_len).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "page byte length exceeds usize",
-                        )
-                    })?
-                ];
-            input.read_exact(&mut page_payload)?;
-
-            let decoded_page = match &page_compression {
-                Some(compression) => compression.decompress(&page_payload)?,
-                None => page_payload,
-            };
-
-            let expected_len = usize::try_from(meta.item_count)
-                .ok()
-                .and_then(|item_count| item_count.checked_mul(T::BYTE_LEN))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "page item count overflow",
-                    )
-                })?;
-
-            if decoded_page.len() != expected_len {
-                eprintln!(
-                    "page_id={} item_count={} expected_len={} decoded_len={}",
-                    meta.page_index,
-                    meta.item_count,
-                    expected_len,
-                    decoded_page.len()
-                );
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "decompressed page payload length does not match item_count",
-                ));
-            }
-
-            let decoded_len =
-                u64::try_from(decoded_page.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "decoded page length exceeds u64::MAX",
-                    )
-                })?;
-            meta.byte_offset = page_offset;
-            meta.byte_len =
-                u32::try_from(decoded_page.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "decoded page length exceeds u32::MAX",
-                    )
-                })?;
-            page_offset = page_offset.saturating_add(decoded_len);
-            page_data.extend_from_slice(&decoded_page);
-            page_meta.push(meta);
-        }
-
-        let expected_len = u64::try_from(len).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "length exceeds u64")
-        })?;
-        if len > 0 && page_meta.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "paged array has no page metadata",
-            ));
-        }
-        if let Some(last_page) = page_meta.last()
-            && last_page.end_key() != expected_len
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "paged array length does not match page metadata",
-            ));
-        }
-
-        Ok(PagedArray {
-            logical_items_per_page,
-            len,
+        Ok(Self {
+            logical_items_per_page: header.logical_items_per_page,
+            len: header.len,
             page_meta,
             page_data,
-            page_compression,
+            page_compression: header.compression,
             _phantom: std::marker::PhantomData,
         })
     }
@@ -567,37 +482,111 @@ impl<T: FixedWidthValue> PagedArray<T>
     }
 }
 
-fn compression_type_from_code(code: u8) -> io::Result<CompressionType>
+fn read_page_directory<T: FixedWidthValue>(
+    input: &mut impl Read,
+    header: &PageArrayHeader,
+) -> io::Result<(Vec<PageMeta>, u64)>
 {
-    CompressionType::from_code(code)
+    let mut pages = Vec::<PageMeta>::new();
+    let mut start_key = 0;
+    let mut encoded_len = 0u64;
+    for index in 0..header.page_count {
+        let row = PageMeta::decode(input)?;
+        let count = (header.len - start_key).min(header.logical_items_per_page);
+        if row.page_index != index as u64
+            || row.start_key != start_key as u64
+            || row.item_count as usize != count
+            || row.byte_offset != encoded_len
+        {
+            return Err(invalid_array(
+                "inconsistent paged array directory row",
+            ));
+        }
+        let decoded_len = page_bytes::<T>(row.item_count)?;
+        if header.compression.is_none() && decoded_len != row.byte_len {
+            return Err(invalid_array("invalid raw page payload length"));
+        }
+        encoded_len = encoded_len
+            .checked_add(u64::from(row.byte_len))
+            .ok_or_else(|| {
+                invalid_array("paged array payload size overflow")
+            })?;
+        start_key += count;
+        pages
+            .try_reserve(1)
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        pages.push(row);
+    }
+    Ok((pages, encoded_len))
 }
 
-fn read_u8(input: &mut impl Read) -> io::Result<u8>
+fn decode_page_payloads<T: FixedWidthValue>(
+    input: &mut impl Read,
+    codec: &CompressionConfig,
+    metadata: &mut [PageMeta],
+) -> io::Result<Vec<u8>>
 {
-    let mut bytes = [0u8; size_of::<u8>()];
-    input.read_exact(&mut bytes)?;
-    Ok(bytes[0])
+    let mut compressed = Vec::new();
+    let mut decoded = Vec::new();
+    let mut data = Vec::new();
+    for row in metadata {
+        compressed.clear();
+        read_payload(input, u64::from(row.byte_len), &mut compressed)?;
+        let expected = page_bytes::<T>(row.item_count)?;
+        legacy::decompress_fixed_width_into(
+            codec,
+            &compressed,
+            expected as usize,
+            &mut decoded,
+        )?;
+        row.byte_offset = data.len() as u64;
+        row.byte_len = expected;
+        data.try_reserve(decoded.len())
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        data.extend_from_slice(&decoded);
+    }
+    Ok(data)
 }
 
-fn read_i8(input: &mut impl Read) -> io::Result<i8>
+fn page_bytes<T: FixedWidthValue>(count: u32) -> io::Result<u32>
 {
-    let mut bytes = [0u8; size_of::<i8>()];
-    input.read_exact(&mut bytes)?;
-    Ok(i8::from_le_bytes(bytes))
+    (count as usize)
+        .checked_mul(T::BYTE_LEN)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or_else(|| invalid_array("decoded page length exceeds its bounds"))
 }
 
-fn read_u32(input: &mut impl Read) -> io::Result<u32>
+fn read_payload(
+    input: &mut impl Read,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<()>
 {
-    let mut bytes = [0u8; size_of::<u32>()];
-    input.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
+    // Read small payloads directly while bounding any allocation made
+    // before the reader has supplied their bytes.
+    if len <= 8192 {
+        let additional = len as usize;
+        let start = out.len();
+        out.try_reserve(additional)
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        out.resize(start + additional, 0);
+        return input.read_exact(&mut out[start..]);
+    }
+
+    let mut limited = input.take(len);
+    limited.read_to_end(out)?;
+    if limited.limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated paged array payload",
+        ));
+    }
+    Ok(())
 }
 
-fn read_u64(input: &mut impl Read) -> io::Result<u64>
+fn invalid_array(message: &'static str) -> io::Error
 {
-    let mut bytes = [0u8; size_of::<u64>()];
-    input.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -724,6 +713,99 @@ mod tests
         assert_eq!(page_array.lookup(3), Some(OffsetOnly::new(40)));
         assert_eq!(page_array.lookup(4), Some(OffsetOnly::new(50)));
         assert_eq!(page_array.lookup(5), None);
+    }
+
+    fn serialized_offsets(count: u64) -> Vec<u8>
+    {
+        let mut builder = PagedArrayBuilder::new(2);
+        builder.extend((0..count).map(OffsetOnly::new));
+        let mut output = Cursor::new(Vec::new());
+        builder.write_to_disk(&mut output).unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn paged_array_empty_header_and_partial_payload()
+    {
+        let bytes = serialized_offsets(0);
+        let empty =
+            PagedArray::<OffsetOnly>::from_buffer(&mut Cursor::new(&bytes), 0)
+                .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.page_count(), 0);
+
+        let bytes = serialized_offsets(3);
+        let truncated_at = [12, 29 + PAGE_META_BYTES + 5, bytes.len() - 1];
+        for offset in truncated_at {
+            let error = PagedArray::<OffsetOnly>::from_buffer(
+                &mut Cursor::new(&bytes[..offset]),
+                0,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn paged_array_rejects_inconsistent_metadata()
+    {
+        let original = serialized_offsets(3);
+        for offset in [4, 20, 29, 29 + 8, 29 + 16, 29 + 20, 29 + 28] {
+            let mut bytes = original.clone();
+            bytes[offset] ^= if offset == 4 { 2 } else { 1 };
+            let error = PagedArray::<OffsetOnly>::from_buffer(
+                &mut Cursor::new(bytes),
+                0,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn paged_array_reads_standard_zstd_and_rejects_wrong_decoded_length()
+    {
+        let mut builder =
+            PagedArrayBuilder::new(2).with_page_zstd_compression(1);
+        builder.extend([OffsetOnly::new(7), OffsetOnly::new(11)]);
+        let mut output = Cursor::new(Vec::new());
+        builder.write_to_disk(&mut output).unwrap();
+        let magicless = output.into_inner();
+        let mut plain = 7u64.to_le_bytes().to_vec();
+        plain.extend_from_slice(&11u64.to_le_bytes());
+
+        let body_start = 31 + PAGE_META_BYTES;
+        let make_standard = |payload: &[u8]| {
+            let compressed = zstd::bulk::compress(payload, 1).unwrap();
+            let mut bytes = magicless[..body_start].to_vec();
+            bytes[body_start - 4..]
+                .copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&compressed);
+            bytes
+        };
+        for bytes in [magicless.clone(), make_standard(&plain)] {
+            let mut input = Cursor::new(bytes);
+            let expected_position = input.get_ref().len() as u64;
+            input.get_mut().extend_from_slice(b"next section");
+            let read =
+                PagedArray::<OffsetOnly>::from_buffer(&mut input, 0).unwrap();
+            assert_eq!(read.lookup(1), Some(OffsetOnly::new(11)));
+            assert_eq!(input.position(), expected_position);
+        }
+
+        for payload in [&plain[..8], &[0; 24][..]] {
+            assert!(
+                PagedArray::<OffsetOnly>::from_buffer(
+                    &mut Cursor::new(make_standard(payload)),
+                    0,
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

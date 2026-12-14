@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Report storage, sequential export, and matched-budget retrieval from the raw trials."""
 import argparse
+from collections import defaultdict
 import csv
 import json
+from operator import itemgetter
 from pathlib import Path
 import statistics
 
@@ -19,28 +21,31 @@ def write(path, records):
         writer.writerows(records)
 
 
-def compare(root):
-    timing = [dict(row, regime=phase, total_bytes=int(row['total_bytes']),
-                   median_ms=float(row['median_ms']))
-              for phase in ('warm', 'cold') for row in rows(root / f'{phase}-summary.tsv')]
-    comparisons = []
+def matched_budgets(timing):
+    workload = itemgetter('regime', 'mode', 'pattern', 'count')
+    no_match = {'key': '', 'median_ms': '', 'total_bytes': ''}
+    by_workload = defaultdict(list)
+    for row in timing:
+        by_workload[workload(row)].append(row)
+
     for target in timing:
-        peers = [p for p in timing if p['format'] != target['format'] and all(
-            p[tag] == target[tag] for tag in ('regime', 'mode', 'pattern', 'count'))]
+        peers = [p for p in by_workload[workload(target)] if p['format'] != target['format']]
         size_match = min((p for p in peers if p['total_bytes'] <= target['total_bytes']),
-                         key=lambda p: (p['median_ms'], p['total_bytes']), default=None)
+                         key=itemgetter('median_ms', 'total_bytes'), default=no_match)
         time_match = min((p for p in peers if p['median_ms'] <= target['median_ms']),
-                         key=lambda p: (p['total_bytes'], p['median_ms']), default=None)
-        comparisons.append({
+                         key=itemgetter('total_bytes', 'median_ms'), default=no_match)
+        yield {
             'regime': target['regime'], 'mode': target['mode'], 'pattern': target['pattern'],
             'windows': target['count'], 'key': target['key'], 'total_bytes': target['total_bytes'],
             'median_ms': target['median_ms'], 'p95_ms': target['p95_ms'],
-            'fastest_peer_at_or_below_size': size_match['key'] if size_match else '',
-            'peer_median_ms': size_match['median_ms'] if size_match else '',
-            'smallest_peer_at_or_below_latency': time_match['key'] if time_match else '',
-            'peer_total_bytes': time_match['total_bytes'] if time_match else '',
-        })
-    write(root / 'matched-budgets.tsv', comparisons)
+            'fastest_peer_at_or_below_size': size_match['key'],
+            'peer_median_ms': size_match['median_ms'],
+            'smallest_peer_at_or_below_latency': time_match['key'],
+            'peer_total_bytes': time_match['total_bytes'],
+        }
+
+
+def export_summary(root):
     settings = json.loads((root / 'settings.json').read_text())
     provenance = json.loads((root / 'input.json').read_text())
     bases = json.loads((root / 'query-input.json').read_text())['bases']
@@ -54,6 +59,14 @@ def compare(root):
                         'export_uncompressed_mb_s': provenance['bytes'] / 1e6 / elapsed,
                         'export_peak_rss_kib': max(run['max_rss_kib'] for run in exports)})
     write(root / 'export-summary.tsv', results)
+
+
+def compare(root):
+    timing = [dict(row, regime=phase, total_bytes=int(row['total_bytes']),
+                   median_ms=float(row['median_ms']))
+              for phase in ('warm', 'cold') for row in rows(root / f'{phase}-summary.tsv')]
+    write(root / 'matched-budgets.tsv', list(matched_budgets(timing)))
+    export_summary(root)
 
 
 if __name__ == '__main__':

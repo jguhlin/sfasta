@@ -5,16 +5,14 @@ Sfasta is an indexed replacement for FASTA/Q with three main goals:
 - strong compression with the index included in the file
 - a clean programmatic API for batch retrieval and ML-style random window access
 
-The writer produces SFASTA container v1 with record-group v6. The reader opens
-record-group v4, v5, and v6 archives. See [the format specification](FORMAT.md)
-for the layout and limits of legacy stream support.
+Version 0.4.0-rc.1 establishes the public archive baseline with container v1 and record-group v6. The optimized writer supports compact ID indexes, two-bit nucleotide sequences and optional rANS FASTQ qualities. [Format specification](FORMAT.md)
 
 The default codec is ZSTD. Archive-oriented presets, DNA-specific transforms,
 and alternative codecs such as XZ and OpenZL are also supported.
 
 # Usage
 ## Installation
-`cargo install sfasta` [Don't have cargo?](https://rustup.rs/)
+For the release candidate, check out tag `v0.4.0-rc.1` and run `cargo install --locked --path sfa`. This installs the `sfa` CLI. The Linux binary bundle also includes the translator used by `sfa run`.
 
 To build the current checkout on Linux, install Rust 1.92, a C/C++ compiler,
 CMake, libclang, and the zlib development headers. Run

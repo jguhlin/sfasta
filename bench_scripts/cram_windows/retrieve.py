@@ -41,33 +41,44 @@ def write_tsv(path, rows):
     staging.replace(path)
 
 
-def manifests(root):
-    target = root / 'requests.json'
-    if target.is_file():
-        return json.loads(target.read_text())
-    count = json.loads((root / 'input.json').read_text())['records']
-    rng = random.Random(3024)
+def sample_ordinals(rng, count, pattern, size):
+    if pattern == 'clustered':
+        first = rng.randrange(count - 256 + 1)
+        return rng.sample(range(first, first + 256), size)
+    return rng.sample(range(count), size)
+
+
+def sample_batches(rng, count):
     batches = []
     for pattern, size in SHAPES:
-        for regime, n in [('warm', WARM_TRIALS), ('cold', COLD_TRIALS if pattern == 'scattered' and size <= 128 else 0)]:
-            for trial in range(n):
-                if pattern == 'clustered':
-                    first = rng.randrange(count - 256 + 1)
-                    population = range(first, first + 256)
-                else:
-                    population = range(count)
-                batches.append((pattern, size, regime, trial, rng.sample(population, size)))
-    needed = {ordinal for *_, indices in batches for ordinal in indices}
+        trials = [('warm', WARM_TRIALS)]
+        if pattern == 'scattered' and size <= 128:
+            trials.append(('cold', COLD_TRIALS))
+        for regime, repeats in trials:
+            batches.extend((pattern, size, regime, trial, sample_ordinals(rng, count, pattern, size))
+                           for trial in range(repeats))
+    return batches
+
+
+def read_requested_sequences(path, count, needed):
     records = {}
     bases = 0
-    with (root / 'normalized.fastq').open('rb') as source:
+    with path.open('rb') as source:
         for ordinal in range(count):
-            name, sequence, _, _ = (source.readline().rstrip(b'\n') for _ in range(4))
+            name = source.readline()
+            sequence = source.readline().rstrip(b'\n')
+            source.readline()  # Separator
+            source.readline()  # Quality
             bases += len(sequence)
-            if ordinal in needed:
-                if len(sequence) < WIDTH:
-                    raise ValueError(f'pilot read {ordinal} has fewer than {WIDTH} bases')
-                records[ordinal] = (name[1:].decode(), sequence)
+            if ordinal not in needed:
+                continue
+            if len(sequence) < WIDTH:
+                raise ValueError(f'pilot read {ordinal} has fewer than {WIDTH} bases')
+            records[ordinal] = (name[1:].rstrip(b'\n').decode(), sequence)
+    return records, bases
+
+
+def materialize_batches(rng, batches, records):
     result = []
     for pattern, size, regime, trial, indices in batches:
         requests, expected = [], bytearray()
@@ -78,6 +89,19 @@ def manifests(root):
             expected.extend(sequence[start:start + WIDTH])
         result.append({'pattern': pattern, 'count': size, 'regime': regime, 'trial': trial,
                        'digest': sha(expected), 'requests': requests})
+    return result
+
+
+def manifests(root):
+    target = root / 'requests.json'
+    if target.is_file():
+        return json.loads(target.read_text())
+    count = json.loads((root / 'input.json').read_text())['records']
+    rng = random.Random(3024)
+    batches = sample_batches(rng, count)
+    needed = {ordinal for *_, indices in batches for ordinal in indices}
+    records, bases = read_requested_sequences(root / 'normalized.fastq', count, needed)
+    result = materialize_batches(rng, batches, records)
     target.write_text(json.dumps(result, separators=(',', ':')) + '\n')
     (root / 'query-input.json').write_text(json.dumps({'bases': bases, 'window': WIDTH, 'seed': 3024}) + "\n")
     (root / 'requests.sha256').write_text(f'{sha(target.read_bytes())}  {target.name}\n')

@@ -23,6 +23,7 @@ fn build_ids(count: usize) -> Vec<(Vec<u8>, u32)>
             u32::try_from(i).unwrap_or(u32::MAX),
         ));
     }
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -127,8 +128,12 @@ fn search_front_coded_index(
 
                 let frame = if page.is_leaf {
                     if page.front_coded_leaf {
-                        SearchFrame::from_front_coded_leaf(page_id, page_bytes)
-                            .ok()?
+                        return find_front_coded_string_u32_value(
+                            page_bytes.strip_prefix(&[0x46])?,
+                            target,
+                        )
+                        .ok()
+                        .flatten();
                     } else {
                         SearchFrame::from_leaf_page(page_id, page_bytes).ok()?
                     }
@@ -154,9 +159,20 @@ fn front_coded_lookup_benchmarks(c: &mut Criterion)
             .unwrap();
 
     let mut group = c.benchmark_group("front_coded_lookup");
-    group.throughput(Throughput::Elements(entries.len() as u64));
-    let hit = b"chr07_contig_00001024";
+    group.throughput(Throughput::Elements(1));
+    let (hit, value) = &entries[entries.len() / 2];
+    let hit = hit.as_slice();
     let miss = b"chr99_contig_99999999";
+    for payload in [&plain, &restart] {
+        assert_eq!(
+            find_front_coded_string_u32_value(payload, hit).unwrap(),
+            Some(*value)
+        );
+        assert_eq!(
+            find_front_coded_string_u32_value(payload, miss).unwrap(),
+            None
+        );
+    }
 
     group.bench_with_input(
         BenchmarkId::new("plain", "front_coded"),
@@ -271,7 +287,15 @@ fn tree_search_benchmarks(c: &mut Criterion)
     let miss = b"zzz_0000000000".to_vec();
 
     let mut group = c.benchmark_group("id_index_tree_search");
-    group.throughput(Throughput::Elements(entries as u64));
+    group.throughput(Throughput::Elements(1));
+    assert_eq!(
+        search_front_coded_index(&hit, &meta, &pages, &page_map, &data),
+        Some((entries - 1) as u32),
+    );
+    assert_eq!(
+        search_front_coded_index(&miss, &meta, &pages, &page_map, &data),
+        None
+    );
 
     group.bench_with_input(
         BenchmarkId::new("search_hit", "front_coded"),

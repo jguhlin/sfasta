@@ -1,5 +1,5 @@
 # SFASTA File Format Definition
-The current writer produces container version 1 with record-group version 6.
+The 0.4.0-rc.1 writer establishes the public format baseline with container version 1 and record-group version 6.
 The record-group reader supports versions 4, 5, and 6.
 
 ## Overview
@@ -37,7 +37,7 @@ Prefix and representative previous-two rANS training write the same model
 and chunk format.
 
 The header ends with absolute `u64` offsets to the group table and the optional
-`SFHI` ID hash index. Versions 5 and 6 add the optional `SFLI` ordinal-length
+ID hash index. Versions 5 and 6 add the optional `SFLI` ordinal-length
 index footer offset. Version 6 also stores the `SFRS` size-accounting footer
 offset. An unused optional offset is zero.
 
@@ -45,7 +45,7 @@ Groups cover contiguous record ordinals and store lane data separately. The
 52-byte group table rows identify the ordinal range and payload location and
 carry the sequence metadata location, frame count, and fixed sequence length
 when applicable. The configured sequence layout controls independent frame
-boundaries. The `SFHI` index uses hash fingerprints to find candidate ordinals,
+boundaries. The ID index uses hash fingerprints to find candidate ordinals,
 then verifies the candidate IDs for exact lookup. Version 4 uses eight-byte
 hash entries. Versions 5 and 6 use six-byte entries. The optional `SFLI` stores
 lengths in pages without loading sequence payloads. The v6 writer adds a

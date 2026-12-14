@@ -4,11 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "sfasta"
-version = "0.3.6"
+version = "0.4.0rc1"
 description = "Python bindings for sfasta"
 readme = "README.md"
 requires-python = ">=3.8"
-license-files = ["LICENSE-HTSCODECS.md"]
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-HTSCODECS.md"]
 
 [tool.maturin]
 module-name = "sfasta"

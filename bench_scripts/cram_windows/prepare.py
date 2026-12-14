@@ -33,7 +33,9 @@ def normalize(source, output, limit):
     with source.open('rb') as src, output.open('wb') as dst:
         while len(seen) < limit:
             label = src.readline().split(maxsplit=1)
-            sequence, separator, quality = (src.readline().rstrip(b'\r\n') for _ in range(3))
+            sequence = src.readline().rstrip(b'\r\n')
+            separator = src.readline().rstrip(b'\r\n')
+            quality = src.readline().rstrip(b'\r\n')
             if not (label and label[0].startswith(b'@') and separator.startswith(b'+') and len(sequence) == len(quality)):
                 raise ValueError(f'malformed or incomplete FASTQ after {len(seen)} distinct reads')
             if label[0] in seen:
@@ -69,56 +71,59 @@ def verify(root, command, digest, log_path):
             raise ValueError(f'FASTQ round-trip mismatch: {command[0]} {observed} != {digest}')
 
 
-def make_dataset(root, source, records, screen):
-    input_path = root / 'normalized.fastq'
-    # Preserve the canonical input for reruns and make the input identity explicit.
-    provenance = normalize(source, input_path, records)
-    (root / 'input.json').write_text(json.dumps(provenance, indent=2) + '\n')
-    log = root / 'builds'
-    log.mkdir(exist_ok=True)
-    binary = REPO / 'target/release/sfa'
-    helper = root.parent / 'cram_windows.so'
-    settings = []
-    for setting, flags in SFASTA.items():
+def build_sfasta_settings(root, input_path, log, binary, expected, screen):
+    configurations = ('sfa-archive-dna',) if screen else SFASTA
+    for setting in configurations:
+        flags = SFASTA[setting]
         for mode in ('ordinal', 'name'):
-            if screen and setting != 'sfa-archive-dna':
-                continue
             key = f'{setting}-{mode}'
             archive = root / f'{key}.sfasta'
             flags_mode = [*flags, '--noindex'] if mode == 'ordinal' else flags
             encode = timed(root, [binary, 'convert', '--threads', '4', *flags_mode, '--output', archive, input_path], log / f'{key}.encode.log')
             decode = [binary, 'view', '--threads', '4', '--fastq', '--no-wrap', archive]
-            verify(root, decode, provenance['sha256'], log / f'{key}.verify.log')
+            verify(root, decode, expected, log / f'{key}.verify.log')
             export = [timed(root, decode, log / f'{key}.export-{i}.log') for i in range(3)] if not screen else []
-            settings.append({'format': 'sfasta', 'setting': setting, 'key': key, 'mode': mode,
-                             'archive': str(archive), 'archive_bytes': archive.stat().st_size,
-                             'sha256': sha(archive), 'index_bytes': 0, 'encode': encode,
-                             'index_build': None, 'export': export})
+            yield {
+                'format': 'sfasta', 'setting': setting, 'key': key, 'mode': mode,
+                'archive': str(archive), 'archive_bytes': archive.stat().st_size,
+                'sha256': sha(archive), 'index_bytes': 0, 'encode': encode,
+                'index_build': None, 'export': export,
+            }
             print(f'{key} verified', flush=True)
-    for setting, (slice_records, level) in CRAM.items():
-        if screen and setting not in ('cram-256', 'cram-10000'):
-            continue
-        archive = root / f'{setting}.cram'
-        options = f'CRAM,version=3.1,seqs_per_slice={slice_records},slices_per_container=1'
-        if level is not None:
-            options += f',level={level}'
-        encode = timed(root, ['samtools', 'import', '-@', '3', '-0', input_path, '-O', options, '-o', archive], log / f'{setting}.encode.log')
-        decode = ['samtools', 'fastq', '-n', '-@', '3', archive]
-        verify(root, decode, provenance['sha256'], log / f'{setting}.verify.log')
-        export = [timed(root, decode, log / f'{setting}.export-{i}.log') for i in range(3)] if not screen else []
-        ordinal = archive.with_suffix('.ord')
-        name = archive.with_suffix('.name')
-        ord_build = timed(root, ['python3', __file__, 'index', helper, archive, ordinal], log / f'{setting}.ordinal.log')
-        name_build = timed(root, ['python3', __file__, 'index', helper, archive, ordinal, name], log / f'{setting}.name.log')
-        digest = sha(archive)
-        for mode in ('ordinal', 'name'):
-            sidecars = [ordinal, name] if mode == 'name' else [ordinal]
-            settings.append({'format': 'cram', 'setting': setting, 'key': f'{setting}-{mode}',
-                             'mode': mode, 'archive': str(archive), 'archive_bytes': archive.stat().st_size,
-                             'sha256': digest, 'sidecars': [str(path) for path in sidecars],
-                             'index_bytes': sum(path.stat().st_size for path in sidecars), 'encode': encode,
-                             'index_build': [ord_build, name_build] if mode == 'name' else [ord_build], 'export': export})
-        print(f'{setting} verified', flush=True)
+
+
+def build_cram_settings(root, input_path, log, helper, expected, screen, setting):
+    slice_records, level = CRAM[setting]
+    archive = root / f'{setting}.cram'
+    options = f'CRAM,version=3.1,seqs_per_slice={slice_records},slices_per_container=1'
+    if level is not None:
+        options += f',level={level}'
+    encode = timed(root, ['samtools', 'import', '-@', '3', '-0', input_path, '-O', options, '-o', archive], log / f'{setting}.encode.log')
+    decode = ['samtools', 'fastq', '-n', '-@', '3', archive]
+    verify(root, decode, expected, log / f'{setting}.verify.log')
+    export = [timed(root, decode, log / f'{setting}.export-{i}.log') for i in range(3)] if not screen else []
+    ordinal = archive.with_suffix('.ord')
+    name = archive.with_suffix('.name')
+    ord_build = timed(root, ['python3', __file__, 'index', helper, archive, ordinal], log / f'{setting}.ordinal.log')
+    name_build = timed(root, ['python3', __file__, 'index', helper, archive, ordinal, name], log / f'{setting}.name.log')
+    digest = sha(archive)
+    archive_bytes = archive.stat().st_size
+    ordinal_bytes = ordinal.stat().st_size
+    name_bytes = name.stat().st_size
+    for mode in ('ordinal', 'name'):
+        sidecars = [ordinal, name] if mode == 'name' else [ordinal]
+        yield {
+            'format': 'cram', 'setting': setting, 'key': f'{setting}-{mode}',
+            'mode': mode, 'archive': str(archive), 'archive_bytes': archive_bytes,
+            'sha256': digest, 'sidecars': [str(path) for path in sidecars],
+            'index_bytes': ordinal_bytes + (name_bytes if mode == 'name' else 0),
+            'encode': encode, 'index_build': [ord_build, name_build] if mode == 'name' else [ord_build],
+            'export': export,
+        }
+    print(f'{setting} verified', flush=True)
+
+
+def write_settings(root, settings):
     (root / 'settings.json').write_text(json.dumps(settings, indent=2) + '\n')
     with (root / 'storage.tsv').open('w', newline='') as output:
         writer = csv.writer(output, delimiter='\t', lineterminator='\n')
@@ -129,6 +134,23 @@ def make_dataset(root, source, records, screen):
                              setting['archive_bytes'] + setting['index_bytes'], setting['encode']['wall_seconds'],
                              sum(r['wall_seconds'] for r in index) if index else '', setting['encode']['max_rss_kib'],
                              max(r['max_rss_kib'] for r in index) if index else ''])
+
+
+def make_dataset(root, source, records, screen):
+    input_path = root / 'normalized.fastq'
+    # Preserve the canonical input for reruns and make the input identity explicit.
+    provenance = normalize(source, input_path, records)
+    (root / 'input.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    log = root / 'builds'
+    log.mkdir(exist_ok=True)
+    binary = REPO / 'target/release/sfa'
+    helper = root.parent / 'cram_windows.so'
+    expected = provenance['sha256']
+    settings = list(build_sfasta_settings(root, input_path, log, binary, expected, screen))
+    configurations = ('cram-256', 'cram-10000') if screen else CRAM
+    for setting in configurations:
+        settings.extend(build_cram_settings(root, input_path, log, helper, expected, screen, setting))
+    write_settings(root, settings)
 
 
 def main():

@@ -1,458 +1,397 @@
-use std::{
-    cmp::Ordering,
-    io::{self, Write},
-};
+use std::{cmp::Ordering, io};
 
 const MAX_PREFIX_LEN: usize = u16::MAX as usize;
 const FRONT_CODED_RESTART_MAGIC: &[u8; 4] = b"FRSC";
 const FRONT_CODED_RESTART_FOOTER_LEN: usize =
     FRONT_CODED_RESTART_MAGIC.len() + 4;
 
+const PAGE_COUNT_BYTES: usize = size_of::<u32>();
+const RESTART_ROW_BYTES: usize = 2 * size_of::<u32>() + size_of::<u16>();
+
 #[derive(Debug)]
 pub struct FrontCodedStringU32PageDecoder<'a>
 {
-    bytes: &'a [u8],
+    page: FrontCodedPage<'a>,
     offset: usize,
-    total: u32,
-    remaining: u32,
+    entry_index: usize,
     last_key: Vec<u8>,
-    done: bool,
+    failed: bool,
 }
 
 impl<'a> FrontCodedStringU32PageDecoder<'a>
 {
-    pub fn new(mut bytes: &'a [u8]) -> io::Result<Self>
+    pub fn new(bytes: &'a [u8]) -> io::Result<Self>
     {
-        let mut cursor = 0usize;
-        let count = read_u32(&mut cursor, bytes).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded page missing entry count",
-            )
-        })?;
-
-        if cursor > bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded page missing payload",
-            ));
-        }
-
-        bytes = &bytes[cursor..];
-
-        Ok(Self {
-            bytes,
-            offset: 0,
-            total: count,
-            remaining: count,
-            last_key: Vec::new(),
-            done: false,
-        })
+        FrontCodedPage::parse(bytes).map(Self::from_page)
     }
 
     pub fn with_count(bytes: &'a [u8], count: u32) -> Self
     {
+        Self::from_page(FrontCodedPage {
+            entries: bytes,
+            count: count as usize,
+            restart: None,
+        })
+    }
+
+    fn from_page(page: FrontCodedPage<'a>) -> Self
+    {
         Self {
-            bytes,
+            page,
             offset: 0,
-            total: count,
-            remaining: count,
+            entry_index: 0,
             last_key: Vec::new(),
-            done: false,
+            failed: false,
         }
     }
 
     pub fn reset(&mut self)
     {
         self.offset = 0;
-        self.remaining = self.total;
+        self.entry_index = 0;
         self.last_key.clear();
-        self.done = false;
+        self.failed = false;
+    }
+
+    fn decode_next(&mut self) -> io::Result<(String, u32)>
+    {
+        let (entries, first, run_end) =
+            self.page.entry_span(self.entry_index, self.offset)?;
+        let value = decode_front_coded_entry_in_place(
+            entries,
+            &mut self.offset,
+            first,
+            &mut self.last_key,
+        )?;
+        if run_end && self.offset != entries.len() {
+            return Err(invalid_page(
+                "front-coded restart run has trailing bytes",
+            ));
+        }
+        let key = String::from_utf8(self.last_key.clone())
+            .map_err(|_| invalid_page("front-coded key is not UTF-8"))?;
+        self.entry_index += 1;
+        Ok((key, value))
     }
 }
 
-impl<'a> Iterator for FrontCodedStringU32PageDecoder<'a>
+impl Iterator for FrontCodedStringU32PageDecoder<'_>
 {
     type Item = io::Result<(String, u32)>;
 
     fn next(&mut self) -> Option<Self::Item>
     {
-        if self.done || self.remaining == 0 {
+        if self.failed || self.entry_index == self.page.count {
             return None;
         }
-
-        let is_first = self.last_key.is_empty();
-        let key = if is_first {
-            let key_len = match read_u16(&mut self.offset, self.bytes) {
-                Some(x) => usize::from(x),
-                None => {
-                    self.done = true;
-                    return Some(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "front-coded page missing first key length",
-                    )));
-                }
-            };
-            let mut key = vec![0u8; key_len];
-            if self
-                .bytes
-                .get(self.offset..self.offset.saturating_add(key_len))
-                .is_none()
-            {
-                self.done = true;
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "front-coded page missing first key bytes",
-                )));
-            }
-            key.copy_from_slice(
-                &self.bytes[self.offset..self.offset + key_len],
-            );
-            self.offset += key_len;
-            key
-        } else {
-            let prefix_len = match read_u16(&mut self.offset, self.bytes) {
-                Some(x) => usize::from(x),
-                None => {
-                    self.done = true;
-                    return Some(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "front-coded page missing prefix length",
-                    )));
-                }
-            };
-            let suffix_len = match read_u16(&mut self.offset, self.bytes) {
-                Some(x) => usize::from(x),
-                None => {
-                    self.done = true;
-                    return Some(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "front-coded page missing suffix length",
-                    )));
-                }
-            };
-
-            if prefix_len > self.last_key.len() {
-                self.done = true;
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "front-coded prefix exceeds previous key length",
-                )));
-            }
-
-            let suffix =
-                match self.bytes.get(self.offset..self.offset + suffix_len) {
-                    Some(bytes) => bytes,
-                    None => {
-                        self.done = true;
-                        return Some(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "front-coded page missing key suffix bytes",
-                        )));
-                    }
-                };
-
-            let mut key = self.last_key[..prefix_len].to_vec();
-            key.extend_from_slice(suffix);
-            self.offset += suffix_len;
-            key
-        };
-
-        let value = match read_u32(&mut self.offset, self.bytes) {
-            Some(v) => v,
-            None => {
-                self.done = true;
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "front-coded page missing value",
-                )));
-            }
-        };
-
-        self.last_key = key.clone();
-        self.remaining = self.remaining.saturating_sub(1);
-        self.done = self.offset >= self.bytes.len() && self.remaining > 0;
-
-        let key = match String::from_utf8(key) {
-            Ok(key) => key,
-            Err(_) => {
-                self.done = true;
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "front-coded key is not UTF-8",
-                )));
-            }
-        };
-
-        Some(Ok((key, value)))
+        let entry = self.decode_next();
+        self.failed = entry.is_err();
+        Some(entry)
     }
 }
 
 #[derive(Debug)]
-pub struct FrontCodedRestartPoint
+struct RestartPoint<'a>
 {
-    pub entry_index: u32,
-    pub entry_offset: u32,
-    pub key: Vec<u8>,
+    offset: usize,
+    key: &'a [u8],
 }
 
 #[derive(Debug)]
-pub struct FrontCodedRestartTable
+struct RestartTable<'a>
 {
-    pub restart_interval: u16,
-    pub points: Vec<FrontCodedRestartPoint>,
+    interval: usize,
+    points: Vec<RestartPoint<'a>>,
+    ordered: bool,
 }
 
-/// Find a value by key directly against a front-coded UTF-8 key page.
-///
-/// This supports both plain and restart-accelerated front-coded
-/// layouts.
+#[derive(Debug)]
+struct FrontCodedPage<'a>
+{
+    entries: &'a [u8],
+    count: usize,
+    restart: Option<RestartTable<'a>>,
+}
+
+impl<'a> FrontCodedPage<'a>
+{
+    fn parse(bytes: &'a [u8]) -> io::Result<Self>
+    {
+        let mut cursor = 0;
+        let count = read_u32(&mut cursor, bytes).ok_or_else(|| {
+            truncated_page("front-coded page missing entry count")
+        })? as usize;
+        let entries = &bytes[cursor..];
+        let footer = entries
+            .len()
+            .checked_sub(FRONT_CODED_RESTART_FOOTER_LEN)
+            .and_then(|start| {
+                entries[start..].strip_prefix(FRONT_CODED_RESTART_MAGIC)
+            });
+        let Some(length) = footer else {
+            return Ok(Self {
+                entries,
+                count,
+                restart: None,
+            });
+        };
+        let length = read_u32(&mut 0, length).ok_or_else(|| {
+            truncated_page("front-coded restart footer truncated")
+        })?;
+        match Self::with_restart(entries, count, length as usize) {
+            Ok(page) => Ok(page),
+            Err(_) if is_complete_plain_page(entries, count) => Ok(Self {
+                entries,
+                count,
+                restart: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn with_restart(
+        bytes: &'a [u8],
+        count: usize,
+        metadata_len: usize,
+    ) -> io::Result<Self>
+    {
+        let end = bytes
+            .len()
+            .checked_sub(FRONT_CODED_RESTART_FOOTER_LEN)
+            .and_then(|end| end.checked_sub(metadata_len))
+            .ok_or_else(|| {
+                invalid_page("front-coded restart metadata exceeds its page")
+            })?;
+        let (entries, metadata) = bytes.split_at(end);
+        let metadata = &metadata[..metadata_len];
+        let restart = parse_restart_table(metadata, entries, count)?;
+        Ok(Self {
+            entries,
+            count,
+            restart: Some(restart),
+        })
+    }
+
+    fn entry_span(
+        &self,
+        index: usize,
+        offset: usize,
+    ) -> io::Result<(&'a [u8], bool, bool)>
+    {
+        let Some(restart) = &self.restart else {
+            return Ok((self.entries, index == 0, false));
+        };
+        let run_index = index / restart.interval;
+        let first = index.is_multiple_of(restart.interval);
+        if first && offset != restart.points[run_index].offset {
+            return Err(invalid_page(
+                "front-coded restart is not at its run boundary",
+            ));
+        }
+        let end = restart.run_end(run_index, self.entries.len());
+        let last = (index + 1).is_multiple_of(restart.interval)
+            || index + 1 == self.count;
+        Ok((&self.entries[..end], first, last))
+    }
+}
+
+impl RestartTable<'_>
+{
+    fn run_end(&self, run_index: usize, entries_len: usize) -> usize
+    {
+        self.points
+            .get(run_index + 1)
+            .map_or(entries_len, |point| point.offset)
+    }
+}
+
+fn parse_restart_table<'a>(
+    metadata: &'a [u8],
+    entries: &[u8],
+    count: usize,
+) -> io::Result<RestartTable<'a>>
+{
+    let mut cursor = 0;
+    let interval =
+        usize::from(read_u16(&mut cursor, metadata).ok_or_else(|| {
+            truncated_page("front-coded restart metadata missing interval")
+        })?);
+    let row_count = read_u32(&mut cursor, metadata).ok_or_else(|| {
+        truncated_page("front-coded restart metadata missing count")
+    })? as usize;
+    if interval < 2
+        || row_count == 0
+        || row_count != count.div_ceil(interval)
+        || row_count > (metadata.len() - cursor) / RESTART_ROW_BYTES
+    {
+        return Err(invalid_page(
+            "invalid front-coded restart interval or row count",
+        ));
+    }
+
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(row_count)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+    let mut minimum_offset = 0;
+    let mut ordered = true;
+    let mut previous_key = &[][..];
+    for row in 0..row_count {
+        let point = read_restart_point(metadata, &mut cursor, row * interval)?;
+        minimum_offset =
+            validate_restart_point(&point, entries, minimum_offset, row == 0)?;
+        ordered &= previous_key <= point.key;
+        previous_key = point.key;
+        points.push(point);
+    }
+    if cursor != metadata.len() {
+        return Err(invalid_page(
+            "front-coded restart table has trailing bytes",
+        ));
+    }
+    Ok(RestartTable {
+        interval,
+        points,
+        ordered,
+    })
+}
+
+fn read_restart_point<'a>(
+    metadata: &'a [u8],
+    cursor: &mut usize,
+    expected_index: usize,
+) -> io::Result<RestartPoint<'a>>
+{
+    let index = read_u32(cursor, metadata).ok_or_else(|| {
+        truncated_page("front-coded restart row missing index")
+    })? as usize;
+    if index != expected_index {
+        return Err(invalid_page(
+            "front-coded restart row has an invalid entry index",
+        ));
+    }
+    let offset = read_u32(cursor, metadata).ok_or_else(|| {
+        truncated_page("front-coded restart row missing offset")
+    })? as usize;
+    let offset = offset.checked_sub(PAGE_COUNT_BYTES).ok_or_else(|| {
+        invalid_page("front-coded restart offset precedes its entries")
+    })?;
+    let key = read_full_key(metadata, cursor)?;
+    Ok(RestartPoint { offset, key })
+}
+
+fn validate_restart_point(
+    point: &RestartPoint<'_>,
+    entries: &[u8],
+    minimum_offset: usize,
+    first: bool,
+) -> io::Result<usize>
+{
+    if point.offset < minimum_offset || (first && point.offset != 0) {
+        return Err(invalid_page(
+            "front-coded restart offsets are not in entry order",
+        ));
+    }
+    let mut cursor = point.offset;
+    if read_full_key(entries, &mut cursor)? != point.key {
+        return Err(invalid_page(
+            "front-coded restart key does not match its entry",
+        ));
+    }
+    read_u32(&mut cursor, entries).ok_or_else(|| {
+        truncated_page("front-coded restart entry missing value")
+    })?;
+    Ok(cursor)
+}
+
+// A plain page can end with FRSC in its final key followed by its
+// final value. Only fall back when there is a complete plain page.
+fn is_complete_plain_page(entries: &[u8], count: usize) -> bool
+{
+    let mut offset = 0;
+    let mut key = Vec::new();
+    (0..count).all(|index| {
+        decode_front_coded_entry_in_place(
+            entries,
+            &mut offset,
+            index == 0,
+            &mut key,
+        )
+        .is_ok()
+    }) && offset == entries.len()
+}
+
+/// Find a value by key directly against a sorted front-coded page.
 pub fn find_front_coded_string_u32_value(
     bytes: &[u8],
     target: &[u8],
 ) -> io::Result<Option<u32>>
 {
-    let mut cursor = 0usize;
-    let count = read_u32(&mut cursor, bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "front-coded page missing entry count",
-        )
-    })?;
-    let count = usize::try_from(count).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "entry count overflow")
-    })?;
-    if count == 0 {
-        return Ok(None);
+    let page = FrontCodedPage::parse(bytes)?;
+    let Some(restart) = &page.restart else {
+        return search_entries(page.entries, page.count, target);
+    };
+    if !restart.ordered {
+        return Err(invalid_page("front-coded restart keys are out of order"));
     }
+    let index = restart
+        .points
+        .partition_point(|point| point.key <= target)
+        .saturating_sub(1);
+    let start = restart.points[index].offset;
+    let end = restart.run_end(index, page.entries.len());
+    let count = restart.interval.min(page.count - index * restart.interval);
+    search_entries(&page.entries[start..end], count, target)
+}
 
-    let body = &bytes[cursor..];
-    let mut table = parse_front_coded_restart_table(bytes, count)?;
-    if let Some((restart_table, restart_table_len)) = table.take() {
-        let bytes_for_entries = &bytes[..bytes.len()
-            - FRONT_CODED_RESTART_FOOTER_LEN
-            - restart_table_len];
-
-        return find_with_restart_points(
-            bytes_for_entries,
-            target,
-            &restart_table,
-        );
-    }
-
-    let mut prev = Vec::new();
-    let mut body_cursor = 0usize;
-    for idx in 0..count {
+fn search_entries(
+    bytes: &[u8],
+    count: usize,
+    target: &[u8],
+) -> io::Result<Option<u32>>
+{
+    let mut cursor = 0;
+    let mut key = Vec::new();
+    for index in 0..count {
         let value = decode_front_coded_entry_in_place(
-            body,
-            &mut body_cursor,
-            idx == 0,
-            &mut prev,
+            bytes,
+            &mut cursor,
+            index == 0,
+            &mut key,
         )?;
-        match prev.as_slice().cmp(target) {
+        match key.as_slice().cmp(target) {
             Ordering::Equal => return Ok(Some(value)),
-            Ordering::Greater => return Ok(None),
+            Ordering::Greater => break,
             Ordering::Less => {}
         }
     }
-
     Ok(None)
 }
 
-/// Parse a restart index from a front-coded page if present.
-fn parse_front_coded_restart_table(
-    bytes: &[u8],
-    count: usize,
-) -> io::Result<Option<(FrontCodedRestartTable, usize)>>
+fn invalid_page(message: &'static str) -> io::Error
 {
-    if bytes.len() < FRONT_CODED_RESTART_FOOTER_LEN + 2 + 2 + 4 {
-        return Ok(None);
-    }
-
-    let footer_start = bytes.len().saturating_sub(4);
-    let mut footer_cursor = footer_start;
-    let meta_len = read_u32(&mut footer_cursor, bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "front-coded restart footer missing",
-        )
-    })?;
-    if meta_len == 0 {
-        return Ok(None);
-    }
-    let meta_len = usize::try_from(meta_len).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "front-coded restart size overflow",
-        )
-    })?;
-    if bytes.len() < meta_len.saturating_add(FRONT_CODED_RESTART_FOOTER_LEN) {
-        return Ok(None);
-    }
-
-    let magic_start =
-        bytes.len().saturating_sub(FRONT_CODED_RESTART_FOOTER_LEN);
-    if &bytes[magic_start..magic_start + FRONT_CODED_RESTART_MAGIC.len()]
-        != FRONT_CODED_RESTART_MAGIC
-    {
-        return Ok(None);
-    }
-
-    let meta_start = magic_start - meta_len;
-    let mut cursor = meta_start;
-    let restart_interval = read_u16(&mut cursor, bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "front-coded restart metadata missing interval",
-        )
-    })?;
-    if restart_interval == 0 || restart_interval as usize > count {
-        return Ok(None);
-    }
-
-    let count_points =
-        usize::try_from(read_u32(&mut cursor, bytes).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded restart metadata missing count",
-            )
-        })?)
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "front-coded restart count overflow",
-            )
-        })?;
-    if count_points == 0 || bytes.get(cursor).is_none() {
-        return Ok(None);
-    }
-    let restart_interval_usize = usize::from(restart_interval);
-    let expected_points = count.div_ceil(restart_interval_usize.max(1));
-    if count_points != expected_points {
-        return Ok(None);
-    }
-
-    let mut points = Vec::with_capacity(count_points);
-    for _ in 0..count_points {
-        let entry_index = read_u32(&mut cursor, bytes).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded restart entry missing index",
-            )
-        })?;
-        let entry_offset = read_u32(&mut cursor, bytes).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded restart entry missing offset",
-            )
-        })?;
-        let key_len =
-            usize::from(read_u16(&mut cursor, bytes).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "front-coded restart entry missing key length",
-                )
-            })?);
-        let Some(key_bytes) = bytes.get(cursor..cursor + key_len) else {
-            return Ok(None);
-        };
-        let key = key_bytes.to_vec();
-        cursor += key_len;
-        points.push(FrontCodedRestartPoint {
-            entry_index,
-            entry_offset,
-            key,
-        });
-    }
-
-    if points.first().is_none_or(|point| point.entry_index != 0) {
-        return Ok(None);
-    }
-    for i in 0..points.len() {
-        if points[i].entry_index as usize >= count {
-            return Ok(None);
-        }
-        if points[i].entry_index % (restart_interval as u32) != 0 {
-            return Ok(None);
-        }
-        if (i + 1) < points.len()
-            && points[i].entry_offset >= points[i + 1].entry_offset
-        {
-            return Ok(None);
-        }
-    }
-
-    let table = FrontCodedRestartTable {
-        restart_interval,
-        points,
-    };
-    let meta_len = cursor.saturating_sub(meta_start);
-    Ok(Some((table, meta_len)))
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn find_with_restart_points(
-    bytes: &[u8],
-    target: &[u8],
-    table: &FrontCodedRestartTable,
-) -> io::Result<Option<u32>>
+fn truncated_page(message: &'static str) -> io::Error
 {
-    let mut left = 0usize;
-    let mut right = table.points.len();
-    while left < right {
-        let mid = (left + right) / 2;
-        match table.points[mid].key.as_slice().cmp(target) {
-            Ordering::Less | Ordering::Equal => left = mid + 1,
-            Ordering::Greater => right = mid,
-        }
-    }
-    let point_index = if left == 0 { 0 } else { left - 1 };
-    let point = &table.points[point_index];
+    io::Error::new(io::ErrorKind::UnexpectedEof, message)
+}
 
-    let start_entry = point.entry_index as usize;
-    let next_entry = if point_index + 1 < table.points.len() {
-        table.points[point_index + 1].entry_index as usize
-    } else {
-        usize::MAX
-    };
-    let total_count = bytes.len();
-    let cursor = usize::try_from(point.entry_offset).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "front-coded restart offset")
-    })?;
-    let mut prev = point.key.clone();
-    let mut value = None;
-
-    let mut current = start_entry;
-    let mut cursor_local = cursor;
-    let mut read_first = true;
-    while cursor_local < total_count {
-        if current
-            >= start_entry.saturating_add(table.restart_interval as usize)
-            || (next_entry != usize::MAX && current >= next_entry)
-        {
-            break;
-        }
-
-        let next_value = decode_front_coded_entry_in_place(
-            bytes,
-            &mut cursor_local,
-            read_first,
-            &mut prev,
-        )?;
-        match prev.as_slice().cmp(target) {
-            Ordering::Equal => {
-                value = Some(next_value);
-                break;
-            }
-            Ordering::Greater => {
-                return Ok(None);
-            }
-            Ordering::Less => {}
-        }
-        current = current.saturating_add(1);
-        read_first = false;
-    }
-
-    Ok(value)
+fn read_full_key<'a>(
+    bytes: &'a [u8],
+    cursor: &mut usize,
+) -> io::Result<&'a [u8]>
+{
+    let len = usize::from(read_u16(cursor, bytes).ok_or_else(|| {
+        truncated_page("front-coded page missing key length")
+    })?);
+    let end = cursor.saturating_add(len);
+    let key = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| truncated_page("front-coded page missing key bytes"))?;
+    *cursor = end;
+    Ok(key)
 }
 
 fn decode_front_coded_entry_in_place(
@@ -463,25 +402,9 @@ fn decode_front_coded_entry_in_place(
 ) -> io::Result<u32>
 {
     if is_first {
-        let key_len = read_u16(cursor, bytes).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "front-coded restart entry missing first key length",
-            )
-        })?;
-        let key_len = usize::from(key_len);
-        let key_bytes = bytes
-            .get(*cursor..cursor.saturating_add(key_len))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "front-coded restart entry missing first key bytes",
-                )
-            })?;
+        let key = read_full_key(bytes, cursor)?;
         prev_key.clear();
-        prev_key.reserve(key_len);
-        prev_key.extend_from_slice(key_bytes);
-        *cursor = cursor.saturating_add(key_len);
+        prev_key.extend_from_slice(key);
     } else {
         let prefix_len = read_u16(cursor, bytes).ok_or_else(|| {
             io::Error::new(
@@ -542,145 +465,125 @@ where
     I: IntoIterator<Item = (K, u32)>,
     K: AsRef<[u8]>,
 {
-    let mut out = Vec::new();
-    let pairs: Vec<(Vec<u8>, u32)> = entries
-        .into_iter()
-        .map(|(k, v)| (k.as_ref().to_vec(), v))
-        .collect();
+    let pairs: Vec<_> = entries.into_iter().collect();
+    let count = u32::try_from(pairs.len())
+        .map_err(|_| invalid_input("front-coded page has too many entries"))?;
+    let mut out = count.to_le_bytes().to_vec();
+    if pairs.is_empty() {
+        return Ok(out);
+    }
 
-    write_u32(
-        &mut out,
-        u32::try_from(pairs.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "front-coded page has too many entries",
-            )
-        })?,
-    )?;
-    let mut first = true;
-    let mut entry_index = 0u32;
-    let mut prev: Vec<u8> = Vec::new();
-    let mut restart_points: Vec<FrontCodedRestartPoint> = Vec::new();
-
-    let interval = restart_interval.filter(|x| *x > 0);
-    for (key_bytes, value) in pairs {
-        let force_full = interval.as_ref().is_some_and(|interval| {
-            (entry_index as usize).is_multiple_of(*interval)
-        });
-        let write_full = first || force_full;
-
-        if write_full {
-            let len = u16::try_from(key_bytes.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded key too long",
-                )
-            })?;
-            if write_full {
-                restart_points.push(FrontCodedRestartPoint {
-                    entry_index,
-                    entry_offset: u32::try_from(out.len()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "front-coded restart offset overflow",
-                        )
-                    })?,
-                    key: key_bytes.clone(),
-                });
-                write_u16(&mut out, len)?;
-                out.extend_from_slice(&key_bytes);
-            }
+    let mut footer = RestartFooter::new(restart_interval, pairs.len())?;
+    let mut previous = &[][..];
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        let key = key.as_ref();
+        if index == 0 || footer.is_restart(index) {
+            footer.record(index as u32, out.len(), key)?;
+            write_full_key(&mut out, key)?;
         } else {
-            let prefix_len =
-                common_prefix_len(&prev, &key_bytes).min(MAX_PREFIX_LEN);
-            let suffix_len = key_bytes.len().saturating_sub(prefix_len);
-
-            write_u16(
-                &mut out,
-                u16::try_from(prefix_len).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded prefix too large",
-                    )
-                })?,
-            )?;
-            write_u16(
-                &mut out,
-                u16::try_from(suffix_len).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded suffix too large",
-                    )
-                })?,
-            )?;
-            out.extend_from_slice(&key_bytes[prefix_len..]);
+            write_prefixed_key(&mut out, previous, key)?;
         }
-
-        write_u32(&mut out, value)?;
-        prev = key_bytes;
-        entry_index = entry_index.saturating_add(1);
-        first = false;
+        out.extend_from_slice(&value.to_le_bytes());
+        previous = key;
     }
-
-    if let Some(interval) = interval
-        && !restart_points.is_empty()
-    {
-        if interval <= 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "front-coded restart interval must be >= 2",
-            ));
-        }
-
-        let mut meta = Vec::new();
-        write_u16(
-            &mut meta,
-            u16::try_from(interval).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded restart interval too large",
-                )
-            })?,
-        )?;
-        write_u32(
-            &mut meta,
-            u32::try_from(restart_points.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "front-coded restart count too large",
-                )
-            })?,
-        )?;
-        for point in &restart_points {
-            write_u32(&mut meta, point.entry_index)?;
-            write_u32(&mut meta, point.entry_offset)?;
-            write_u16(
-                &mut meta,
-                u16::try_from(point.key.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded restart key too long",
-                    )
-                })?,
-            )?;
-            meta.extend_from_slice(&point.key);
-        }
-
-        out.write_all(&meta)?;
-        out.write_all(FRONT_CODED_RESTART_MAGIC)?;
-        out.extend_from_slice(
-            &u32::try_from(meta.len())
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "front-coded restart metadata too large",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-    }
-
+    footer.append_to(&mut out)?;
     Ok(out)
+}
+
+struct RestartFooter
+{
+    interval: Option<usize>,
+    metadata: Vec<u8>,
+}
+
+impl RestartFooter
+{
+    fn new(interval: Option<usize>, count: usize) -> io::Result<Self>
+    {
+        let interval = interval.filter(|&interval| interval != 0);
+        let mut metadata = Vec::new();
+        if let Some(interval) = interval {
+            if interval < 2 {
+                return Err(invalid_input(
+                    "front-coded restart interval must be >= 2",
+                ));
+            }
+            let encoded_interval = u16::try_from(interval).map_err(|_| {
+                invalid_input("front-coded restart interval too large")
+            })?;
+            let rows = count.div_ceil(interval) as u32;
+            metadata.extend_from_slice(&encoded_interval.to_le_bytes());
+            metadata.extend_from_slice(&rows.to_le_bytes());
+        }
+        Ok(Self { interval, metadata })
+    }
+
+    fn is_restart(&self, index: usize) -> bool
+    {
+        self.interval
+            .is_some_and(|interval| index.is_multiple_of(interval))
+    }
+
+    fn record(
+        &mut self,
+        index: u32,
+        offset: usize,
+        key: &[u8],
+    ) -> io::Result<()>
+    {
+        if self.interval.is_some() {
+            let offset = u32::try_from(offset).map_err(|_| {
+                invalid_input("front-coded restart offset overflow")
+            })?;
+            self.metadata.extend_from_slice(&index.to_le_bytes());
+            self.metadata.extend_from_slice(&offset.to_le_bytes());
+            write_full_key(&mut self.metadata, key)?;
+        }
+        Ok(())
+    }
+
+    fn append_to(self, out: &mut Vec<u8>) -> io::Result<()>
+    {
+        if !self.metadata.is_empty() {
+            let len = u32::try_from(self.metadata.len()).map_err(|_| {
+                invalid_input("front-coded restart metadata too large")
+            })?;
+            out.extend_from_slice(&self.metadata);
+            out.extend_from_slice(FRONT_CODED_RESTART_MAGIC);
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+fn write_full_key(out: &mut Vec<u8>, key: &[u8]) -> io::Result<()>
+{
+    let len = u16::try_from(key.len())
+        .map_err(|_| invalid_input("front-coded key too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(key);
+    Ok(())
+}
+
+fn write_prefixed_key(
+    out: &mut Vec<u8>,
+    previous: &[u8],
+    key: &[u8],
+) -> io::Result<()>
+{
+    let prefix = common_prefix_len(previous, key).min(MAX_PREFIX_LEN);
+    let suffix = &key[prefix..];
+    let len = u16::try_from(suffix.len())
+        .map_err(|_| invalid_input("front-coded suffix too large"))?;
+    out.extend_from_slice(&(prefix as u16).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(suffix);
+    Ok(())
+}
+
+fn invalid_input(message: &'static str) -> io::Error
+{
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn common_prefix_len(a: &[u8], b: &[u8]) -> usize
@@ -693,36 +596,16 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize
     i
 }
 
-fn write_u16(out: &mut Vec<u8>, value: u16) -> io::Result<()>
-{
-    out.extend_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
-fn write_u32(out: &mut Vec<u8>, value: u32) -> io::Result<()>
-{
-    out.extend_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
 fn read_u16(offset: &mut usize, bytes: &[u8]) -> Option<u16>
 {
-    if *offset + std::mem::size_of::<u16>() > bytes.len() {
-        return None;
-    }
-    let mut value = [0u8; 2];
-    value.copy_from_slice(&bytes[*offset..*offset + 2]);
+    let value = *bytes.get(*offset..)?.first_chunk::<2>()?;
     *offset += 2;
     Some(u16::from_le_bytes(value))
 }
 
 fn read_u32(offset: &mut usize, bytes: &[u8]) -> Option<u32>
 {
-    if *offset + std::mem::size_of::<u32>() > bytes.len() {
-        return None;
-    }
-    let mut value = [0u8; 4];
-    value.copy_from_slice(&bytes[*offset..*offset + 4]);
+    let value = *bytes.get(*offset..)?.first_chunk::<4>()?;
     *offset += 4;
     Some(u32::from_le_bytes(value))
 }
@@ -794,6 +677,117 @@ mod tests
     }
 
     #[test]
+    fn full_decode_handles_empty_keys_and_restarts()
+    {
+        let rows = [("", 1), ("aa", 2), ("aa", 3), ("ab", 4), ("b", 5)];
+        for interval in [None, Some(2), Some(16)] {
+            let bytes =
+                encode_front_coded_string_u32_with_restart(rows, interval)
+                    .unwrap();
+            let mut entries =
+                FrontCodedStringU32PageDecoder::new(&bytes).unwrap();
+            let expected = rows.map(|(key, value)| (key.to_string(), value));
+            for _ in 0..2 {
+                assert_eq!(
+                    entries.by_ref().collect::<io::Result<Vec<_>>>().unwrap(),
+                    expected
+                );
+                entries.reset();
+            }
+            let duplicate = if interval == Some(2) { 3 } else { 2 };
+            for (key, expected) in [
+                (b"".as_slice(), Some(1)),
+                (b"a", None),
+                (b"aa", Some(duplicate)),
+                (b"aac", None),
+                (b"b", Some(5)),
+                (b"c", None),
+            ] {
+                assert_eq!(
+                    find_front_coded_string_u32_value(&bytes, key).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_pages_can_end_with_a_restart_marker()
+    {
+        let bytes = encode_front_coded_string_u32([("prefixFRSC", 6)]).unwrap();
+        assert_eq!(
+            find_front_coded_string_u32_value(&bytes, b"prefixFRSC").unwrap(),
+            Some(6)
+        );
+        let mut entries = FrontCodedStringU32PageDecoder::new(&bytes).unwrap();
+        assert_eq!(entries.next().unwrap().unwrap(), ("prefixFRSC".into(), 6));
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn malformed_restart_metadata_fails_during_page_validation()
+    {
+        let bytes = encode_front_coded_string_u32_with_restart(
+            [("aa", 1), ("bb", 2), ("cc", 3), ("dd", 4)],
+            Some(2),
+        )
+        .unwrap();
+        let footer_start = bytes.len() - FRONT_CODED_RESTART_FOOTER_LEN;
+        let metadata_len =
+            read_u32(&mut (footer_start + 4), &bytes).unwrap() as usize;
+        let table = footer_start - metadata_len;
+        let first_row = table + 6;
+        for index in [
+            table + 2,
+            first_row + 4,
+            first_row + RESTART_ROW_BYTES,
+            footer_start + 4,
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[index] ^= 1;
+            assert!(FrontCodedStringU32PageDecoder::new(&malformed).is_err());
+            assert!(
+                find_front_coded_string_u32_value(&malformed, b"dd").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn payload_only_iterator_reports_truncation_once()
+    {
+        let bytes = encode_front_coded_string_u32([("", 1)]).unwrap();
+        let mut entries = FrontCodedStringU32PageDecoder::with_count(
+            &bytes[PAGE_COUNT_BYTES..],
+            2,
+        );
+        assert_eq!(entries.next().unwrap().unwrap(), (String::new(), 1));
+        assert_eq!(
+            entries.next().unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn lookup_does_not_read_past_the_selected_restart_run()
+    {
+        let mut bytes = encode_front_coded_string_u32_with_restart(
+            [("aa", 1), ("ab", 2), ("cc", 3)],
+            Some(2),
+        )
+        .unwrap();
+        // The second entry of the first run now claims more suffix bytes
+        // than are available in that run.
+        let suffix_len = PAGE_COUNT_BYTES + 2 + 2 + 4 + 2;
+        bytes[suffix_len] = 8;
+        assert!(find_front_coded_string_u32_value(&bytes, b"ab").is_err());
+        assert_eq!(
+            find_front_coded_string_u32_value(&bytes, b"cc").unwrap(),
+            Some(3)
+        );
+    }
+
+    #[test]
     fn front_coded_restart_table_roundtrip()
     {
         let input = vec![
@@ -805,13 +799,10 @@ mod tests
         let bytes =
             encode_front_coded_string_u32_with_restart(input.clone(), Some(2))
                 .unwrap();
-        let table =
-            parse_front_coded_restart_table(&bytes, input.len()).unwrap();
-        let Some((table, _)) = table else {
-            panic!("expected restart table");
-        };
+        let page = FrontCodedPage::parse(&bytes).unwrap();
+        let table = page.restart.expect("restart table");
         assert_eq!(table.points.len(), 2);
-        assert_eq!(table.points[0].entry_index, 0);
-        assert_eq!(table.points[1].entry_index, 2);
+        assert_eq!(table.points[0].offset, 0);
+        assert_eq!(table.points[1].key, b"ac");
     }
 }

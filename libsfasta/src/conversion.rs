@@ -5,9 +5,7 @@
 #![allow(dead_code)]
 
 // Easy, high-performance conversion functions
-use crossbeam::utils::Backoff;
-use humansize::{DECIMAL, make_format};
-use needletail::parse_fastx_reader;
+use needletail::{parse_fastx_reader, parser::FastxReader};
 
 use std::{
     collections::{BTreeMap, BinaryHeap},
@@ -16,7 +14,7 @@ use std::{
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,16 +28,6 @@ use crate::{
     },
 };
 use std::cmp::Reverse;
-
-type ProcessOutput = (
-    SeqLocsStoreBuilder,
-    Option<NonZeroU64>,
-    Option<NonZeroU64>,
-    Option<NonZeroU64>,
-    Option<NonZeroU64>,
-    Option<NonZeroU64>,
-    IdIndexBuildInput,
-);
 
 /// Main conversion entry point for building `.sfasta` files from
 /// FASTA/FASTQ input.
@@ -119,63 +107,8 @@ const FIXED_LAYOUT_REF_BYTES_U64: u64 = 8;
 const LOC_BYTES_U64: u64 = 12;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS: usize = 2048;
 const AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES: usize = 4 * 1024 * 1024;
-const AUTO_STORE_CODEC_SAMPLE_BYTES: usize = 512 * 1024;
 const RECORD_GROUP_PIPELINE_DEPTH_PER_WORKER: usize = 2;
 const RECORD_GROUP_PARALLEL_MIN_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Default, Clone)]
-struct StoreCodecSamples
-{
-    ids: Vec<u8>,
-    headers: Vec<u8>,
-    masking: Vec<u8>,
-}
-
-impl StoreCodecSamples
-{
-    fn observe_record(&mut self, record: &BufferedInputRecord)
-    {
-        if self.ids.len() < AUTO_STORE_CODEC_SAMPLE_BYTES {
-            let remaining =
-                AUTO_STORE_CODEC_SAMPLE_BYTES.saturating_sub(self.ids.len());
-            let take = remaining.min(record.seqid.len());
-            self.ids.extend_from_slice(&record.seqid[..take]);
-            self.ids.push(b'\n');
-        }
-
-        if let Some(header) = &record.header
-            && self.headers.len() < AUTO_STORE_CODEC_SAMPLE_BYTES
-        {
-            let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
-                .saturating_sub(self.headers.len());
-            let take = remaining.min(header.len());
-            self.headers.extend_from_slice(&header[..take]);
-            self.headers.push(b'\n');
-        }
-
-        if self.masking.len() < AUTO_STORE_CODEC_SAMPLE_BYTES
-            && let Some(payload) =
-                crate::datatypes::stores::masking::encode_mask_payload(
-                    &record.sequence,
-                )
-        {
-            let remaining = AUTO_STORE_CODEC_SAMPLE_BYTES
-                .saturating_sub(self.masking.len());
-            let take = remaining.min(payload.len());
-            self.masking.extend_from_slice(&payload[..take]);
-            self.masking.push(0);
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-struct BufferedInputRecord
-{
-    seqid: Vec<u8>,
-    header: Option<Vec<u8>>,
-    sequence: Vec<u8>,
-    qualities: Option<Vec<u8>>,
-}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct SequenceTransformSample
@@ -185,7 +118,6 @@ struct SequenceTransformSample
     canonical_bases: usize,
     ambiguous_bases: usize,
     other_bases: usize,
-    npos_incompatible_bases: usize,
     masked_escape_bases: usize,
     dna_run_bases: usize,
     dna_runs: usize,
@@ -196,10 +128,15 @@ struct SequenceTransformSample
 
 impl SequenceTransformSample
 {
-    fn observe(&mut self, sequence: &[u8])
+    fn count_record(&mut self, sequence_len: usize)
     {
         self.records = self.records.saturating_add(1);
-        self.total_bases = self.total_bases.saturating_add(sequence.len());
+        self.total_bases = self.total_bases.saturating_add(sequence_len);
+    }
+
+    fn observe(&mut self, sequence: &[u8])
+    {
+        self.count_record(sequence.len());
         let mut counts = [0usize; 256];
         for &base in sequence {
             counts[base as usize] += 1;
@@ -238,9 +175,7 @@ impl SequenceTransformSample
             self.dna_run_bases = self.dna_run_bases.saturating_add(edited);
             self.dna_runs = self.dna_runs.saturating_add(runs);
         }
-        self.npos_incompatible_bases = self
-            .npos_incompatible_bases
-            .saturating_add(sequence.len() - upper_dna - count(b'N'));
+
     }
 
     fn should_stop(self) -> bool
@@ -291,17 +226,7 @@ fn choose_auto_sequence_transform(
         return CompressionTransform::Pack2BitRuns;
     }
 
-    if ambiguous_ratio > 0.0
-        && ambiguous_ratio <= 0.05
-        && other_ratio == 0.0
-        && sample.npos_incompatible_bases == 0
-    {
-        // The sparse-N transform is not safe for a one-time prefix sample:
-        // a later lowercase or RNA base would make conversion fail. The
-        // masked transform is exact for every byte while retaining nearly
-        // identical density on canonical DNA with sparse Ns.
-        masked_transform
-    } else if canonical_ratio >= 0.85
+    if canonical_ratio >= 0.85
         && ambiguous_ratio <= 0.15
         && masked_escape_ratio <= 0.35
     {
@@ -311,26 +236,18 @@ fn choose_auto_sequence_transform(
     }
 }
 
-fn choose_record_group_sequence_transform(
+fn configured_sequence_transform(
     profile: &CompressionProfile,
-    sample: SequenceTransformSample,
-) -> CompressionTransform
+) -> Option<CompressionTransform>
 {
-    let record_group_transform =
-        profile.record_groups.sequences.pre_compression_transform;
-    if record_group_transform != CompressionTransform::None {
-        return record_group_transform;
-    }
-
-    // The named DNA profiles predate the record-group section and express
-    // their sequence transform on the ordinary sequence lane. Honor that
-    // setting when the record-group-specific codec did not override it.
-    let data_transform = profile.data.sequence.pre_compression_transform;
-    if data_transform != CompressionTransform::None {
-        return data_transform;
-    }
-
-    choose_auto_sequence_transform(sample)
+    // The named DNA profiles predate record groups and can set only
+    // the ordinary sequence lane's transform.
+    [
+        profile.record_groups.sequences.pre_compression_transform,
+        profile.data.sequence.pre_compression_transform,
+    ]
+    .into_iter()
+    .find(|&transform| transform != CompressionTransform::None)
 }
 
 fn train_record_group_sequence_dictionary(
@@ -378,108 +295,6 @@ fn train_record_group_sequence_dictionary(
             None
         }
     }
-}
-
-fn archive_like_level(compression_type: CompressionType) -> i8
-{
-    match compression_type {
-        CompressionType::XZ => 9,
-        CompressionType::BROTLI => 11,
-        CompressionType::ZSTD => 22,
-        _ => 3,
-    }
-}
-
-fn choose_smaller_store_codec(
-    sample: &[u8],
-    current: &CompressionConfig,
-    candidates: &[CompressionType],
-    min_improvement_ratio: f64,
-) -> CompressionConfig
-{
-    if sample.len() < 16 * 1024 {
-        return current.clone();
-    }
-
-    let baseline = match current.compress(sample) {
-        Ok(compressed) => compressed.len(),
-        Err(_) => return current.clone(),
-    };
-
-    let mut best = current.clone();
-    let mut best_size = baseline;
-    for compression_type in candidates {
-        let candidate = current
-            .clone()
-            .with_compression_type(*compression_type)
-            .with_compression_level(archive_like_level(*compression_type));
-        let Ok(compressed) = candidate.compress(sample) else {
-            continue;
-        };
-        if compressed.len() < best_size {
-            best = candidate;
-            best_size = compressed.len();
-        }
-    }
-
-    if best_size >= baseline {
-        return current.clone();
-    }
-
-    let improvement = (baseline - best_size) as f64 / baseline.max(1) as f64;
-    if improvement < min_improvement_ratio {
-        return current.clone();
-    }
-
-    best
-}
-
-#[derive(Debug)]
-struct PendingFixedLayoutRecord
-{
-    seqid: Vec<u8>,
-    seqloc: SeqLoc,
-}
-
-#[derive(Debug)]
-struct PendingFixedLayoutRun
-{
-    sequence_len: u32,
-    scores_len: u32,
-    sequence_base_offset: u64,
-    scores_base_offset: u64,
-    records: Vec<PendingFixedLayoutRecord>,
-}
-
-#[derive(Debug, Default)]
-struct FixedLayoutConversionStats
-{
-    run_count: usize,
-    records_covered: usize,
-    table_bytes: u64,
-    ref_bytes: u64,
-    avoided_loc_bytes: u64,
-}
-
-fn logical_offset_from_locs(locs: &[Loc], block_size: u32) -> u64
-{
-    if locs.is_empty() {
-        return 0;
-    }
-
-    (u64::from(locs[0].block) * u64::from(block_size))
-        .saturating_add(u64::from(locs[0].start))
-}
-
-fn count_loc_spans(base_offset: u64, len: u32, block_size: u32) -> u64
-{
-    if len == 0 {
-        return 0;
-    }
-
-    let block_size = u64::from(block_size);
-    let start_in_block = base_offset % block_size;
-    1 + ((start_in_block + u64::from(len) - 1) / block_size)
 }
 
 /// Default settings for Converter
@@ -1601,41 +1416,7 @@ impl Converter
         if order2_quality {
             self.compression_profile_kind = CompressionProfileKind::Custom;
         }
-        let mut sfasta = Sfasta::default()
-            .conversion()
-            .block_size(self.compression_profile.block_size);
-
-        // Store masks as series of 0s and 1s... Vec<bool>
-        // Compression seems to take care of the size. bitvec! and vec! seem
-        // to have similar performance and on-disk storage
-        // requirements
-
-        sfasta.parameters.as_mut().unwrap().block_size =
-            self.compression_profile.block_size;
-
-        // Set dummy values for the directory
-        sfasta.directory.dummy();
-
-        if sfasta.metadata.is_none() {
-            sfasta.metadata = Some(Metadata::default());
-        }
-
-        // Write the metadata
-        if self.metadata.is_some() {
-            sfasta.metadata = self.metadata.clone();
-        }
-
-        // epoch time is fine...
-        let epoch_time =
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|reason| {
-                    io::Error::other(format!(
-                        "system clock is before the UNIX epoch: {reason}"
-                    ))
-                })?;
-
-        sfasta.metadata.as_mut().unwrap().date_created = epoch_time.as_secs();
+        let mut sfasta = self.prepare_archive_header()?;
 
         // Store the location of the directory so we can update it later...
         // It's right after the SFASTA and version identifier...
@@ -1655,67 +1436,145 @@ impl Converter
                     format!("unable to parse FASTA/Q input: {reason}"),
                 )
             })?;
-        let mut buffered_records = Vec::new();
-        let mut sequence_sample = SequenceTransformSample::default();
-
-        while !sequence_sample.should_stop() {
-            let Some(next) = reader.next() else {
-                break;
-            };
-            match next {
-                Ok(record) => {
-                    let seq = record.seq();
-                    let (seqid, header) = if self.identifiers {
-                        let mut id = record.id().splitn(2, |x| *x == b' ');
-                        (
-                            id.next().unwrap_or_default().to_vec(),
-                            id.next().map(|x| x.to_vec()),
-                        )
-                    } else {
-                        (Vec::new(), None)
-                    };
-                    let qualities = record.qual().map(|x| x.to_vec());
-                    sequence_sample.observe(&seq);
-                    buffered_records.push(RecordGroupRecord {
-                        id: seqid,
-                        header,
-                        sequence: seq.to_vec(),
-                        qualities,
-                    });
-                }
-                Err(reason) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unable to parse FASTA/Q record: {reason}"),
-                    ));
-                }
-            }
+        let (mut record_groups, buffered_records) = self.prepare_conversion(
+            &mut *reader,
+            representative_model,
+            order2_quality,
+        )?;
+        let mut record_group_pipeline = RecordGroupConversionPipeline::new(
+            self.threads,
+            self.compression_profile.record_groups.group_target_bytes,
+            record_groups.encoder(),
+        );
+        for record in buffered_records {
+            record_group_pipeline.push(
+                &mut record_groups,
+                &mut out_fh,
+                record,
+            )?;
         }
+        while let Some(record) =
+            read_conversion_record(&mut *reader, self.identifiers)?
+        {
+            record_group_pipeline.push(
+                &mut record_groups,
+                &mut out_fh,
+                record,
+            )?;
+        }
+        let record_groups_location =
+            record_group_pipeline.finish(record_groups, &mut out_fh)?;
 
-        let transform = if self.raw_sequences {
-            CompressionTransform::None
+        sfasta.directory.sequences_loc =
+            NonZeroU64::new(record_groups_location);
+
+        // Go to the beginning, and write the location of the index
+
+        out_fh.seek(SeekFrom::Start(directory_location))?;
+
+        // Here we re-write the directory information at the start of the
+        // file, allowing for easy jumps to important areas while
+        // keeping everything in a single file
+
+        self.write_headers(&mut out_fh, &sfasta)?;
+
+        out_fh.flush()?;
+        Ok(out_fh)
+    }
+
+    fn prepare_archive_header(&self) -> io::Result<Sfasta<'static>> {
+        let mut sfasta = Sfasta::default()
+            .conversion()
+            .block_size(self.compression_profile.block_size);
+        sfasta.directory.dummy();
+
+        let mut metadata = self.metadata.clone().unwrap_or_default();
+        metadata.date_created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|reason| {
+                io::Error::other(format!(
+                    "system clock is before the UNIX epoch: {reason}"
+                ))
+            })?
+            .as_secs();
+        sfasta.metadata = Some(metadata);
+        Ok(sfasta)
+    }
+
+    fn prepare_conversion(
+        &self,
+        reader: &mut dyn FastxReader,
+        representative_model: Option<order2::Model>,
+        order2_quality: bool,
+    ) -> io::Result<(RecordGroupWriter, Vec<RecordGroupRecord>)> {
+        let configured_transform = if self.raw_sequences {
+            Some(CompressionTransform::None)
         } else {
-            choose_record_group_sequence_transform(
-                &self.compression_profile,
-                sequence_sample,
-            )
+            configured_sequence_transform(&self.compression_profile)
         };
+        let train_dictionary = self.dict
+            && self.compression_profile.record_groups.sequences.compression_type
+                == CompressionType::ZSTD;
+        let train_prefix_quality = order2_quality && representative_model.is_none();
+        let classify_sequence = configured_transform.is_none();
+        let (buffered_records, sequence_sample) =
+            if classify_sequence || train_dictionary || train_prefix_quality {
+                self.sample_records(reader, classify_sequence)?
+            } else {
+                (Vec::new(), SequenceTransformSample::default())
+            };
+        let transform = configured_transform
+            .unwrap_or_else(|| choose_auto_sequence_transform(sequence_sample));
         log::info!(
             "Record-group sequence transform {:?} after sampling {} records / {} bases",
             transform,
             sequence_sample.records,
             sequence_sample.total_bases,
         );
-        let sequence_dictionary = if self.dict
-            && self
-                .compression_profile
-                .record_groups
-                .sequences
-                .compression_type
-                == CompressionType::ZSTD
-        {
+        let record_groups = self.prepare_record_group_writer(
+            &buffered_records,
+            transform,
+            representative_model,
+            train_dictionary,
+            train_prefix_quality,
+        )?;
+        Ok((record_groups, buffered_records))
+    }
+
+    fn sample_records(
+        &self,
+        reader: &mut dyn FastxReader,
+        classify_sequence: bool,
+    ) -> io::Result<(Vec<RecordGroupRecord>, SequenceTransformSample)> {
+        let mut records = Vec::new();
+        let mut sample = SequenceTransformSample::default();
+        while !sample.should_stop() {
+            let Some(record) =
+                read_conversion_record(reader, self.identifiers)?
+            else {
+                break;
+            };
+            if classify_sequence {
+                sample.observe(&record.sequence);
+            } else {
+                sample.count_record(record.sequence.len());
+            }
+            records.push(record);
+        }
+        Ok((records, sample))
+    }
+
+    fn prepare_record_group_writer(
+        &self,
+        buffered_records: &[RecordGroupRecord],
+        transform: CompressionTransform,
+        representative_model: Option<order2::Model>,
+        train_dictionary: bool,
+        train_prefix_quality: bool,
+    ) -> io::Result<RecordGroupWriter> {
+        let sequence_dictionary = if train_dictionary {
             train_record_group_sequence_dictionary(
-                &buffered_records,
+                buffered_records,
                 usize::try_from(self.dict_samples).unwrap_or(usize::MAX),
                 self.dict_size as usize,
                 transform,
@@ -1744,770 +1603,42 @@ impl Converter
         if let Some(model) = representative_model {
             record_groups =
                 record_groups.with_experimental_order2_model(model)?;
-        } else if order2_quality {
+        } else if train_prefix_quality {
             record_groups = record_groups
-                .with_experimental_order2_qualities(&buffered_records)?;
+                .with_experimental_order2_qualities(buffered_records)?;
         }
-        let mut record_group_pipeline = RecordGroupConversionPipeline::new(
-            self.threads,
-            self.compression_profile.record_groups.group_target_bytes,
-            record_groups.encoder(),
-        );
-        for record in buffered_records {
-            record_group_pipeline.push(
-                &mut record_groups,
-                &mut out_fh,
-                record,
-            )?;
-        }
-        while let Some(next) = reader.next() {
-            match next {
-                Ok(record) => {
-                    let seq = record.seq();
-                    let (seqid, header) = if self.identifiers {
-                        let mut id = record.id().splitn(2, |x| *x == b' ');
-                        (
-                            id.next().unwrap_or_default().to_vec(),
-                            id.next().map(|x| x.to_vec()),
-                        )
-                    } else {
-                        (Vec::new(), None)
-                    };
-                    let qualities = record.qual().map(|x| x.to_vec());
-                    record_group_pipeline.push(
-                        &mut record_groups,
-                        &mut out_fh,
-                        RecordGroupRecord {
-                            id: seqid,
-                            header,
-                            sequence: seq.to_vec(),
-                            qualities,
-                        },
-                    )?;
-                }
-                Err(reason) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unable to parse FASTA/Q record: {reason}"),
-                    ));
-                }
-            }
-        }
-        let record_groups_location =
-            record_group_pipeline.finish(record_groups, &mut out_fh)?;
-
-        sfasta.directory.sequences_loc =
-            NonZeroU64::new(record_groups_location);
-
-        // Go to the beginning, and write the location of the index
-
-        out_fh.seek(SeekFrom::Start(directory_location))?;
-
-        // Here we re-write the directory information at the start of the
-        // file, allowing for easy jumps to important areas while
-        // keeping everything in a single file
-
-        self.write_headers(&mut out_fh, &sfasta)?;
-
-        out_fh.flush()?;
-        Ok(out_fh)
+        Ok(record_groups)
     }
+}
 
-    /// Process buffer that outputs Seq objects
-    pub(crate) fn process<'convert, W, R>(
-        &mut self,
-        in_buf: &mut R,
-        out_fh: Arc<Mutex<Box<W>>>,
-        block_size: u32,
-    ) -> ProcessOutput
-    where
-        W: WriteAndSeek + 'convert + Send + Sync + 'static,
-        R: Read + Send + 'convert,
-    {
-        let threads = self.threads;
-        let archive_like = matches!(
-            self.compression_profile_kind,
-            CompressionProfileKind::Archive
-                | CompressionProfileKind::ArchiveXz
-                | CompressionProfileKind::ArchiveDna
-        ) || self.compression_profile.block_size >= 8 * 1024;
-        let compression_threads = if archive_like {
-            threads.clamp(1, 2)
-        } else {
-            threads.clamp(1, 4)
-        };
-        let output_queue_depth = if archive_like {
-            compression_threads * 2
-        } else {
-            compression_threads * 4
-        };
-        let compression_queue_depth = if archive_like {
-            compression_threads
-        } else {
-            compression_threads * 2
-        };
-
-        let output_buffer = Arc::clone(&out_fh);
-
-        // Start the output I/O...
-        let mut output_worker = crate::io::worker::Worker::new(output_buffer)
-            .with_buffer_size(output_queue_depth);
-
-        debug_assert!(output_worker.buffer_size() > 0, "Buffer size is 0");
-        debug_assert!(output_worker.buffer_size() == output_queue_depth);
-
-        output_worker.start();
-        let output_queue = output_worker.get_queue();
-
-        // Start the compression workers
-        let mut compression_workers = CompressionWorker::new()
-            .with_buffer_size(compression_queue_depth)
-            .with_threads(compression_threads as u16)
-            .with_output_queue(Arc::clone(&output_queue));
-
-        compression_workers.start();
-        let compression_workers = Arc::new(compression_workers);
-
-        // Some defaults
-        let headers_location;
-        let masking_location;
-        let sequences_location;
-        let scores_location;
-
-        let mut ids_to_locs =
-            IdIndexBuildInputWriter::new(self.id_index_chunk_records)
-                .expect("Unable to create id index spill writer");
-
-        let mut reader = parse_fastx_reader(std::io::BufReader::with_capacity(
-            self.parse_reader_buffer_bytes,
-            in_buf,
-        ))
-        .unwrap();
-
-        let mut buffered_records = Vec::<BufferedInputRecord>::new();
-        let mut store_codec_samples = StoreCodecSamples::default();
-        let auto_sequence_profile = matches!(
-            self.compression_profile_kind,
-            CompressionProfileKind::Default
-                | CompressionProfileKind::Archive
-                | CompressionProfileKind::ArchiveDna
-        );
-        let sequence_transform_was_explicit = self
-            .compression_profile
-            .data
-            .sequence
-            .pre_compression_transform
-            != CompressionTransform::None;
-        if auto_sequence_profile {
-            let mut sample = SequenceTransformSample::default();
-            while !sample.should_stop() {
-                let Some(record) = reader.next() else {
-                    break;
-                };
-                let record = record.expect("Unable to read FASTA/Q record");
-                let mut id = record.id().splitn(2, |x| *x == b' ');
-                let seqid = id.next().unwrap().to_vec();
-                let header = id.next().map(|x| x.to_vec());
-                let sequence = record.seq().to_vec();
-                let qualities = record.qual().map(|q| q.to_vec());
-                sample.observe(&sequence);
-                let buffered = BufferedInputRecord {
-                    seqid,
-                    header,
-                    sequence,
-                    qualities,
-                };
-                store_codec_samples.observe_record(&buffered);
-                buffered_records.push(buffered);
-            }
-
-            if !sequence_transform_was_explicit {
-                let transform = choose_auto_sequence_transform(sample);
-                if transform
-                    != self
-                        .compression_profile
-                        .data
-                        .sequence
-                        .pre_compression_transform
-                {
-                    self.compression_profile
-                        .data
-                        .sequence
-                        .pre_compression_transform = transform;
-                    self.compression_profile_kind =
-                        match self.compression_profile_kind {
-                            CompressionProfileKind::Default
-                                if transform
-                                    == CompressionTransform::Pack2BitMasked =>
-                            {
-                                CompressionProfileKind::DefaultDna
-                            }
-                            CompressionProfileKind::Archive
-                                if transform
-                                    == CompressionTransform::Pack2BitMasked =>
-                            {
-                                CompressionProfileKind::ArchiveDna
-                            }
-                            _ => CompressionProfileKind::Custom,
-                        };
-                }
-                log::info!(
-                    "Auto-selected sequence transform {:?} after sampling {} records / {} bases (canonical={} ambiguous={} other={} masked_escapes={})",
-                    transform,
-                    sample.records,
-                    sample.total_bases,
-                    sample.canonical_bases,
-                    sample.ambiguous_bases,
-                    sample.other_bases,
-                    sample.masked_escape_bases,
-                );
-            }
-        }
-
-        if matches!(
-            self.compression_profile_kind,
-            CompressionProfileKind::Archive
-                | CompressionProfileKind::ArchiveDna
-        ) {
-            let chosen_ids = choose_smaller_store_codec(
-                &store_codec_samples.ids,
-                &self.compression_profile.data.ids,
-                &[CompressionType::XZ],
-                0.04,
-            );
-            if chosen_ids != self.compression_profile.data.ids {
-                log::info!(
-                    "Auto-selected ids codec {:?} level {} from sample {} bytes",
-                    chosen_ids.compression_type,
-                    chosen_ids.compression_level,
-                    store_codec_samples.ids.len(),
-                );
-                self.compression_profile.data.ids = chosen_ids;
-            }
-
-            let chosen_headers = choose_smaller_store_codec(
-                &store_codec_samples.headers,
-                &self.compression_profile.data.headers,
-                &[CompressionType::XZ],
-                0.04,
-            );
-            if chosen_headers != self.compression_profile.data.headers {
-                log::info!(
-                    "Auto-selected headers codec {:?} level {} from sample {} bytes",
-                    chosen_headers.compression_type,
-                    chosen_headers.compression_level,
-                    store_codec_samples.headers.len(),
-                );
-                self.compression_profile.data.headers = chosen_headers;
-            }
-
-            let chosen_masking = choose_smaller_store_codec(
-                &store_codec_samples.masking,
-                &self.compression_profile.data.masking,
-                &[CompressionType::XZ],
-                0.10,
-            );
-            if chosen_masking != self.compression_profile.data.masking {
-                log::info!(
-                    "Auto-selected masking codec {:?} level {} from sample {} bytes",
-                    chosen_masking.compression_type,
-                    chosen_masking.compression_level,
-                    store_codec_samples.masking.len(),
-                );
-                self.compression_profile.data.masking = chosen_masking;
-            }
-        }
-
-        // NOTE: multithread this part -- maybe, now with compression logic
-        // into a threadpool maybe not... Idea: split into queue's for
-        // headers, IDs, sequence, etc.... Thread that handles the
-        // heavy lifting of the incoming Seq structs
-        // NOTE: set compression handling in this section.
-        // And batch this part...
-
-        let compression_workers_thread = Arc::clone(&compression_workers);
-
-        let mut seqlocs = SeqLocsStoreBuilder::default();
-        seqlocs = seqlocs
-            .with_compression(self.compression_profile.seqlocs.clone())
-            .with_page_target_records(
-                self.compression_profile.seqloc_page_target_records,
-            )
-            .with_restart_interval(
-                self.compression_profile.seqloc_restart_interval,
-            );
-
-        // NOTE: lots of clones below...
-
-        let mut headers = StringBlockStoreBuilder::default()
-            .with_block_size(block_size as usize)
-            .without_record_index()
-            .with_compression(self.compression_profile.data.headers.clone())
-            .with_tree_compression(
-                self.compression_profile.index.headers.clone(),
-            )
-            .with_compression_worker(Arc::clone(&compression_workers_thread));
-
-        let mut ids = OrdinalIdStoreBuilder::default()
-            .with_compression(self.compression_profile.data.ids.clone())
-            .with_page_target_records(
-                self.compression_profile.ordinal_id_page_target_records,
-            )
-            .with_restart_interval(
-                self.compression_profile.ordinal_id_restart_interval,
-            );
-
-        let mut masking = MaskingStoreBuilder::default()
-            .with_compression_worker(Arc::clone(&compression_workers_thread))
-            .with_compression(self.compression_profile.data.masking.clone())
-            .with_tree_compression(
-                self.compression_profile.index.masking.clone(),
-            )
-            .with_block_size(block_size as usize);
-
-        let mut sequences = BytesBlockStoreBuilder::default()
-            .with_block_size(block_size as usize)
-            .with_compression(self.compression_profile.data.sequence.clone())
-            .with_compression_worker(Arc::clone(&compression_workers_thread));
-
-        log::info!("Block Size: {}", block_size);
-
-        let mut scores = BytesBlockStoreBuilder::default()
-            .with_block_size(block_size as usize)
-            .with_compression(self.compression_profile.data.quality.clone())
-            .with_tree_compression(
-                self.compression_profile.index.quality.clone(),
-            )
-            .with_compression_worker(Arc::clone(&compression_workers_thread));
-
-        if self.dict {
-            headers = headers
-                .with_dict()
-                .with_dict_samples(self.dict_samples)
-                .with_dict_size(self.dict_size);
-            masking = masking
-                .with_dict()
-                .with_dict_samples(self.dict_samples)
-                .with_dict_size(self.dict_size);
-            sequences = sequences
-                .with_dict()
-                .with_dict_samples(self.dict_samples)
-                .with_dict_size(self.dict_size);
-            scores = scores
-                .with_dict()
-                .with_dict_samples(self.dict_samples)
-                .with_dict_size(self.dict_size);
-        }
-
-        let mut pending_fixed_run: Option<PendingFixedLayoutRun> = None;
-        let mut fixed_layout_stats = FixedLayoutConversionStats::default();
-        let flush_pending_run =
-            |pending: &mut Option<PendingFixedLayoutRun>,
-             seqlocs: &mut SeqLocsStoreBuilder,
-             ids_to_locs: &mut IdIndexBuildInputWriter,
-             fixed_layout_stats: &mut FixedLayoutConversionStats| {
-                let Some(mut run) = pending.take() else {
-                    return;
-                };
-
-                if self.fixed_layout_min_run_len > 0
-                    && run.records.len() >= self.fixed_layout_min_run_len
-                {
-                    fixed_layout_stats.run_count =
-                        fixed_layout_stats.run_count.saturating_add(1);
-                    fixed_layout_stats.records_covered = fixed_layout_stats
-                        .records_covered
-                        .saturating_add(run.records.len());
-                    if fixed_layout_stats.run_count == 1 {
-                        fixed_layout_stats.table_bytes =
-                            FIXED_LAYOUT_HEADER_BYTES_U64;
-                    }
-                    fixed_layout_stats.table_bytes = fixed_layout_stats
-                        .table_bytes
-                        .saturating_add(FIXED_LAYOUT_ENTRY_BYTES_U64);
-                    fixed_layout_stats.ref_bytes =
-                        fixed_layout_stats.ref_bytes.saturating_add(
-                            u64::try_from(run.records.len()).unwrap()
-                                * FIXED_LAYOUT_REF_BYTES_U64,
-                        );
-                    for record_index in
-                        0..u32::try_from(run.records.len()).unwrap()
-                    {
-                        let seq_offset =
-                            run.sequence_base_offset.saturating_add(
-                                u64::from(record_index)
-                                    * u64::from(run.sequence_len),
-                            );
-                        let score_offset =
-                            run.scores_base_offset.saturating_add(
-                                u64::from(record_index)
-                                    * u64::from(run.scores_len),
-                            );
-                        fixed_layout_stats.avoided_loc_bytes =
-                            fixed_layout_stats
-                                .avoided_loc_bytes
-                                .saturating_add(
-                                    (count_loc_spans(
-                                        seq_offset,
-                                        run.sequence_len,
-                                        block_size,
-                                    ) + count_loc_spans(
-                                        score_offset,
-                                        run.scores_len,
-                                        block_size,
-                                    )) * LOC_BYTES_U64,
-                                );
-                    }
-
-                    let layout_id =
-                        seqlocs.add_fixed_layout(FixedRecordLayout {
-                            sequence_len: run.sequence_len,
-                            scores_len: run.scores_len,
-                            sequence_base_offset: run.sequence_base_offset,
-                            scores_base_offset: run.scores_base_offset,
-                            record_count: u32::try_from(run.records.len())
-                                .expect("Too many records in fixed layout run"),
-                        });
-
-                    for (record_index, mut record) in
-                        run.records.drain(..).enumerate()
-                    {
-                        record.seqloc.set_fixed_layout(
-                            layout_id,
-                            u32::try_from(record_index)
-                                .expect("fixed layout record index overflow"),
-                            run.sequence_base_offset,
-                            run.sequence_len,
-                            run.scores_base_offset,
-                            run.scores_len,
-                        );
-                        let loc = seqlocs.add_to_index(record.seqloc);
-                        ids_to_locs
-                            .push(record.seqid, loc)
-                            .expect("Unable to buffer id index pair");
-                    }
-                } else {
-                    for record in run.records.drain(..) {
-                        let loc = seqlocs.add_to_index(record.seqloc);
-                        ids_to_locs
-                            .push(record.seqid, loc)
-                            .expect("Unable to buffer id index pair");
-                    }
-                }
-            };
-
-        let mut process_record =
-            |seqid: &[u8],
-             seqheader: Option<&[u8]>,
-             seq: &[u8],
-             quals: Option<&[u8]>| {
-                let score_locs = if let Some(quals) = quals {
-                    let loc = scores.add_bytes(quals);
-                    loc.unwrap()
-                } else {
-                    vec![]
-                };
-
-                let masking_locs = masking.add_bytes(seq);
-
-                let loc = sequences.add_ascii_uppercase_bytes(seq);
-                let sequence_locs = loc.unwrap();
-
-                ids.add_bytes(seqid);
-
-                let headers_loc = if let Some(x) = seqheader {
-                    headers.add_bytes(x)
-                } else {
-                    vec![]
-                };
-
-                let mut seqloc = SeqLoc::new();
-                seqloc.add_locs(
-                    &[],
-                    &sequence_locs,
-                    &masking_locs,
-                    &score_locs,
-                    &headers_loc,
-                    &[],
-                    &[],
-                );
-                let sequence_len =
-                    u32::try_from(seq.len()).expect("sequence too long");
-                let scores_len = quals
-                    .map(|q| u32::try_from(q.len()).expect("score too long"))
-                    .unwrap_or(0);
-                let sequence_base_offset =
-                    logical_offset_from_locs(&sequence_locs, block_size);
-                let scores_base_offset =
-                    logical_offset_from_locs(&score_locs, block_size);
-
-                let record = PendingFixedLayoutRecord {
-                    seqid: seqid.to_vec(),
-                    seqloc,
-                };
-
-                match pending_fixed_run.as_mut() {
-                    Some(run)
-                        if run.sequence_len == sequence_len
-                            && run.scores_len == scores_len
-                            && run.sequence_base_offset
-                                + (u64::try_from(run.records.len())
-                                    .unwrap()
-                                    * u64::from(run.sequence_len))
-                                == sequence_base_offset
-                            && (run.scores_len == 0
-                                || run.scores_base_offset
-                                    + (u64::try_from(run.records.len())
-                                        .unwrap()
-                                        * u64::from(run.scores_len))
-                                    == scores_base_offset) =>
-                    {
-                        run.records.push(record);
-                    }
-                    Some(_) => {
-                        flush_pending_run(
-                            &mut pending_fixed_run,
-                            &mut seqlocs,
-                            &mut ids_to_locs,
-                            &mut fixed_layout_stats,
-                        );
-                        pending_fixed_run = Some(PendingFixedLayoutRun {
-                            sequence_len,
-                            scores_len,
-                            sequence_base_offset,
-                            scores_base_offset,
-                            records: vec![record],
-                        });
-                    }
-                    None => {
-                        pending_fixed_run = Some(PendingFixedLayoutRun {
-                            sequence_len,
-                            scores_len,
-                            sequence_base_offset,
-                            scores_base_offset,
-                            records: vec![record],
-                        });
-                    }
-                }
-            };
-
-        for record in buffered_records {
-            process_record(
-                &record.seqid,
-                record.header.as_deref(),
-                &record.sequence,
-                record.qualities.as_deref(),
-            );
-        }
-
-        while let Some(x) = reader.next() {
-            match x {
-                Ok(x) => {
-                    let seq = x.seq();
-                    let mut id = x.id().splitn(2, |x| *x == b' ');
-                    let seqid = id.next().unwrap();
-                    let seqheader = id.next();
-                    let quals = x.qual();
-                    process_record(seqid, seqheader, &seq, quals);
-                }
-                Err(x) => {
-                    log::error!("Error parsing sequence: {:?}", x);
-                }
-            }
-        }
-
-        flush_pending_run(
-            &mut pending_fixed_run,
-            &mut seqlocs,
-            &mut ids_to_locs,
-            &mut fixed_layout_stats,
-        );
-
-        log::info!("Finished reading sequences");
-        if fixed_layout_stats.run_count > 0 {
-            log::debug!(
-                "Fixed-layout SeqLoc compaction: runs={} covered_records={} table_bytes={} ref_bytes={} avoided_loc_bytes={} min_run={}",
-                fixed_layout_stats.run_count,
-                fixed_layout_stats.records_covered,
-                fixed_layout_stats.table_bytes,
-                fixed_layout_stats.ref_bytes,
-                fixed_layout_stats.avoided_loc_bytes,
-                self.fixed_layout_min_run_len,
-            );
-        } else {
-            log::debug!(
-                "Fixed-layout SeqLoc compaction: disabled_or_unused min_run={}",
-                self.fixed_layout_min_run_len
-            );
-        }
-
-        // let mut headers = headers.join().unwrap();
-        // let mut ids = ids.join().unwrap();
-        // let mut masking = masking.join().unwrap();
-        // let mut sequences = sequences.join().unwrap();
-        // let mut scores = scores.join().unwrap();
-
-        // Wait for all the workers to finish...
-        headers.finalize();
-        masking
-            .finalize()
-            .expect("Unable to finalize masking store");
-        sequences
-            .finalize()
-            .expect("Unable to finalize sequences store");
-        scores.finalize().expect("Unable to finalize scores store");
-
-        let backoff = Backoff::new();
-        while !compression_workers.is_empty() || !output_worker.is_empty() {
-            backoff.snooze();
-            if backoff.is_completed() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                log::debug!(
-                    "Compression Length: {} Output Worker Length: {}",
-                    compression_workers.len(),
-                    output_worker.len()
-                );
-                backoff.reset();
-            }
-        }
-
-        output_worker.shutdown();
-        drop(output_worker);
-
-        let formatter = make_format(DECIMAL);
-        let mut out_buffer = out_fh.lock().unwrap();
-
-        let start = out_buffer.stream_position().unwrap();
-
-        let mut headers = match headers.write_block_locations(&mut *out_buffer)
-        {
-            Ok(_) => Some(headers),
-            Err(x) => match x {
-                BlockStoreError::Empty => None,
-                _ => panic!("Error writing headers: {:?}", x),
-            },
-        };
-
-        let end = out_buffer.stream_position().unwrap();
-        log::info!("Headers block index size: {}", formatter(end - start));
-
-        let start = out_buffer.stream_position().unwrap();
-        let ids_location = if ids.count() > 0 {
-            Some(
-                NonZeroU64::new(
-                    ids.write_to_buffer(&mut *out_buffer)
-                        .expect("Error writing ordinal ids"),
-                )
-                .expect("ordinal id location must be non-zero"),
-            )
-        } else {
-            None
-        };
-        let end = out_buffer.stream_position().unwrap();
-        log::info!("IDs store size: {}", formatter(end - start));
-
-        let start = out_buffer.stream_position().unwrap();
-        let mut masking = match masking.write_block_locations(&mut *out_buffer)
-        {
-            Ok(_) => Some(masking),
-            Err(x) => match x {
-                BlockStoreError::Empty => None,
-                _ => panic!("Error writing masking: {:?}", x),
-            },
-        };
-        let end = out_buffer.stream_position().unwrap();
-        log::info!("Masking block index size: {}", formatter(end - start));
-
-        let start = out_buffer.stream_position().unwrap();
-        let mut sequences =
-            match sequences.write_block_locations(&mut *out_buffer) {
-                Ok(_) => Some(sequences),
-                Err(x) => match x {
-                    BlockStoreError::Empty => None,
-                    _ => panic!("Error writing sequences: {:?}", x),
-                },
-            };
-        let end = out_buffer.stream_position().unwrap();
-        log::info!("Sequences block index size: {}", formatter(end - start));
-
-        let start = out_buffer.stream_position().unwrap();
-        let mut scores = match scores.write_block_locations(&mut *out_buffer) {
-            Ok(_) => Some(scores),
-            Err(x) => match x {
-                BlockStoreError::Empty => None,
-                _ => panic!("Error writing scores: {:?}", x),
-            },
-        };
-        let end = out_buffer.stream_position().unwrap();
-        log::info!("Scores block index size: {}", formatter(end - start));
-
-        // Write the headers for each store...
-        if let Some(x) = headers.as_mut() {
-            headers_location =
-                NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header_with_profile_id(
-                headers_location.unwrap().get(),
-                &mut *out_buffer,
-                0,
-            );
-        } else {
-            headers_location = None;
-        }
-
-        if let Some(x) = masking.as_mut() {
-            masking_location =
-                NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header_with_profile_id(
-                masking_location.unwrap().get(),
-                &mut *out_buffer,
-                0,
-            );
-        } else {
-            masking_location = None;
-        }
-
-        if let Some(x) = sequences.as_mut() {
-            sequences_location =
-                NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header_with_profile_id(
-                sequences_location.unwrap().get(),
-                &mut *out_buffer,
-                Some(0),
-            );
-        } else {
-            sequences_location = None;
-        }
-
-        if let Some(x) = scores.as_mut() {
-            scores_location =
-                NonZeroU64::new(out_buffer.stream_position().unwrap());
-            x.write_header_with_profile_id(
-                scores_location.unwrap().get(),
-                &mut *out_buffer,
-                Some(0),
-            );
-        } else {
-            scores_location = None;
-        }
-
-        // let seqlocs = seqlocs.join().unwrap();
-
-        out_buffer.flush().expect("Unable to flush output buffer");
-
-        let ids_to_locs = ids_to_locs
-            .finish()
-            .expect("Unable to finalize id index spill state");
-
-        (
-            seqlocs,
-            headers_location,
-            ids_location,
-            masking_location,
-            sequences_location,
-            scores_location,
-            ids_to_locs,
+fn read_conversion_record(
+    reader: &mut dyn FastxReader,
+    identifiers: bool,
+) -> io::Result<Option<RecordGroupRecord>> {
+    let Some(record) = reader.next() else {
+        return Ok(None);
+    };
+    let record = record.map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unable to parse FASTA/Q record: {reason}"),
         )
-    }
+    })?;
+    let (id, header) = if identifiers {
+        let mut label = record.id().splitn(2, |byte| *byte == b' ');
+        (
+            label.next().unwrap_or_default().to_vec(),
+            label.next().map(<[u8]>::to_vec),
+        )
+    } else {
+        (Vec::new(), None)
+    };
+    Ok(Some(RecordGroupRecord {
+        id,
+        header,
+        sequence: record.seq().into_owned(),
+        qualities: record.qual().map(<[u8]>::to_vec),
+    }))
 }
 
 #[cfg(test)]
@@ -2846,6 +1977,37 @@ mod tests
     }
 
     #[test]
+    fn training_only_sampling_preserves_the_same_prefix()
+    {
+        let mut source = b">long\r\n".to_vec();
+        source.extend(
+            b"ACguN".iter().copied().cycle()
+                .take(AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES + 1),
+        );
+        source.extend_from_slice(b"\r\n>tail\r\nTGCA\r\n");
+        let converter = Converter::default();
+
+        let sample = |classify| {
+            let mut reader = parse_fastx_reader(Cursor::new(source.as_slice())).unwrap();
+            let (records, sample) = converter.sample_records(&mut *reader, classify).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, b"long");
+            assert_eq!(sample.total_bases, AUTO_SEQUENCE_TRANSFORM_SAMPLE_BASES + 1);
+            assert_eq!(
+                read_conversion_record(&mut *reader, true).unwrap().unwrap().id,
+                b"tail",
+            );
+            (records.into_iter().next().unwrap().sequence, sample)
+        };
+        let (classified_records, classified) = sample(true);
+        let (training_records, training) = sample(false);
+        assert_eq!(classified_records, training_records);
+        assert_eq!(classified.records, training.records);
+        assert!(classified.canonical_bases > 0);
+        assert_eq!(training.canonical_bases, 0);
+    }
+
+    #[test]
     fn test_auto_sequence_transform_prefers_masked_2bit_for_dna()
     {
         let mut sample = SequenceTransformSample::default();
@@ -2932,14 +2094,16 @@ mod tests
         let mut sample = SequenceTransformSample::default();
         sample.observe(b"MTEYKLVVVGAGGVGKSALTIQLIQ");
         assert_eq!(
-            choose_record_group_sequence_transform(&profile, sample),
+            configured_sequence_transform(&profile)
+                .unwrap_or_else(|| choose_auto_sequence_transform(sample)),
             CompressionTransform::Pack2BitMasked,
         );
 
         profile.record_groups.sequences.pre_compression_transform =
             CompressionTransform::Pack3Bit;
         assert_eq!(
-            choose_record_group_sequence_transform(&profile, sample),
+            configured_sequence_transform(&profile)
+                .unwrap_or_else(|| choose_auto_sequence_transform(sample)),
             CompressionTransform::Pack3Bit,
         );
     }
