@@ -185,6 +185,8 @@ struct SequenceTransformSample
     other_bases: usize,
     npos_incompatible_bases: usize,
     masked_escape_bases: usize,
+    dna_run_bases: usize,
+    dna_runs: usize,
     rna_masked_escape_bases: usize,
     thymine_bases: usize,
     uracil_bases: usize,
@@ -226,6 +228,14 @@ impl SequenceTransformSample
         self.rna_masked_escape_bases = self
             .rna_masked_escape_bases
             .saturating_add(sequence.len() - upper_rna);
+        if upper_dna < sequence.len()
+            && thymine >= uracil
+            && sequence.len() - canonical - ambiguous <= sequence.len() / 200
+        {
+            let (edited, runs) = sample_dna_edits(sequence);
+            self.dna_run_bases = self.dna_run_bases.saturating_add(edited);
+            self.dna_runs = self.dna_runs.saturating_add(runs);
+        }
         self.npos_incompatible_bases = self
             .npos_incompatible_bases
             .saturating_add(sequence.len() - upper_dna - count(b'N'));
@@ -265,6 +275,18 @@ fn choose_auto_sequence_transform(
 
     if other_ratio > 0.005 {
         return CompressionTransform::None;
+    }
+
+    // A run costs at least two varints. Prefer the interval layout only
+    // when there are enough edits and the average run spans at least
+    // eight bases.
+    if !rna_dominant
+        && masked_escape_ratio >= 0.01
+        && sample.dna_run_bases >= 64
+        && sample.dna_runs != 0
+        && sample.dna_runs <= sample.dna_run_bases / 8
+    {
+        return CompressionTransform::Pack2BitRuns;
     }
 
     if ambiguous_ratio > 0.0
@@ -2790,6 +2812,28 @@ mod tests
     }
 
     #[test]
+    fn auto_sequence_transform_distinguishes_runs_from_scattered_edits()
+    {
+        let mut runs = b"ACGT".repeat(128);
+        runs.extend_from_slice(&b"acgt".repeat(32));
+        runs.extend_from_slice(&[b'N'; 32]);
+        runs.push(b'R');
+        let mut sample = SequenceTransformSample::default();
+        sample.observe(&runs);
+        assert_eq!(
+            choose_auto_sequence_transform(sample),
+            CompressionTransform::Pack2BitRuns,
+        );
+
+        let mut scattered = SequenceTransformSample::default();
+        scattered.observe(&b"ACGTACGn".repeat(128));
+        assert_eq!(
+            choose_auto_sequence_transform(scattered),
+            CompressionTransform::Pack2BitMasked,
+        );
+    }
+
+    #[test]
     fn record_group_transform_honors_profile_overrides()
     {
         let mut profile = CompressionProfile::preset_default();
@@ -2831,6 +2875,46 @@ mod tests
             .get_sequence_bytes_by_ordinals(&[0])
             .expect("decode sequence");
         assert_eq!(decoded[0].as_deref(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn runs_selected_from_prefix_preserve_later_mixed_records()
+    {
+        let mut fasta = Vec::new();
+        let lowercase = b"acgt".repeat(32);
+        for ordinal in 0..AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS {
+            writeln!(fasta, ">dna{ordinal}").unwrap();
+            fasta.extend_from_slice(&lowercase);
+            fasta.push(b'\n');
+        }
+        let mixed = b"RyNuaUTc".repeat(20_000);
+        fasta.extend_from_slice(b">late\n");
+        fasta.extend_from_slice(&mixed);
+        fasta.push(b'\n');
+
+        let mut input = BufReader::new(Cursor::new(fasta));
+        let mut converter = Converter::default();
+        converter.with_threads(1).with_index();
+        let mut output = converter
+            .convert(&mut input, Box::new(Cursor::new(Vec::<u8>::new())));
+        output.rewind().unwrap();
+        let mut archive = SfastaParser::open_from_buffer(output).unwrap();
+        let slices = archive
+            .get_sequence_slices_by_ids(&[SequenceSliceRequest {
+                id: "late",
+                start: 65_530,
+                end: 65_550,
+            }])
+            .unwrap();
+        assert_eq!(slices[0].as_deref(), Some(&mixed[65_530..65_550]));
+        let records = archive
+            .get_sequence_bytes_by_ordinals(&[
+                0,
+                AUTO_SEQUENCE_TRANSFORM_SAMPLE_RECORDS as u32,
+            ])
+            .unwrap();
+        assert_eq!(records[0].as_deref(), Some(lowercase.as_slice()));
+        assert_eq!(records[1].as_deref(), Some(mixed.as_slice()));
     }
 
     fn encode_record_group_section(

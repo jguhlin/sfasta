@@ -72,6 +72,35 @@ Each stream block is stored as:
 - compressed length (`u32`, little-endian)
 - compressed bytes
 
+## Two-bit DNA with edit runs
+
+The sequence compression config identifies `pack2_bit_runs` with transform code
+`6`. The writer can select it for DNA with long stretches of lowercase bases
+or repeated ambiguity symbols. Each sequence chunk can be decoded independently.
+Readers that recognize codes 0–5 reject archives using code 6.
+
+After decompressing the outer codec, read two little-endian `u32` fields,
+the decoded length in bytes and the run count. If the count is `0xffffffff`,
+the rest of the frame contains exactly `decoded_length` bytes of verbatim
+sequence. For any other count, the payload has two parts.
+
+1. `ceil(decoded_length / 4)` bytes of packed DNA. Each byte contains four
+   bases, most significant pair first, with A=0, C=1, G=2 and T=3. The
+   writer pads the last byte with zero bits.
+2. The declared number of nonoverlapping runs, in sequence order. Each run
+   starts with two unsigned LEB128 values, a gap and a tag. The gap counts
+   bases from the previous run's exclusive end. The first gap starts at
+   position zero. The run length is `1 + (tag >> 1)`. An even tag lowercases the packed
+   bases in the interval. An odd tag is followed by one literal byte that
+   fills the interval.
+
+Runs must fit within the decoded sequence. The run list ends exactly at
+the frame boundary. A slice decoder can expand just the requested
+packed bases and apply intersecting runs while validating the whole run list.
+The writer uses a verbatim frame when encoding runs would cost as much as
+the input sequence. Both representations fit within `decoded_length + 8`
+bytes before outer compression.
+
 ## ID Index
 `directory.index_loc` points at a serialized on-disk B+ tree built by
 `BPlusTreeBuilder`.

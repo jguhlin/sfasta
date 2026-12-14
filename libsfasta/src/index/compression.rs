@@ -23,6 +23,11 @@ use lz4_flex::block::{
 
 use liblzma::read::{XzDecoder, XzEncoder};
 
+mod dna_runs;
+
+pub(crate) use dna_runs::sample_dna_edits;
+use dna_runs::{pack_2bit_runs, unpack_2bit_runs_range};
+
 pub const MAX_DECOMPRESS_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
 use std::cell::RefCell;
@@ -198,6 +203,9 @@ pub enum CompressionTransform
     Pack2BitNpos,
     /// Pack A/C/G/T/N/U into 3 bits.
     Pack3Bit,
+    /// Two-bit DNA with intervals for lowercase bases and repeated
+    /// literals.
+    Pack2BitRuns,
 }
 
 impl CompressionTransform
@@ -211,8 +219,16 @@ impl CompressionTransform
     ) -> usize
     {
         match self {
-            Self::Pack2BitMasked | Self::Pack2BitMaskedRna => {
-                // Length, packed bases, and escape count precede the escapes.
+            // Raw frames have no edit intervals to scan.
+            Self::Pack2BitRuns
+                if transformed_len == decoded_len.saturating_add(8) =>
+            {
+                0
+            }
+            Self::Pack2BitMasked
+            | Self::Pack2BitMaskedRna
+            | Self::Pack2BitRuns => {
+                // Exclude the packed bases and the two u32 fields.
                 transformed_len.saturating_sub(8 + decoded_len.div_ceil(4))
             }
             _ => 0,
@@ -229,6 +245,7 @@ impl CompressionTransform
             CompressionTransform::Pack2BitMasked => 3,
             CompressionTransform::Pack2BitNpos => 4,
             CompressionTransform::Pack2BitMaskedRna => 5,
+            CompressionTransform::Pack2BitRuns => 6,
         }
     }
 
@@ -242,6 +259,7 @@ impl CompressionTransform
             3 => Self::Pack2BitMasked,
             4 => Self::Pack2BitNpos,
             5 => Self::Pack2BitMaskedRna,
+            6 => Self::Pack2BitRuns,
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -259,6 +277,7 @@ impl CompressionTransform
         match self {
             Self::None => Ok(Cow::Borrowed(input)),
             Self::Pack2Bit => pack_nucleotides_2bit(input).map(Cow::Owned),
+            Self::Pack2BitRuns => pack_2bit_runs(input).map(Cow::Owned),
             Self::Pack2BitMasked => {
                 pack_nucleotides_2bit_masked(input).map(Cow::Owned)
             }
@@ -277,6 +296,12 @@ impl CompressionTransform
         match self {
             Self::None => Ok(input.to_vec()),
             Self::Pack2Bit => unpack_nucleotides_2bit(input),
+            Self::Pack2BitRuns => {
+                let len = read_transform_decoded_len(input, "2-bit runs")?;
+                let mut output = Vec::new();
+                unpack_2bit_runs_range(input, len, 0, len, &mut output)?;
+                Ok(output)
+            }
             Self::Pack2BitMasked => unpack_nucleotides_2bit_masked(input),
             Self::Pack2BitMaskedRna => {
                 unpack_nucleotides_2bit_masked_rna(input)
@@ -2524,6 +2549,9 @@ impl CompressionConfig
                     escapes.checked_add(expected_decoded_len.div_ceil(4))
                 })
                 .and_then(|len| len.checked_add(8)),
+            CompressionTransform::Pack2BitRuns => {
+                expected_decoded_len.checked_add(8)
+            }
             CompressionTransform::Pack2BitNpos => expected_decoded_len
                 .checked_add(expected_decoded_len.div_ceil(4))
                 .and_then(|len| len.checked_add(8)),
@@ -2704,6 +2732,13 @@ impl CompressionConfig
                     output,
                 )
             }
+            CompressionTransform::Pack2BitRuns => unpack_2bit_runs_range(
+                transformed,
+                expected_decoded_len,
+                decoded_start,
+                decoded_len,
+                output,
+            ),
             CompressionTransform::Pack2BitNpos => {
                 unpack_nucleotides_2bit_npos_range_into(
                     transformed,
@@ -3352,6 +3387,7 @@ mod tests
             CompressionTransform::Pack2BitMaskedRna,
             CompressionTransform::Pack2BitNpos,
             CompressionTransform::Pack3Bit,
+            CompressionTransform::Pack2BitRuns,
         ];
 
         for transform in transforms {
