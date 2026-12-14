@@ -5,11 +5,12 @@ Sfasta is an indexed replacement for FASTA/Q with three main goals:
 - strong compression with the index included in the file
 - a clean programmatic API for batch retrieval and ML-style random window access
 
-The current format is SFASTA v1:
+The current pre-release format is SFASTA v1:
 
 - fixed file magic + version header
-- immutable on-disk layout
-- hard-fail on unsupported older experimental layouts
+- versioned experimental on-disk layout
+- hard-fail on unsupported older experimental layouts rather than carrying
+  migration code before the first stable release
 
 The default codec is ZSTD. Archive-oriented presets, DNA-specific transforms,
 and alternative codecs such as XZ and OpenZL are also supported.
@@ -51,48 +52,40 @@ sfa convert --archive reads.fastq   # zstd + large blocks
 sfa convert --archive-dna ref.fna   # masked 2-bit DNA transform + zstd
 sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
-`--default-dna` keeps the default geometry and zstd levels but applies `pack2_bit_masked` to sequence blocks. It is intended for DNA references where random access still matters.
-`--fast` is optimized for faster conversion/read throughput with smaller default blocks.
-`--small` and `--smallest` remain older size-focused presets.
-`--archive` is a size-first preset using high-level ZSTD with large blocks and a wider on-disk ID index.
-`--archive-dna` uses the same archive geometry but applies `pack2_bit_masked` to sequence blocks before compression; it is intended for DNA references with occasional ambiguous bases.
-`--archive-xz` is the same geometry but uses XZ (max level) for users who prefer XZ-style ratio over speed.
-`--archive` now auto-selects the DNA transform for clearly DNA-like inputs and can also switch selected archive-family metadata stores (currently `ids` and `masking`) to a smaller codec when the sampled payload shows a clear win. `--archive-xz` stays explicit and is not auto-mutated.
-The general `default` preset now does the same DNA/RNA detection and promotes to `default-dna` for clearly nucleotide-like input. `--default-dna` remains available as the explicit version of that preset.
+`--default-dna` applies lossless masked 2-bit packing before Zstd and is
+intended for DNA references where random access still matters. The default
+profile also samples the input and automatically chooses masked 2-bit DNA or
+RNA packing when the alphabet supports it; case, ambiguity symbols, and T/U
+are restored exactly. Protein-like and densely escaped inputs remain
+untransformed. `--fast` and `--fastest` favor conversion/read speed,
+`--small` and `--smallest` favor size, and the archive family uses larger
+whole-group payloads for maximum ratio.
 
-Preset geometry summary:
+Current record-group policy summary:
 
-| Preset | Paged metadata geometry | `id_index` geometry |
-| --- | --- | --- |
-| `fast` | `random` (`128 / 8`) | `256 / 256 / 8` |
-| `fastest` | `random` (`128 / 8`) | `256 / 256 / 8` |
-| `default` | `balanced` (`256 / 16`) | `256 / 256 / 16` |
-| `default-dna` | `balanced` (`256 / 16`) | `256 / 256 / 16` |
-| `small` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
-| `smallest` | `archive` (`1024 / 64`) | `1024 / 1024 / 32` |
-| `archive` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
-| `archive-dna` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
-| `archive-xz` | `archive` (`1024 / 64`) | `4096 / 4096 / 64` |
+| Preset | Sequence codec | Group target | Access policy |
+| --- | --- | ---: | --- |
+| `default` | Zstd 3 | 512 KiB | balanced 64 KiB chunks |
+| `default-dna` | Zstd 3 + masked 2-bit | 512 KiB | balanced 64 KiB chunks |
+| `fast` | Zstd 1 | 128 KiB | finer random access |
+| `fastest` | Zstd -3 | 256 KiB | conversion speed first |
+| `small` | Zstd 9 | 1 MiB | compression first |
+| `smallest` | XZ 9 | 2 MiB | size first |
+| `archive` | Zstd 22 | 4 MiB | whole-group compression |
+| `archive-dna` | Zstd 22 + masked 2-bit | 4 MiB | whole-group compression |
+| `archive-xz` | XZ 9 | 4 MiB | whole-group compression |
+
+The independent `--rg-compact`, `--rg-balanced`, `--rg-random`,
+`--rg-adaptive`, and `--rg-fast-random` flags change only
+record-group/chunk geometry. They preserve the selected base profile's codecs
+and transforms. `--rg-random` uses strict 32 KiB chunks. `--rg-adaptive` uses
+48 KiB chunks within records longer than 64 KiB, while adjacent short records
+share 64 KiB chunks to recover compression with bounded random-read
+amplification.
 
 You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
 ```
 sfa convert -p myprofile.yml reads.fastq
-```
-
-Advanced tuning: custom profiles can also tune the on-disk ID index:
-
-- `id_index.order`
-- `id_index.branch_factor`
-- `id_index.front_coded_restart`
-
-The same advanced controls are available directly on the CLI:
-
-```bash
-sfa convert \
-  --id-index-order 256 \
-  --id-index-branch-factor 256 \
-  --id-index-front-coded-restart 16 \
-  reads.fastq
 ```
 
 You can use other compression schemes. The software automatically detects which is used and decompresses accordingly.
@@ -106,63 +99,38 @@ sfa convert --openzl MyFile.fasta
 sfa view MyFile.sfasta 
 ```
 
-You can also change the block size. Smaller blocks will speed up random access, while larger blocks will increase compression ratios. 512 (512kb, 524288 bytes) is default.
+You can also change the record-group target. Smaller groups generally improve
+dispersed random access; larger groups generally improve compression. The
+value is in KiB.
 
 ```bash
-# This will create 8Mb blocks
-sfa convert --block-size 8192 MyFile.fasta
+# This selects an 8 MiB group target
+sfa convert --blocksize 8192 MyFile.fasta
 ```
 
-For uniform-read FASTQ data, conversion can compact repeated fixed-length
-sequence/quality locator runs:
+For ML corpora whose sample order is tracked separately, IDs and header
+suffixes can be omitted while retaining ordinal, length, batch, and window
+access:
 
 ```bash
-# default threshold is 32 consecutive same-length records
-sfa convert --fixed-layout-min-run 32 reads.fastq
-
-# disable fixed-layout SeqLoc compaction entirely
-sfa convert --fixed-layout-min-run 0 reads.fastq
+sfa convert --sequence-only training.fasta
 ```
 
 Inspect space usage after conversion:
 
 ```bash
 sfa stats reads.sfasta
+sfa stats --exact reads.sfasta
 RUST_LOG=debug sfa convert reads.fastq
 ```
 
-`sfa stats` now reports fixed-layout coverage in the `seqlocs` section,
-including the number of fixed layouts, records covered, stored fixed refs,
-and explicit `Loc` bytes avoided.
-
-Paged `seqlocs` and ordinal-ID stores support named geometry modes:
-
-```bash
-# balanced is the default
-sfa convert --page-geometry balanced reads.fastq
-
-# smaller pages and denser restart points for random lookup
-sfa convert --page-geometry random reads.fastq
-
-# larger pages and sparser restart points for smaller metadata
-sfa convert --page-geometry archive reads.fastq
-```
-
-Explicit numeric overrides take precedence over the named mode:
-
-```bash
-sfa convert \
-  --page-geometry archive \
-  --seqlocs-page-target-records 512 \
-  --seqlocs-restart-interval 32 \
-  --ordinal-id-page-target-records 512 \
-  --ordinal-id-restart-interval 32 \
-  reads.fastq
-```
-
-For most users, the built-in presets are the intended interface. The raw
-geometry and `id_index` flags are for benchmarking, custom profiles, and
-programmatic tuning.
+Current files persist a 192-byte checksummed accounting summary, so ordinary
+`sfa stats` reports record-group space usage at near-open cost, without seeking
+into every group payload. `sfa stats --exact` rescans all lane directories and
+requires them to match the persisted summary. Older files without the summary
+transparently use the exact scan. Both modes report headers, dictionaries,
+IDs, metadata, sequence/quality chunk tables and payloads, the group directory,
+the ID hash index, and the optional ordinal-length index.
 
 View a file:
 ```bash
@@ -171,6 +139,11 @@ sfa view --no-wrap MyFile.sfasta
 sfa view --fastq reads.sfasta
 sfa view --fastq --threads 8 reads.sfasta
 ```
+
+For record-group files, FASTA output decodes and writes one sequence frame at
+a time. Line wrapping continues correctly across frame boundaries, and a
+chromosome-sized record is never assembled in memory; peak export memory is
+bounded by group metadata, one compressed/decoded frame, and the output buffer.
 
 Query a file by sequence ID:
 ```bash
@@ -187,11 +160,25 @@ cat ids.txt | sfa faidx MyFile.sfasta --stdin
 `sfa faidx` consumes `--ids-file` and `--stdin` in batches so very large
 query sets do not get fully buffered in memory before execution.
 
-For large random-sampling batches, enable multiple threads and async index reads:
+For large random batches, enable multiple threads:
 ```bash
-sfa faidx MyFile.sfasta --ids-file ids.txt --threads 16 --async
+sfa faidx MyFile.sfasta --ids-file ids.txt --threads 16
 ```
-For benchmarking, we now focus on thread counts **8, 16, 24** (lower counts provide less signal for this workload).
+Current record-group files also support explicit random-read backends:
+
+```bash
+sfa faidx MyFile.sfasta --ids-file ids.txt --threads 16 --io-backend pread
+sfa faidx MyFile.sfasta Chr1 --io-backend mmap-random
+```
+
+`--io-backend auto` is the default. It uses a persistent positional-read
+session for parallel, streamed, or large batches and keeps buffered I/O for a
+tiny one-shot query. `buffered`, `pread`, `mmap`, and `mmap-random` can be
+selected explicitly. Repeated IDs in a batch are resolved and decoded once,
+then scattered back to their original positions.
+
+`--async` is retained only for the legacy paged-index layout. Current
+record-group archives already group and parallelize random reads directly.
 
 For help:
 ```bash
@@ -261,17 +248,83 @@ is not the primary deployment target yet.
 # Details
 
 ## Compression Types Supported
-| Type | Status | Notes |
-|:-----|:------:|:-----:|
-| ZSTD | Default | Optimized |
-| Brotli | Implemented | Could be more optimized |
-| LZ4 | Implemented | Rust implementation does not support levels |
-| XZ | Implemented | Slow, high compression |
-| Snappy | Implemented | Not recommended |
-| GZIP | Implemented | Not recommended |
-| BZIP2 | Implemented | Not recommended |
-| OpenZL | Enabled by default | Available for conversion/comparison codecs |
-| NONE | | No compression, supported |
+| Type | Random-access role | Notes |
+|:-----|:-------------------|:------|
+| ZSTD | Recommended default | Best general size/latency balance; dictionaries supported |
+| LZ4 | Lowest-latency preset | Reuses decode buffers; no meaningful level setting |
+| NONE | Specialized ML/DNA | Useful with a packed-DNA transform when size is secondary |
+| Brotli / XZ | Archive | Chunk-compatible, but each frame has high startup cost |
+| Snappy / GZIP / BZIP2 | Compatible | Supported, but generally weaker than ZSTD/LZ4 here |
+| OpenZL | Experimental | Feature-gated typed-compression backend |
+| RLE | Typed/run-heavy lanes | Poor choice for ordinary sequence text |
+| DeltaU32 | `u32` lanes only | Must not be selected globally or for byte-sequence lanes |
+
+Every record-group sequence frame is independently compressed, so all byte
+codecs support chunk-level random access. Codec backends still decode a whole
+intersecting frame; frame/chunk geometry is therefore the minimum random-read
+unit. For ML windows, use strict 32 KiB ZSTD random geometry for minimum read
+amplification, adaptive 48/64 KiB geometry for a stronger space/latency
+compromise, or the LZ4 fast-random preset for latency.
+
+Ordinal window reads use a sequence-only directory path: they do not read or
+decode IDs, headers, qualities, the ID hash index, or full record metadata.
+Fixed-length groups also need no per-record sequence metadata. Packed-DNA
+frames materialize only the requested final bases and retain the most recent
+transformed frame for same-chunk reuse; uncompressed, untransformed chunks can
+read the requested byte range directly.
+
+Large variable-length archives additionally carry a compact, page-addressed
+ordinal-length index. Point/batch length queries and seeded random-window
+sampling use it without reading record groups, IDs, headers, qualities, or
+sequence payloads. Shuffled length batches are served in physical page order
+and scattered back to caller order. The most recent eligible-length rank plan
+is retained, so repeated ML batches using the same minimum length do not rescan
+the length payload. Archives with at most 65,536 records and archives whose
+groups are all fixed-length omit this index automatically, so tiny files,
+single chromosomes, and ordinary fixed-length read sets pay no space cost.
+
+Fixed-width batches account for the exact union of already-hot and newly
+touched frames. Batches that exceed the persistent cache budget use a transient
+one-frame epoch, so nearby windows within one frame are decoded once while the
+previous hot cache is restored afterward (including error paths). Raw
+uncompressed ranges bypass this planning because they can read directly into
+their output rows.
+
+Rust callers can use `SfastaParser::open_mmap` for a persistent read-only map
+with the operating system's normal access policy,
+`SfastaParser::open_mmap_random` to request `MADV_RANDOM` for sparse access on
+Unix, or `SfastaParser::open_pread` for persistent positional reads; ordinary
+`open` remains buffered. `SfastaReadSession` adds reusable parallel batches
+whose workers share one already-open file identity and immutable record-group
+metadata while keeping decode caches local. Python exposes the same choices as
+`Sfasta(path, io_backend="buffered"|"mmap"|"mmap_random"|"pread")`. Use
+`mmap_random` when bounding page-cache overfetch and resident memory matters for
+sparse access to an immutable local file. The reduced read-ahead can cost
+throughput, so benchmark normal `mmap` and `pread` for cold random sequence
+windows; normal `mmap` also remains appropriate for linear, mixed, or
+already-warm access. Both mmap openers transparently fall back to positional
+reads if mapping, or the requested advice, is unavailable; on non-Unix
+platforms, `mmap_random` retains the normal mapping policy. Atomic pathname
+replacement is safe for an already-open mapping or positional session: it
+continues reading the original file identity. In-place mutation or truncation
+is not safe; truncating an active mapping can terminate a Unix process with
+`SIGBUS`. Prefer `pread` where in-place changes cannot be ruled out. Ordinary
+POSIX random/sequential file advice is also best-effort: a filesystem that does
+not implement the hint continues through the same correct I/O path.
+
+Model-facing fixed-window APIs can return canonical DNA5 bytes directly, with
+optional per-row reverse complements, or semantic packed DNA with four A/C/G/T
+bases per byte plus a separate ambiguity bitmap. Both input-order and
+physical-order variants keep row validity explicit, avoid loading sequence IDs,
+and work independently of the underlying byte codec.
+
+The optional `pack2_bit_masked`, `pack2_bit_masked_rna`, `pack2_bit_npos`, and
+`pack3_bit` transforms run before the byte codec. Both masked 2-bit variants
+preserve ambiguity bytes, mixed `T/U`, and lowercase soft-masking exactly; the
+RNA variant packs uppercase `U` directly instead of storing it as an escape.
+Automatic nucleotide detection selects the RNA variant for U-dominant input.
+Plain 2-bit and N-position 2-bit reject alphabets they cannot represent
+losslessly.
 
 Compression can be set per store through YAML profiles. IDs are interpreted
 from FASTA/Q records as the first token before the first space, for example:
