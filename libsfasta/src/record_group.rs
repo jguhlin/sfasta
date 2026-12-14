@@ -2416,14 +2416,24 @@ impl RecordGroupStore
 
     pub fn group_ordinal_ranges(&self) -> Vec<(usize, usize)>
     {
-        self.groups
-            .iter()
-            .map(|group| {
-                let start = group.first_ordinal as usize;
-                let end = start.saturating_add(group.record_count as usize);
-                (start, end)
-            })
+        self.group_ranges_with_sequence_bytes()
+            .map(|(range, _)| (range.start, range.end))
             .collect()
+    }
+
+    /// Group boundaries and uncompressed sequence sizes in archive
+    /// order.
+    pub fn group_ranges_with_sequence_bytes(
+        &self,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, u32)> + '_
+    {
+        self.groups.iter().map(|group| {
+            let start = group.first_ordinal as usize;
+            (
+                start..start.saturating_add(group.record_count as usize),
+                group.sequences_len,
+            )
+        })
     }
 
     pub fn hash_entry_count(&self) -> usize
@@ -2771,26 +2781,8 @@ impl RecordGroupStore
                     )
                 })?;
             input.seek(SeekFrom::Start(byte_offset))?;
-            let mut entries = Vec::with_capacity(bucket.count as usize);
-            for _ in 0..bucket.count {
-                let entry = match self.hash_fingerprint_policy {
-                    HashFingerprintPolicy::LegacyFp32 => HashEntry {
-                        fingerprint: read_u32(input)?,
-                        ordinal: read_u32(input)?,
-                    },
-                    HashFingerprintPolicy::Fp16 => HashEntry {
-                        fingerprint: u32::from(read_u16(input)?),
-                        ordinal: read_u32(input)?,
-                    },
-                };
-                if u64::from(entry.ordinal) >= self.record_count {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "record-group hash entry ordinal is out of range",
-                    ));
-                }
-                entries.push(entry);
-            }
+            let entries =
+                self.read_hash_entries(input, bucket.count as usize)?;
             self.bucket_entries.insert(bucket_idx, entries);
         }
 
@@ -2810,6 +2802,18 @@ impl RecordGroupStore
         }
         self.load_hash_buckets(input)?;
         input.seek(SeekFrom::Start(self.hash_entries_offset))?;
+        let entries = self.read_hash_entries(input, self.hash_entry_count)?;
+        self.bucket_entries.clear();
+        self.full_hash_entries = Some(entries);
+        Ok(())
+    }
+
+    fn read_hash_entries<R: Read>(
+        &self,
+        input: &mut R,
+        count: usize,
+    ) -> io::Result<Vec<HashEntry>>
+    {
         let row_bytes =
             usize::try_from(self.hash_entry_row_bytes).map_err(|_| {
                 io::Error::new(
@@ -2817,48 +2821,44 @@ impl RecordGroupStore
                     "record-group hash row size exceeds platform limits",
                 )
             })?;
-        let encoded_len = self
-            .hash_entry_count
-            .checked_mul(row_bytes)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash entry table length overflow",
-                )
-            })?;
-        let mut encoded = vec![0u8; encoded_len];
-        input.read_exact(&mut encoded)?;
-        let mut entries = Vec::with_capacity(self.hash_entry_count);
-        for bytes in encoded.chunks_exact(row_bytes) {
-            let entry = match self.hash_fingerprint_policy {
-                HashFingerprintPolicy::LegacyFp32 => HashEntry {
-                    fingerprint: u32::from_le_bytes(
-                        bytes[..4].try_into().unwrap(),
-                    ),
-                    ordinal: u32::from_le_bytes(
-                        bytes[4..8].try_into().unwrap(),
-                    ),
-                },
-                HashFingerprintPolicy::Fp16 => HashEntry {
-                    fingerprint: u32::from(u16::from_le_bytes(
-                        bytes[..2].try_into().unwrap(),
-                    )),
-                    ordinal: u32::from_le_bytes(
-                        bytes[2..6].try_into().unwrap(),
-                    ),
-                },
-            };
-            if u64::from(entry.ordinal) >= self.record_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash entry ordinal is out of range",
-                ));
+        // A sparse bucket and a full table share the same row format. Read
+        // whole rows in blocks so temporary storage is independent of table
+        // size.
+        let mut encoded = [0u8; 3072];
+        let mut entries = Vec::with_capacity(count);
+        while entries.len() < count {
+            let rows = (count - entries.len()).min(encoded.len() / row_bytes);
+            let block = &mut encoded[..rows * row_bytes];
+            input.read_exact(block)?;
+            for bytes in block.chunks_exact(row_bytes) {
+                let entry = match self.hash_fingerprint_policy {
+                    HashFingerprintPolicy::LegacyFp32 => HashEntry {
+                        fingerprint: u32::from_le_bytes(
+                            bytes[..4].try_into().unwrap(),
+                        ),
+                        ordinal: u32::from_le_bytes(
+                            bytes[4..8].try_into().unwrap(),
+                        ),
+                    },
+                    HashFingerprintPolicy::Fp16 => HashEntry {
+                        fingerprint: u32::from(u16::from_le_bytes(
+                            bytes[..2].try_into().unwrap(),
+                        )),
+                        ordinal: u32::from_le_bytes(
+                            bytes[2..6].try_into().unwrap(),
+                        ),
+                    },
+                };
+                if u64::from(entry.ordinal) >= self.record_count {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "record-group hash entry ordinal is out of range",
+                    ));
+                }
+                entries.push(entry);
             }
-            entries.push(entry);
         }
-        self.bucket_entries.clear();
-        self.full_hash_entries = Some(entries);
-        Ok(())
+        Ok(entries)
     }
 
     pub fn lookup_query_hits_by_group<R>(
@@ -4213,30 +4213,12 @@ impl RecordGroupStore
             );
             for local in local_start..local_end {
                 let record = group.records[local];
-                append_stream_byte(writer, &mut out, b'>')?;
-                append_stream_bytes(
-                    writer,
-                    &mut out,
-                    slice(&group.ids, record.id_start, record.id_len),
-                )?;
-                if record.header_len > 0 {
-                    append_stream_byte(writer, &mut out, b' ')?;
-                    append_stream_bytes(
-                        writer,
-                        &mut out,
-                        slice(
-                            &group.headers,
-                            record.header_start,
-                            record.header_len,
-                        ),
-                    )?;
-                }
-                append_stream_byte(writer, &mut out, b'\n')?;
+                append_fasta_header(writer, &mut out, group, record)?;
                 sequences.write_range(
                     writer,
                     &mut out,
-                    record.sequence_start,
-                    record.sequence_len,
+                    record,
+                    0..record.sequence_len,
                     line_length,
                 )?;
             }
@@ -4245,6 +4227,48 @@ impl RecordGroupStore
             writer.write_all(&out)?;
         }
         Ok(())
+    }
+
+    /// Write a fragment of the formatted FASTA record. Coordinates
+    /// are zero-based, end-exclusive sequence positions. Adjacent
+    /// fragments concatenate to the same bytes as a whole-record
+    /// export, including the header, wrapping and final newline.
+    pub fn write_fasta_record_fragment<R: Read + Seek, W: Write>(
+        &mut self,
+        input: &mut R,
+        writer: &mut W,
+        ordinal: u32,
+        bases: std::ops::Range<u32>,
+        line_length: usize,
+    ) -> io::Result<()>
+    {
+        if line_length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FASTA line length must be greater than zero",
+            ));
+        }
+        let group_idx = self.group_index_for_ordinal(ordinal)?;
+        let local = (ordinal - self.groups[group_idx].first_ordinal) as usize;
+        let codec = self.codecs.sequences.clone();
+        let group = self.load_group_core(input, group_idx)?;
+        let record = group.records[local];
+        if bases.start > bases.end || bases.end > record.sequence_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FASTA fragment exceeds its record",
+            ));
+        }
+        if bases.is_empty() && record.sequence_len != 0 {
+            return Ok(());
+        }
+        let mut out = Vec::with_capacity(STREAM_OUTPUT_BUFFER_BYTES);
+        if bases.start == 0 {
+            append_fasta_header(writer, &mut out, group, record)?;
+        }
+        StreamingSequenceChunks::new(input, &codec, &group.sequence_chunks)
+            .write_range(writer, &mut out, record, bases, line_length)?;
+        flush_stream_output(writer, &mut out)
     }
 
     pub fn write_fastq_range<R, W>(
@@ -6163,43 +6187,66 @@ fn read_chunk_table<R>(
 where
     R: Read + Seek,
 {
-    let mut lengths = Vec::with_capacity(count);
-    for _ in 0..count {
-        lengths.push((read_u32(input)?, read_u32(input)?));
-    }
+    let table_bytes = (count as u64).checked_mul(8).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record-group chunk table size overflow",
+        )
+    })?;
+    let mut payload_offset = input
+        .stream_position()?
+        .checked_add(table_bytes)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record-group chunk payload offset overflow",
+            )
+        })?;
     let mut uncompressed_start = 0u64;
-    let mut payload_offset = input.stream_position()?;
     let mut chunks = Vec::with_capacity(count);
-    for (uncompressed_len, compressed_len) in lengths {
-        chunks.push(ChunkMeta {
-            uncompressed_start: u32::try_from(uncompressed_start).map_err(
-                |_| {
+    // Buffer the length pairs together, including when the caller is a
+    // positional reader. The first payload starts directly after the
+    // table.
+    let mut rows = [[0u8; 8]; 256];
+    while chunks.len() < count {
+        let n = (count - chunks.len()).min(rows.len());
+        let block = &mut rows[..n];
+        input.read_exact(block.as_flattened_mut())?;
+        for row in block {
+            let uncompressed_len =
+                u32::from_le_bytes(row[..4].try_into().unwrap());
+            let compressed_len =
+                u32::from_le_bytes(row[4..].try_into().unwrap());
+            chunks.push(ChunkMeta {
+                uncompressed_start: u32::try_from(uncompressed_start).map_err(
+                    |_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "record-group chunk coordinate exceeds u32",
+                        )
+                    },
+                )?,
+                uncompressed_len,
+                payload_offset,
+                compressed_len,
+            });
+            uncompressed_start = uncompressed_start
+                .checked_add(u64::from(uncompressed_len))
+                .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "record-group chunk coordinate exceeds u32",
+                        "record-group chunk coordinate overflow",
                     )
-                },
-            )?,
-            uncompressed_len,
-            payload_offset,
-            compressed_len,
-        });
-        uncompressed_start = uncompressed_start
-            .checked_add(u64::from(uncompressed_len))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group chunk coordinate overflow",
-                )
-            })?;
-        payload_offset = payload_offset
-            .checked_add(u64::from(compressed_len))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group chunk payload offset overflow",
-                )
-            })?;
+                })?;
+            payload_offset = payload_offset
+                .checked_add(u64::from(compressed_len))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "record-group chunk payload offset overflow",
+                    )
+                })?;
+        }
     }
     Ok(chunks)
 }
@@ -6841,32 +6888,22 @@ where
         Ok(&self.decoded)
     }
 
-    fn write_range<W>(
+    fn write_range<W: Write>(
         &mut self,
         writer: &mut W,
         output: &mut Vec<u8>,
-        start: u32,
-        len: u32,
+        record: RecordMeta,
+        bases: std::ops::Range<u32>,
         line_length: usize,
     ) -> io::Result<()>
-    where
-        W: Write,
     {
-        if line_length == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "FASTA line length must be greater than zero",
-            ));
-        }
-        if len == 0 {
+        // Record metadata validation checked sequence_start + sequence_len.
+        let start = record.sequence_start + bases.start;
+        let end = record.sequence_start + bases.end;
+        let len = end - start;
+        if record.sequence_len == 0 {
             return append_stream_byte(writer, output, b'\n');
         }
-        let end = start.checked_add(len).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sequence output range overflow",
-            )
-        })?;
         let first_chunk = self.chunks.partition_point(|chunk| {
             chunk
                 .uncompressed_start
@@ -6874,7 +6911,7 @@ where
                 <= start
         });
         let mut covered = 0u32;
-        let mut column = 0usize;
+        let mut column = bases.start as usize % line_length;
         for chunk_index in first_chunk..self.chunks.len() {
             let chunk = &self.chunks[chunk_index];
             let chunk_start = chunk.uncompressed_start;
@@ -6897,7 +6934,9 @@ where
             covered = covered.saturating_add(take_len as u32);
         }
         validate_len(covered as usize, len as usize)?;
-        if line_length == usize::MAX || column != 0 {
+        if bases.end == record.sequence_len
+            && (line_length == usize::MAX || column != 0)
+        {
             append_stream_byte(writer, output, b'\n')?;
         }
         Ok(())
@@ -6955,6 +6994,31 @@ where
     Ok(())
 }
 
+fn append_fasta_header<W: Write>(
+    writer: &mut W,
+    out: &mut Vec<u8>,
+    group: &GroupCore,
+    record: RecordMeta,
+) -> io::Result<()>
+{
+    append_stream_byte(writer, out, b'>')?;
+    append_stream_bytes(
+        writer,
+        out,
+        slice(&group.ids, record.id_start, record.id_len),
+    )?;
+    if record.header_len > 0 {
+        append_stream_byte(writer, out, b' ')?;
+        append_stream_bytes(
+            writer,
+            out,
+            slice(&group.headers, record.header_start, record.header_len),
+        )?;
+    }
+    append_stream_byte(writer, out, b'\n')?;
+    Ok(())
+}
+
 fn append_fasta_sequence_fragment<W>(
     writer: &mut W,
     output: &mut Vec<u8>,
@@ -6967,6 +7031,32 @@ where
 {
     if line_length == usize::MAX {
         return append_stream_bytes(writer, output, bytes);
+    }
+    if line_length == 80 && bytes.len() >= 80 {
+        // Complete a line split by a frame boundary before copying whole
+        // 80-column lines in blocks that fit the stream buffer.
+        if *column != 0 {
+            let take = 80 - *column;
+            append_stream_bytes(writer, output, &bytes[..take])?;
+            append_stream_byte(writer, output, b'\n')?;
+            bytes = &bytes[take..];
+        }
+        let (mut lines, tail) = bytes.as_chunks::<80>();
+        while !lines.is_empty() {
+            let available = (STREAM_OUTPUT_BUFFER_BYTES - output.len()) / 81;
+            if available == 0 {
+                flush_stream_output(writer, output)?;
+                continue;
+            }
+            let (block, rest) = lines.split_at(available.min(lines.len()));
+            for line in block {
+                output.extend_from_slice(line);
+                output.push(b'\n');
+            }
+            lines = rest;
+        }
+        *column = tail.len();
+        return append_stream_bytes(writer, output, tail);
     }
     while !bytes.is_empty() {
         let take = bytes.len().min(line_length - *column);
@@ -7236,7 +7326,23 @@ fn write_varint_u32(out: &mut Vec<u8>, mut value: u32)
     out.push(value as u8);
 }
 
+#[inline]
 fn read_varint_u32(input: &mut &[u8]) -> io::Result<u32>
+{
+    match *input {
+        [value @ 0..=127, rest @ ..] => {
+            *input = rest;
+            Ok(u32::from(*value))
+        }
+        [low, high @ 0..=127, rest @ ..] => {
+            *input = rest;
+            Ok(u32::from(*low & 127) | (u32::from(*high) << 7))
+        }
+        _ => read_long_varint_u32(input),
+    }
+}
+
+fn read_long_varint_u32(input: &mut &[u8]) -> io::Result<u32>
 {
     let mut value = 0u32;
     let mut shift = 0u32;
@@ -7314,13 +7420,6 @@ fn read_u8<R: Read>(input: &mut R) -> io::Result<u8>
     let mut value = [0; 1];
     input.read_exact(&mut value)?;
     Ok(value[0])
-}
-
-fn read_u16<R: Read>(input: &mut R) -> io::Result<u16>
-{
-    let mut value = [0; 2];
-    input.read_exact(&mut value)?;
-    Ok(u16::from_le_bytes(value))
 }
 
 fn read_u32<R: Read>(input: &mut R) -> io::Result<u32>
@@ -9936,6 +10035,114 @@ mod tests
         assert_eq!(unwrapped, expected);
         assert_eq!(input.read_calls, touched_chunks);
         assert_eq!(input.seek_calls, 1);
+    }
+
+    #[test]
+    fn fasta_fragments_preserve_global_line_breaks_and_header()
+    {
+        let mut profile = RecordGroupCompressionProfile::fast_random();
+        profile.group_target_bytes = usize::MAX;
+        profile.sequence_chunk_bytes = 257;
+        let mut writer = RecordGroupWriter::with_profile(
+            profile,
+            CompressionTransform::Pack2BitMasked,
+        );
+        let mut input = Cursor::new(Vec::new());
+        let sequence = b"NacgT".repeat(192);
+        for (id, bases) in [
+            (b"skip".as_slice(), b"A".as_slice()),
+            (b"fragment", sequence.as_slice()),
+            (b"empty", b""),
+        ] {
+            writer
+                .push(
+                    &mut input,
+                    RecordGroupRecord {
+                        id: id.to_vec(),
+                        header: Some(b"description".to_vec()),
+                        sequence: bases.to_vec(),
+                        ..RecordGroupRecord::default()
+                    },
+                )
+                .unwrap();
+        }
+        let section = writer.finish(&mut input).unwrap();
+        let mut store =
+            RecordGroupStore::from_reader(&mut input, section).unwrap();
+        for width in [1, 37, 80, usize::MAX] {
+            let mut expected = b">fragment description\n".to_vec();
+            for line in sequence.chunks(width) {
+                expected.extend_from_slice(line);
+                expected.push(b'\n');
+            }
+            expected.extend_from_slice(b">empty description\n\n");
+            let mut output = Vec::new();
+            let boundaries = [0, 1, 80, 80, 255, 259, 800, 959, 960];
+            for pair in boundaries.windows(2) {
+                store
+                    .write_fasta_record_fragment(
+                        &mut input,
+                        &mut output,
+                        1,
+                        pair[0]..pair[1],
+                        width,
+                    )
+                    .unwrap();
+            }
+            store
+                .write_fasta_record_fragment(
+                    &mut input,
+                    &mut output,
+                    2,
+                    0..0,
+                    width,
+                )
+                .unwrap();
+            assert_eq!(output, expected);
+        }
+        for (ordinal, bases, width) in
+            [(1, 0..961, 80), (3, 0..1, 80), (1, 0..1, 0)]
+        {
+            let mut output = Vec::new();
+            let error = store
+                .write_fasta_record_fragment(
+                    &mut input,
+                    &mut output,
+                    ordinal,
+                    bases,
+                    width,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn chunk_table_offsets_span_multiple_reads()
+    {
+        let count = 513;
+        let mut bytes = vec![0; 13];
+        for _ in 0..count {
+            bytes.extend_from_slice(&17u32.to_le_bytes());
+            bytes.extend_from_slice(&5u32.to_le_bytes());
+        }
+        let mut short = Cursor::new(&bytes[..bytes.len() - 1]);
+        short.set_position(13);
+        assert_eq!(
+            read_chunk_table(&mut short, count).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut input = CountingCursor::new(bytes);
+        input.inner.set_position(13);
+        let table = read_chunk_table(&mut input, count).unwrap();
+        let payload_start = 13 + (count * 8) as u64;
+        assert_eq!(input.inner.position(), payload_start);
+        assert!(input.read_calls < count);
+        for (i, chunk) in table.iter().enumerate() {
+            assert_eq!(chunk.uncompressed_start, i as u32 * 17);
+            assert_eq!(chunk.payload_offset, payload_start + i as u64 * 5);
+        }
     }
 
     #[test]

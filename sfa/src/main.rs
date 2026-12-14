@@ -1526,10 +1526,22 @@ enum ViewOutputPacket
     Done(Result<(), String>),
 }
 
+enum ViewRange
+{
+    Records
+    {
+        start: usize, end: usize
+    },
+    FastaBases
+    {
+        ordinal: u32,
+        bases: std::ops::Range<u32>,
+    },
+}
+
 struct ViewJob
 {
-    start: usize,
-    end: usize,
+    range: ViewRange,
     output: Sender<ViewOutputPacket>,
 }
 
@@ -1667,34 +1679,52 @@ fn parallel_view_worker(
 
     for job in jobs {
         let mut writer = ChunkedViewWriter::new(job.output);
-        let result = match (&mut local, format) {
+        let result = match (job.range, &mut local, format) {
             (
+                ViewRange::Records { start, end },
                 ViewReader::Parsed(local),
                 ViewOutputFormat::Fasta { line_length },
             ) => local
-                .write_fasta_range(&mut writer, job.start, job.end, line_length)
-                .map_err(|reason| reason.to_string()),
-            (ViewReader::Parsed(local), ViewOutputFormat::Fastq) => local
-                .write_fastq_range(&mut writer, job.start, job.end)
+                .write_fasta_range(&mut writer, start, end, line_length)
                 .map_err(|reason| reason.to_string()),
             (
+                ViewRange::Records { start, end },
+                ViewReader::Parsed(local),
+                ViewOutputFormat::Fastq,
+            ) => local
+                .write_fastq_range(&mut writer, start, end)
+                .map_err(|reason| reason.to_string()),
+            (
+                ViewRange::Records { start, end },
                 ViewReader::RecordGroups { input, store },
                 ViewOutputFormat::Fasta { line_length },
             ) => store
-                .write_fasta_range(
-                    input,
-                    &mut writer,
-                    job.start,
-                    job.end,
-                    line_length,
-                )
+                .write_fasta_range(input, &mut writer, start, end, line_length)
                 .map_err(|reason| reason.to_string()),
             (
+                ViewRange::Records { start, end },
                 ViewReader::RecordGroups { input, store },
                 ViewOutputFormat::Fastq,
             ) => store
-                .write_fastq_range(input, &mut writer, job.start, job.end)
+                .write_fastq_range(input, &mut writer, start, end)
                 .map_err(|reason| reason.to_string()),
+            (
+                ViewRange::FastaBases { ordinal, bases },
+                ViewReader::RecordGroups { input, store },
+                ViewOutputFormat::Fasta { line_length },
+            ) => store
+                .write_fasta_record_fragment(
+                    input,
+                    &mut writer,
+                    ordinal,
+                    bases,
+                    line_length,
+                )
+                .map_err(|reason| reason.to_string()),
+            (ViewRange::FastaBases { .. }, _, _) => {
+                Err("FASTA fragments require a record-group FASTA export"
+                    .to_owned())
+            }
         };
         writer.finish(result);
     }
@@ -1728,7 +1758,7 @@ where
 fn write_view_parallel<W>(
     input: &str,
     writer: &mut W,
-    ranges: Vec<(usize, usize)>,
+    ranges: Vec<ViewRange>,
     threads: usize,
     format: ViewOutputFormat,
     record_groups: Option<&RecordGroupStore>,
@@ -1775,15 +1805,14 @@ where
     let mut pending = VecDeque::with_capacity(threads);
     if result.is_ok() {
         for _ in 0..threads {
-            let Some((start, end)) = ranges.next() else {
+            let Some(range) = ranges.next() else {
                 break;
             };
             let (output_tx, output_rx) =
                 bounded(PARALLEL_VIEW_BUFFERED_CHUNKS_PER_JOB);
             if jobs_tx
                 .send(ViewJob {
-                    start,
-                    end,
+                    range,
                     output: output_tx,
                 })
                 .is_err()
@@ -1804,13 +1833,12 @@ where
             break;
         }
 
-        if let Some((start, end)) = ranges.next() {
+        if let Some(range) = ranges.next() {
             let (output_tx, output_rx) =
                 bounded(PARALLEL_VIEW_BUFFERED_CHUNKS_PER_JOB);
             if jobs_tx
                 .send(ViewJob {
-                    start,
-                    end,
+                    range,
                     output: output_tx,
                 })
                 .is_err()
@@ -1832,56 +1860,94 @@ where
     result
 }
 
-fn fixed_view_ordinal_ranges(total: usize) -> Vec<(usize, usize)>
+fn fixed_view_ordinal_ranges(total: usize) -> Vec<ViewRange>
 {
     (0..total)
         .step_by(PARALLEL_VIEW_RECORDS_PER_JOB)
-        .map(|start| {
-            (
-                start,
-                start
-                    .saturating_add(PARALLEL_VIEW_RECORDS_PER_JOB)
-                    .min(total),
-            )
+        .map(|start| ViewRange::Records {
+            start,
+            end: start
+                .saturating_add(PARALLEL_VIEW_RECORDS_PER_JOB)
+                .min(total),
         })
         .collect()
 }
 
 fn coalesce_view_group_ranges(
-    group_ranges: &[(usize, usize)],
-) -> Vec<(usize, usize)>
+    groups: impl Iterator<Item = (std::ops::Range<usize>, u32)>,
+    format: ViewOutputFormat,
+) -> Vec<ViewRange>
 {
+    // Use approximately one worker queue of sequence data per job.
+    const BASES_PER_JOB: u32 = 4 * 1024 * 1024;
     let mut jobs = Vec::new();
-    let mut current: Option<(usize, usize, usize)> = None;
-    for &(start, end) in group_ranges {
-        if start >= end {
+    let mut start = 0;
+    let mut end = 0;
+    let mut bases = 0u32;
+    for (group, sequence_bytes) in groups {
+        debug_assert_eq!(group.start, end);
+        if matches!(format, ViewOutputFormat::Fasta { .. })
+            && group.len() == 1
+            && sequence_bytes > BASES_PER_JOB
+        {
+            if start < end {
+                jobs.push(ViewRange::Records { start, end });
+            }
+            for offset in (0..sequence_bytes).step_by(BASES_PER_JOB as usize) {
+                jobs.push(ViewRange::FastaBases {
+                    ordinal: group.start as u32,
+                    bases: offset
+                        ..offset
+                            .saturating_add(BASES_PER_JOB)
+                            .min(sequence_bytes),
+                });
+            }
+            end = group.end;
+            start = end;
+            bases = 0;
             continue;
         }
-
-        if let Some((job_start, job_end, records)) = current.take() {
-            if start != job_end {
-                jobs.push((job_start, job_end));
-                current = Some((start, end, end - start));
-            } else {
-                current =
-                    Some((job_start, end, records.saturating_add(end - start)));
-            }
-        } else {
-            current = Some((start, end, end - start));
-        }
-
-        if current.is_some_and(|(_, _, records)| {
-            records >= PARALLEL_VIEW_RECORDS_PER_JOB
-        }) {
-            let (job_start, job_end, _) = current.take().unwrap();
-            jobs.push((job_start, job_end));
+        end = group.end;
+        bases = bases.saturating_add(sequence_bytes);
+        if bases >= BASES_PER_JOB
+            || end - start >= PARALLEL_VIEW_RECORDS_PER_JOB
+        {
+            jobs.push(ViewRange::Records { start, end });
+            start = end;
+            bases = 0;
         }
     }
-
-    if let Some((start, end, _)) = current {
-        jobs.push((start, end));
+    if start < end {
+        jobs.push(ViewRange::Records { start, end });
     }
     jobs
+}
+
+#[cfg(test)]
+#[test]
+fn chromosome_jobs_cover_each_base_and_keep_fastq_records_whole()
+{
+    let block = 4 * 1024 * 1024;
+    let groups = [(0..3, 27), (3..4, 2 * block + 1), (4..6, 80)];
+    let jobs = coalesce_view_group_ranges(
+        groups.clone().into_iter(),
+        ViewOutputFormat::Fasta { line_length: 80 },
+    );
+    assert!(matches!(
+        jobs.as_slice(),
+        [
+            ViewRange::Records { start: 0, end: 3 },
+            ViewRange::FastaBases { ordinal: 3, bases: a },
+            ViewRange::FastaBases { ordinal: 3, bases: b },
+            ViewRange::FastaBases { ordinal: 3, bases: c },
+            ViewRange::Records { start: 4, end: 6 },
+        ] if a == &(0..block) && b == &(block..2 * block)
+            && c == &(2 * block..2 * block + 1)
+    ));
+    assert!(matches!(
+        coalesce_view_group_ranges(groups.into_iter(), ViewOutputFormat::Fastq).as_slice(),
+        [ViewRange::Records { start: 0, end: 4 }, ViewRange::Records { start: 4, end: 6 }]
+    ));
 }
 
 // NOTE: Line length is currently fixed in this path.
@@ -1923,9 +1989,17 @@ fn view(
     let stdout = std::io::stdout().lock();
     let mut stdout = std::io::BufWriter::new(stdout);
     let total = sfasta.sequence_count();
+    let format = if fastq {
+        ViewOutputFormat::Fastq
+    } else {
+        ViewOutputFormat::Fasta { line_length }
+    };
     let parallel_ranges = if threads > 1 {
         if let Some(record_groups) = sfasta.record_groups.as_ref() {
-            coalesce_view_group_ranges(&record_groups.group_ordinal_ranges())
+            coalesce_view_group_ranges(
+                record_groups.group_ranges_with_sequence_bytes(),
+                format,
+            )
         } else {
             fixed_view_ordinal_ranges(total)
         }

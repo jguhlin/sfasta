@@ -4,6 +4,8 @@ On the 178.3 Mbp wasp assembly, indexed conversion took 1.19 s before and 1.03 s
 
 The [second pass](masked/README.md) profiles masked genome decoding and measures whole records, index lookups and subsequence queries by ID and ordinal.
 
+The [third pass](access/README.md) adds the full GRCh38 reference, random one-at-a-time ID lookups and parallel chromosome export.
+
 ## End-to-end timings
 
 Each cell gives baseline → optimized median milliseconds and the baseline/optimized speed ratio. The thread count is the CLI setting. Export preserves FASTQ qualities for reads and uses the CLI’s default 80-column wrapping for FASTA. All timing runs used native release binaries.

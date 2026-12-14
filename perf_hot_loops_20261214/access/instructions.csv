@@ -1,0 +1,9 @@
+dataset,operation,binary,instructions,zstd_sequence_decode_self,read_varint_u32_self
+short,index,previous,62019877,20904192,17159174
+short,index,candidate,45017921,20904192,0
+short,id,previous,88504325,21333013,17159174
+short,id,candidate,71497632,21333013,0
+protein,index,previous,69140599,29639123,9346396
+protein,index,candidate,56897436,29639123,0
+human,view,previous,61085558453,53993052717,62262
+human,view,candidate,58600991545,53993052717,0

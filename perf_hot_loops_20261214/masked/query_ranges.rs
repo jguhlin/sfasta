@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
     let args: Vec<_> = env::args().collect();
     if args.len() != 4 {
         return Err(
-            "usage: query_ranges ARCHIVE id|ordinal|index MANIFEST".into()
+            "usage: query_ranges ARCHIVE id|ordinal|index|scalar-index MANIFEST".into()
         );
     }
     let manifest = fs::read_to_string(&args[3])?;
@@ -39,8 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
     let mut reader = SfastaParser::open_pread(&args[1])?;
     let start = Instant::now();
     let mut output = io::BufWriter::new(io::stdout().lock());
-    if args[2] == "index" {
-        let rows = reader.lookup_ordinals(&ids)?;
+    if matches!(args[2].as_str(), "index" | "scalar-index") {
+        let rows = if args[2] == "scalar-index" {
+            ids.iter()
+                .map(|id| reader.lookup_ordinal(id))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            reader.lookup_ordinals(&ids)?
+        };
         eprintln!("{}", start.elapsed().as_nanos());
         for row in rows {
             output.write_all(&row.unwrap_or(u32::MAX).to_le_bytes())?;
