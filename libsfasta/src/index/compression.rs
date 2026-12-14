@@ -4067,7 +4067,7 @@ mod tests
     #[test]
     fn compression_transform_yaml_name_parse()
     {
-        let parsed: CompressionConfig = serde_yml::from_str(
+        let parsed: CompressionConfig = yaml_serde::from_str(
             "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_masked\n",
         )
         .expect("yaml parse");
@@ -4076,7 +4076,7 @@ mod tests
             CompressionTransform::Pack2BitMasked
         );
 
-        let parsed: CompressionConfig = serde_yml::from_str(
+        let parsed: CompressionConfig = yaml_serde::from_str(
             "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_npos\n",
         )
         .expect("yaml parse");
@@ -4085,7 +4085,7 @@ mod tests
             CompressionTransform::Pack2BitNpos
         );
 
-        let parsed: CompressionConfig = serde_yml::from_str(
+        let parsed: CompressionConfig = yaml_serde::from_str(
             "compression_type: ZSTD\ncompression_level: 3\npre_compression_transform: pack2_bit_masked_rna\n",
         )
         .expect("RNA YAML parse");

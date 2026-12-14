@@ -10,8 +10,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.12"
-env_logger = "0.11.9"
-needletail = { version = "0.6.3", default-features = false, features = ["bzip2", "flate2", "zstd"] }
+env_logger = "0.11.13"
+needletail = { version = "0.7.4", default-features = false, features = ["bzip2", "flate2", "zstd"] }
 
 [dependencies.libsfasta]
 path = ".."

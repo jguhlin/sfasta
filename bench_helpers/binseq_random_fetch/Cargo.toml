@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 binseq = { path = "../../../binseq" }
-memmap2 = "0.9"
-zstd-safe = "7"
+memmap2 = "0.9.12"
+zstd-safe = "7.4.2"

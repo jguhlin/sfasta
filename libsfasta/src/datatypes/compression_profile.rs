@@ -280,56 +280,56 @@ impl CompressionProfile
     /// Returns the built-in default preset.
     pub fn preset_default() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("default")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("default")).unwrap()
     }
 
     /// Returns the built-in DNA-oriented default preset.
     pub fn default_dna() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("default_dna")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("default_dna")).unwrap()
     }
 
     /// Returns the low-latency preset.
     pub fn fast() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("fast")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("fast")).unwrap()
     }
 
     /// Returns the minimum-compression, maximum-throughput preset.
     pub fn fastest() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("fastest")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("fastest")).unwrap()
     }
 
     /// Returns the smaller-on-disk preset.
     pub fn small() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("small")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("small")).unwrap()
     }
 
     /// Returns the size-first preset used before full archival mode.
     pub fn smallest() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("smallest")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("smallest")).unwrap()
     }
 
     /// Returns the general archival preset.
     pub fn archive() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("archive")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("archive")).unwrap()
     }
 
     /// Returns the archival preset that prefers XZ in more places.
     pub fn archive_xz() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("archive_xz")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("archive_xz")).unwrap()
     }
 
     /// Returns the archival preset specialized for mostly-DNA
     /// sequence data.
     pub fn archive_dna() -> Self
     {
-        serde_yml::from_str(Self::profile_yaml("archive_dna")).unwrap()
+        yaml_serde::from_str(Self::profile_yaml("archive_dna")).unwrap()
     }
 
     /// Applies only the group/chunk/slab geometry from a record-group
@@ -1060,7 +1060,7 @@ mod tests
                 yaml.lines().any(|line| line == "record_groups:"),
                 "built-in profile {name} must declare record_groups explicitly"
             );
-            serde_yml::from_str::<CompressionProfile>(yaml).unwrap_or_else(
+            yaml_serde::from_str::<CompressionProfile>(yaml).unwrap_or_else(
                 |error| panic!("invalid {name} profile: {error}"),
             );
         }

@@ -2340,7 +2340,7 @@ fn convert(
         let yaml = std::fs::read_to_string(profile_path).map_err(|reason| {
             format!("Unable to read profile file: {reason}")
         })?;
-        serde_yml::from_str(&yaml)
+        yaml_serde::from_str(&yaml)
             .map_err(|reason| format!("Unable to parse profile: {reason}"))?
     } else if let Some((kind, name)) = base_profile {
         log::info!(
@@ -2374,7 +2374,7 @@ fn convert(
                 std::fs::read_to_string(metadata_path).map_err(|reason| {
                     format!("Unable to read metadata file: {reason}")
                 })?;
-            Some(serde_yml::from_str(&yaml).map_err(|reason| {
+            Some(yaml_serde::from_str(&yaml).map_err(|reason| {
                 format!("Unable to parse metadata: {reason}")
             })?)
         } else {
