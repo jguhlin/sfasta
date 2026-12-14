@@ -897,6 +897,7 @@ struct DecodedLaneCache
     partially_decoded: HashSet<(usize, usize)>,
     partial_lru: VecDeque<(usize, usize)>,
     transformed_key: Option<(usize, usize)>,
+    rescanned_escape_bytes: usize,
     transformed_scratch: Vec<u8>,
     retain_oversized_transformed_scratch: bool,
     range_scratch: Vec<u8>,
@@ -915,6 +916,7 @@ impl Default for DecodedLaneCache
             partially_decoded: HashSet::new(),
             partial_lru: VecDeque::new(),
             transformed_key: None,
+            rescanned_escape_bytes: 0,
             transformed_scratch: Vec::new(),
             retain_oversized_transformed_scratch: false,
             range_scratch: Vec::new(),
@@ -1047,6 +1049,54 @@ impl DecodedLaneCache
                 self.decoded_bytes =
                     self.decoded_bytes.saturating_sub(evicted.len());
             }
+        }
+    }
+
+    fn contains_or_promote_masked_chunk(
+        &mut self,
+        key: (usize, usize),
+        codec: &CompressionConfig,
+        chunk_len: usize,
+    ) -> io::Result<bool>
+    {
+        if self.transformed_key != Some(key) {
+            return Ok(self.chunks.contains_key(&key));
+        }
+        if chunk_len > self.max_bytes {
+            return Ok(false);
+        }
+        // The first partial read validates all escapes. Subsequent partial
+        // reads scan them again. Once those rescans have cost a frame's
+        // worth of bytes, expand it once from the retained bytes.
+        if self.rescanned_escape_bytes < chunk_len {
+            let scanned =
+                codec.pre_compression_transform.masked_escape_payload_len(
+                    self.transformed_scratch.len(),
+                    chunk_len,
+                );
+            self.rescanned_escape_bytes =
+                self.rescanned_escape_bytes.saturating_add(scanned);
+            return Ok(false);
+        }
+        let mut decoded = Vec::new();
+        codec.reverse_range_into(
+            &self.transformed_scratch,
+            chunk_len,
+            0,
+            chunk_len,
+            &mut decoded,
+        )?;
+        Ok(self.insert(key.1, decoded))
+    }
+
+    fn retain_transformed_chunk(&mut self, key: (usize, usize))
+    {
+        self.rescanned_escape_bytes = 0;
+        if self.transformed_scratch_exceeds_retention_limit() {
+            self.transformed_scratch = Vec::new();
+            self.transformed_key = None;
+        } else {
+            self.transformed_key = Some(key);
         }
     }
 
@@ -6277,7 +6327,9 @@ where
             break;
         }
         let key = (group_index, chunk_idx);
-        if !cache.chunks.contains_key(&key) {
+        if !cache.contains_or_promote_masked_chunk(
+            key, codec, chunk.uncompressed_len as usize,
+        )? {
             let take_start = start.saturating_sub(chunk_start) as usize;
             let take_end =
                 end.min(chunk_end).saturating_sub(chunk_start) as usize;
@@ -6365,12 +6417,7 @@ where
                 {
                     *compressed_scratch = Vec::new();
                 }
-                if cache.transformed_scratch_exceeds_retention_limit() {
-                    cache.transformed_scratch = Vec::new();
-                    cache.transformed_key = None;
-                } else {
-                    cache.transformed_key = Some(key);
-                }
+                cache.retain_transformed_chunk(key);
                 if cache.range_scratch.capacity()
                     > COMPRESSED_SCRATCH_MAX_RETAINED_BYTES
                 {
@@ -6531,7 +6578,9 @@ where
         }
 
         let key = (group_index, chunk_idx);
-        if !cache.chunks.contains_key(&key) {
+        if !cache.contains_or_promote_masked_chunk(
+            key, codec, chunk.uncompressed_len as usize,
+        )? {
             let chunk_len = chunk.uncompressed_len as usize;
             if codec.compression_type == CompressionType::NONE
                 && codec.pre_compression_transform == CompressionTransform::None
@@ -6636,12 +6685,7 @@ where
                 {
                     *compressed_scratch = Vec::new();
                 }
-                if cache.transformed_scratch_exceeds_retention_limit() {
-                    cache.transformed_scratch = Vec::new();
-                    cache.transformed_key = None;
-                } else {
-                    cache.transformed_key = Some(key);
-                }
+                cache.retain_transformed_chunk(key);
                 written = output_end;
                 continue;
             }
@@ -8618,6 +8662,21 @@ mod tests
         assert_eq!(input.position(), after_first_scalar);
         assert!(scalar_cache.chunks.is_empty());
         assert_eq!(scalar_cache.transformed_key, Some((8, 0)));
+
+        let cached_scalar = read_lane_range_cached(
+            &mut input,
+            &codec,
+            &chunks,
+            WINDOW_START as u32,
+            WINDOW_LEN as u32,
+            &mut scalar_cache,
+            &mut compressed_scratch,
+        )
+        .expect("promote repeatedly scanned escapes without rereading");
+        assert_eq!(cached_scalar, first_scalar);
+        assert_eq!(input.position(), after_first_scalar);
+        assert!(scalar_cache.chunks.contains_key(&(8, 0)));
+        assert_eq!(scalar_cache.transformed_key, None);
 
         let mut small_batch_cache = DecodedLaneCache::default();
         small_batch_cache.prepare(9, chunks.len());

@@ -202,6 +202,23 @@ pub enum CompressionTransform
 
 impl CompressionTransform
 {
+    /// Bytes scanned for escapes on every range read of a validated
+    /// frame.
+    pub(crate) fn masked_escape_payload_len(
+        self,
+        transformed_len: usize,
+        decoded_len: usize,
+    ) -> usize
+    {
+        match self {
+            Self::Pack2BitMasked | Self::Pack2BitMaskedRna => {
+                // Length, packed bases, and escape count precede the escapes.
+                transformed_len.saturating_sub(8 + decoded_len.div_ceil(4))
+            }
+            _ => 0,
+        }
+    }
+
     /// Returns the stable on-disk transform identifier.
     pub fn code(self) -> u8
     {
@@ -1252,6 +1269,41 @@ fn unpack_nucleotides_2bit_masked_rna_range_into(
     )
 }
 
+#[inline]
+fn read_masked_escape(input: &[u8], cursor: &mut usize)
+-> io::Result<(u32, u8)>
+{
+    // Deltas below 16,384 need at most two bytes. Read the literal in the
+    // same bounds check. Longer deltas use the general varint decoder.
+    match input[*cursor..] {
+        [delta @ 0..=127, base, ..] => {
+            *cursor += 2;
+            Ok((u32::from(delta), base))
+        }
+        [low, high @ 0..=127, base, ..] => {
+            *cursor += 3;
+            Ok((u32::from(low & 127) | (u32::from(high) << 7), base))
+        }
+        _ => {
+            let delta = u32::try_from(decode_varint_u64(input, cursor)?)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "masked 2-bit escape delta overflow",
+                    )
+                })?;
+            let base = *input.get(*cursor).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "masked 2-bit escape base truncated",
+                )
+            })?;
+            *cursor += 1;
+            Ok((delta, base))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unpack_nucleotides_2bit_masked_range_into_with_table(
     input: &[u8],
@@ -1303,15 +1355,13 @@ fn unpack_nucleotides_2bit_masked_range_into_with_table(
     })?;
     let mut cursor = escape_count_end;
     let mut absolute_index = 0u32;
-    let mut previous_index = None;
-    for _ in 0..escape_count {
-        let delta = u32::try_from(decode_varint_u64(input, &mut cursor)?)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "masked 2-bit escape delta overflow",
-                )
-            })?;
+    // Softmasked runs encode adjacent positions as (1, original byte).
+    // Validate one run at a time, even when it is outside the requested
+    // slice.
+    const RUN: usize = 16;
+    let mut remaining = escape_count;
+    while remaining != 0 {
+        let (delta, escaped) = read_masked_escape(input, &mut cursor)?;
         absolute_index =
             absolute_index.checked_add(delta).ok_or_else(|| {
                 io::Error::new(
@@ -1319,7 +1369,7 @@ fn unpack_nucleotides_2bit_masked_range_into_with_table(
                     "masked 2-bit escape index overflow",
                 )
             })?;
-        if previous_index.is_some_and(|previous| absolute_index <= previous) {
+        if delta == 0 && remaining != escape_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "masked 2-bit escape indexes are not strictly increasing",
@@ -1338,17 +1388,45 @@ fn unpack_nucleotides_2bit_masked_range_into_with_table(
                 "masked 2-bit escape index out of bounds",
             ));
         }
-        let escaped = *input.get(cursor).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "masked 2-bit escape base truncated",
-            )
-        })?;
-        cursor += 1;
         if (decoded_start..decoded_end).contains(&absolute_index_usize) {
             output[absolute_index_usize - decoded_start] = escaped;
         }
-        previous_index = Some(absolute_index);
+        remaining -= 1;
+
+        while delta == 1
+            && remaining >= RUN
+            && let Some(pairs) =
+                input[cursor..].as_chunks::<2>().0.first_chunk::<RUN>()
+            && pairs.map(|[delta, _]| delta) == [1; RUN]
+        {
+            let last_index =
+                absolute_index.checked_add(RUN as u32).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "masked 2-bit escape index overflow",
+                    )
+                })?;
+            if u64::from(last_index) >= total as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "masked 2-bit escape index out of bounds",
+                ));
+            }
+            let run_end = last_index as usize + 1;
+            let run_start = run_end - RUN;
+            if run_start >= decoded_start && run_end <= decoded_end {
+                let start = run_start - decoded_start;
+                output[start..start + RUN]
+                    .copy_from_slice(&pairs.map(|[_, base]| base));
+            } else if run_start < decoded_end && run_end > decoded_start {
+                // The requested slice clips this run. Let the scalar path
+                // restore the edge without writing outside the output.
+                break;
+            }
+            absolute_index = last_index;
+            cursor += 2 * RUN;
+            remaining -= RUN;
+        }
     }
     if cursor != input.len() {
         return Err(io::Error::new(
@@ -3761,6 +3839,99 @@ mod tests
                 assert_eq!(quad_output, scalar_output);
             }
         }
+    }
+
+    #[test]
+    fn masked_escape_delta_widths_preserve_the_literal_and_cursor()
+    {
+        for delta in [0, 1, 127, 128, 16_383, 16_384, 1 << 21, u32::MAX] {
+            let mut input = vec![0xff];
+            encode_varint_u64(u64::from(delta), &mut input);
+            let literal = input.len();
+            input.extend_from_slice(&[0xfa, 0x00]);
+            let mut cursor = 1;
+            assert_eq!(
+                read_masked_escape(&input, &mut cursor).unwrap(),
+                (delta, 0xfa)
+            );
+            assert_eq!(cursor, literal + 1);
+            let mut truncated_cursor = 1;
+            assert!(
+                read_masked_escape(&input[..literal], &mut truncated_cursor)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn masked_escape_runs_restore_only_the_requested_interval()
+    {
+        for transform in [
+            CompressionTransform::Pack2BitMasked,
+            CompressionTransform::Pack2BitMaskedRna,
+        ] {
+            let config = CompressionConfig::new()
+                .with_compression_type(CompressionType::NONE)
+                .with_pre_compression_transform(transform);
+            for run_len in [0, 1, 15, 16, 17, 31, 32, 33] {
+                // Escape at zero, a multibyte delta, then consecutive literals.
+                let mut source = vec![b'A'; 180];
+                source[0] = b'N';
+                for (i, base) in
+                    source[130..130 + run_len].iter_mut().enumerate()
+                {
+                    *base = b"acu?ng"[i % 6];
+                }
+                let encoded = config.compress(&source).unwrap();
+                let mut out = Vec::new();
+                for start in [0, 1, 127, 130, 131, 145, 146, 162, 179, 180] {
+                    for end in start..=source.len() {
+                        config
+                            .reverse_range_into(
+                                &encoded,
+                                source.len(),
+                                start,
+                                end - start,
+                                &mut out,
+                            )
+                            .unwrap();
+                        assert_eq!(out, source[start..end]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_escape_runs_validate_positions_outside_the_requested_interval()
+    {
+        let config = CompressionConfig::new()
+            .with_compression_type(CompressionType::NONE)
+            .with_pre_compression_transform(
+                CompressionTransform::Pack2BitMasked,
+            );
+        let source = [b'n'; 33];
+        let encoded = config.compress(&source).unwrap();
+        let payload = 4 + source.len().div_ceil(4) + 4;
+        let reject = |input: &[u8]| {
+            let err = config
+                .reverse_range_into(input, source.len(), 0, 1, &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        };
+
+        let mut past_end = encoded.clone();
+        past_end[payload] = 1; // The final run ends one past the last valid index.
+        reject(&past_end);
+        for i in 1..source.len() {
+            let mut duplicate = encoded.clone();
+            duplicate[payload + 2 * i] = 0;
+            reject(&duplicate);
+        }
+        reject(&encoded[..encoded.len() - 1]);
+        let mut trailing = encoded;
+        trailing.push(1);
+        reject(&trailing);
     }
 
     #[test]

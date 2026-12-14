@@ -2,6 +2,8 @@
 
 On the 178.3 Mbp wasp assembly, indexed conversion took 1.19 s before and 1.03 s after the changes. Single-thread FASTA export fell from 369 to 285 ms and retrieval of 128 complete records from 543 to 393 ms. Export of uppercase coding DNA and RNA gained 1.43× and 1.45× respectively. Swiss-Prot remained codec-bound.
 
+The [second pass](masked/README.md) profiles masked genome decoding and measures whole records, index lookups and subsequence queries by ID and ordinal.
+
 ## End-to-end timings
 
 Each cell gives baseline → optimized median milliseconds and the baseline/optimized speed ratio. The thread count is the CLI setting. Export preserves FASTQ qualities for reads and uses the CLI’s default 80-column wrapping for FASTA. All timing runs used native release binaries.

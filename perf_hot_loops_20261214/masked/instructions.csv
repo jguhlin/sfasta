@@ -1,0 +1,9 @@
+operation,binary,instructions,masked_range_decode_self,zstd_decompress_sequences_bmi2_self
+view,previous,3884454389,1848644881,880159908
+view,candidate,2712983095,677168927,880159908
+faidx,previous,3947640355,1778163322,835020057
+faidx,candidate,2826219469,656515679,835020057
+same-chunk,previous,1207462746,1201961683,1003430
+same-chunk,candidate,6488159,1258191,1003430
+cross-chunk,previous,570738404,325535731,151099102
+cross-chunk,candidate,384833569,139622433,151099102
