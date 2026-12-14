@@ -72,6 +72,7 @@ under `target/repowise-audit/` in the local workspace.
 | 36 packing and conversion diagnostics | `13420bd` | `020e728` | Held | 0.64.0 / 48 | 6.24 | +0.01 | 7.84 | +0.02 |
 | 37 record-group unit test module | `90ed950` | `202c40e` | Landed | 0.64.0 / 48 | 6.56 | +0.34 | 8.04 | +0.22 |
 | 38 archive-reader unit test module | `c477af7` | `de3c1cc` | Landed | 0.64.0 / 48 | 6.81 | +0.25 | 8.20 | +0.16 |
+| 39 compression and masking unit test modules | `98f7564` | `d267e1d` | Landed | 0.64.0 / 48 | 6.88 | +0.07 | 8.24 | +0.04 |
 
 Pass 19 landed the reader changes and skipped unused FASTA sampling. The
 candidate that also reused singleton buffers stayed on hold after repeated
@@ -460,3 +461,20 @@ All 332 workspace tests passed, including seven FUSE tests, along with
 cases and the full ONT FASTQ export matched. Conversion, stats, lookup,
 and preload copy and seek checks passed. The installed checksums matched.
 Raw results are in `target/repowise-audit/pass38-bench/`.
+
+Pass 39 moved 45 compression and masking test definitions into dedicated
+test modules. All discovered test names and fixture literals matched the
+baseline. Code shape rose from 8.20 to 8.24 and the high-severity gate
+passed.
+
+Matched Fat LTO release builds produced byte-identical CLI, preload
+translator, and Python extension binaries. The standalone lookup and
+window probes matched after removing static symbols and build IDs, and
+their retrieval results matched on the benchmark fixtures.
+
+All 332 workspace tests and 11 release Python binding tests passed.
+With default features disabled, 34 compression and nine masking tests
+passed. All 13 timestamp-normalized archive cases and the full ONT FASTQ
+export matched. Conversion, stats, lookup, and preload copy and seek
+checks passed. The installed checksums matched. Raw results are in
+`target/repowise-audit/pass39-bench/`.
