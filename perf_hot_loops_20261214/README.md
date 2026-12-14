@@ -12,6 +12,8 @@ The [ID index pass](index/README.md) measures compact ordinal gaps on short read
 
 Cold ID lookups and subsequences were measured again on the same archives across positional, buffered and memory-mapped readers. [Cold lookup pass](cold/README.md)
 
+The [SIMD and dependency refresh](simd/README.md) measures two-bit DNA and RNA decoding, genome conversion, subsequences and cold ID lookups.
+
 ## End-to-end timings
 
 Each cell gives baseline → optimized median milliseconds and the baseline/optimized speed ratio. The thread count is the CLI setting. Export preserves FASTQ qualities for reads and uses the CLI’s default 80-column wrapping for FASTA. All timing runs used native release binaries.

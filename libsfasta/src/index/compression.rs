@@ -24,6 +24,11 @@ use lz4_flex::block::{
 use liblzma::read::{XzDecoder, XzEncoder};
 
 mod dna_runs;
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
+mod unpack_quads;
 
 pub(crate) use dna_runs::sample_dna_edits;
 use dna_runs::{pack_2bit_runs, unpack_2bit_runs_range};
@@ -133,8 +138,6 @@ fn read_decompressor_into<R: Read>(
 }
 
 use crossbeam::{queue::ArrayQueue, utils::Backoff};
-#[cfg(feature = "simd")]
-use pulp::Arch;
 
 #[cfg(feature = "openzl")]
 use rust_openzl_sys as openzl_sys;
@@ -445,6 +448,7 @@ const PACK2_RNA_TABLE: [u8; 256] = build_pack2_masked_table(b'U');
 const UNPACK2_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'T');
 const UNPACK2_RNA_QUAD_TABLE: [[u8; 4]; 256] = build_unpack2_quad_table(b'U');
 
+#[cfg(test)]
 const fn unpack_nucleotide_2bit(value: u8) -> u8
 {
     match value {
@@ -527,56 +531,7 @@ fn pack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
 
 fn unpack_nucleotides_2bit(input: &[u8]) -> Result<Vec<u8>, std::io::Error>
 {
-    if input.len() < std::mem::size_of::<u32>() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "2-bit packed stream missing length prefix",
-        ));
-    }
-
-    let mut cursor = 0usize;
-    let len = usize::try_from(u32::from_le_bytes([
-        input[cursor],
-        input[cursor + 1],
-        input[cursor + 2],
-        input[cursor + 3],
-    ]))
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "2-bit packed length does not fit in usize",
-        )
-    })?;
-    cursor += 4;
-
-    let mut output = Vec::with_capacity(len);
-    if len == 0 {
-        return Ok(output);
-    }
-
-    let mut bit_buffer: u16 = 0;
-    let mut bit_count: u8 = 0;
-
-    for _ in 0..len {
-        while bit_count < 2 {
-            if cursor >= input.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "2-bit packed stream truncated",
-                ));
-            }
-
-            bit_buffer = (bit_buffer << 8) | u16::from(input[cursor]);
-            cursor += 1;
-            bit_count = bit_count.saturating_add(8);
-        }
-
-        bit_count -= 2;
-        let code = ((bit_buffer >> bit_count) & 0x03) as u8;
-        output.push(unpack_nucleotide_2bit(code));
-    }
-
-    Ok(output)
+    unpack_nucleotides_2bit_with_table(input, &UNPACK2_QUAD_TABLE)
 }
 
 fn pack_nucleotides_2bit_masked(input: &[u8])
@@ -697,10 +652,8 @@ fn unpack_nucleotides_2bit_masked_with_table(
         ));
     }
 
-    let mut output = unpack_nucleotides_2bit_masked_fast_with_table(
-        &input[..packed_end],
-        unpack_table,
-    )?;
+    let mut output =
+        unpack_nucleotides_2bit_with_table(&input[..packed_end], unpack_table)?;
     cursor = packed_end;
 
     let escape_count = usize::try_from(u32::from_le_bytes([
@@ -758,14 +711,7 @@ fn unpack_nucleotides_2bit_masked_with_table(
     Ok(output)
 }
 
-fn unpack_nucleotides_2bit_masked_fast(
-    input: &[u8],
-) -> Result<Vec<u8>, std::io::Error>
-{
-    unpack_nucleotides_2bit_masked_fast_with_table(input, &UNPACK2_QUAD_TABLE)
-}
-
-fn unpack_nucleotides_2bit_masked_fast_with_table(
+fn unpack_nucleotides_2bit_with_table(
     input: &[u8],
     unpack_table: &[[u8; 4]; 256],
 ) -> Result<Vec<u8>, std::io::Error>
@@ -787,32 +733,20 @@ fn unpack_nucleotides_2bit_masked_fast_with_table(
         )
     })?;
 
-    let packed = &input[4..];
-    let mut output = Vec::with_capacity(len);
-
-    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
-    {
-        Arch::new().dispatch(|| {
-            let (chunks, remainder) = pulp::as_arrays::<32, _>(packed);
-            for chunk in chunks {
-                for &byte in chunk {
-                    output.extend_from_slice(&unpack_table[byte as usize]);
-                }
-            }
-            for &byte in remainder {
-                output.extend_from_slice(&unpack_table[byte as usize]);
-            }
-        });
-    }
-
-    #[cfg(any(not(feature = "simd"), target_arch = "wasm32"))]
-    {
-        for &byte in packed {
-            output.extend_from_slice(&unpack_table[byte as usize]);
-        }
-    }
-
-    output.truncate(len);
+    let packed = input[4..].get(..len.div_ceil(4)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "2-bit packed stream truncated",
+        )
+    })?;
+    let mut output = Vec::new();
+    unpack_nucleotides_2bit_base_range_into_with_table(
+        packed,
+        0,
+        len,
+        &mut output,
+        unpack_table,
+    );
     Ok(output)
 }
 
@@ -939,7 +873,7 @@ fn unpack_nucleotides_2bit_npos(input: &[u8])
         ));
     }
 
-    let mut output = unpack_nucleotides_2bit_masked_fast(&input[..packed_end])?;
+    let mut output = unpack_nucleotides_2bit(&input[..packed_end])?;
     cursor = packed_end;
 
     let n_count = usize::try_from(u32::from_le_bytes([
@@ -1224,8 +1158,22 @@ fn unpack_nucleotides_2bit_base_range_into_with_table(
     let (quads, tail) = rest.as_chunks_mut::<4>();
     let packed_start = (decoded_start + head_len) / 4;
     let packed_end = packed_start + quads.len();
-    let (packed_groups, packed_tail) =
-        packed[packed_start..packed_end].as_chunks::<8>();
+    let bytes = &packed[packed_start..packed_end];
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64"
+        )
+    ))]
+    let (bytes, quads) = {
+        // 0xff encodes four copies of the alphabet's fourth base (T or U).
+        let done =
+            unpack_quads::unpack_prefix(bytes, quads, unpack_table[0xff][0]);
+        (&bytes[done..], &mut quads[done..])
+    };
+    let (packed_groups, packed_tail) = bytes.as_chunks::<8>();
     let (output_groups, output_tail) = quads.as_chunks_mut::<8>();
     for (group, bytes) in output_groups.iter_mut().zip(packed_groups) {
         *group = bytes.map(|byte| unpack_table[byte as usize]);
@@ -3846,6 +3794,39 @@ mod tests
         assert_eq!(output.len(), 1_000);
         assert_eq!(transformed.len(), 4 + input.len().div_ceil(4));
         assert!(transformed.len() < input.len() / 3);
+    }
+
+    #[test]
+    fn two_bit_blocks_preserve_all_codes_and_partial_quads_for_both_alphabets()
+    {
+        let packed: Vec<_> = (0..=255u8).cycle().take(512).collect();
+        for (table, fourth) in
+            [(&UNPACK2_QUAD_TABLE, b'T'), (&UNPACK2_RNA_QUAD_TABLE, b'U')]
+        {
+            let alphabet = [b'A', b'C', b'G', fourth];
+            let expected: Vec<_> = packed
+                .iter()
+                .flat_map(|byte| {
+                    [6, 4, 2, 0]
+                        .map(|shift| alphabet[((byte >> shift) & 3) as usize])
+                })
+                .collect();
+            let mut output = Vec::new();
+            for start in 0..4 {
+                for len in
+                    [0, 1, 63, 64, 127, 128, 129, 193, expected.len() - start]
+                {
+                    unpack_nucleotides_2bit_base_range_into_with_table(
+                        &packed,
+                        start,
+                        start + len,
+                        &mut output,
+                        table,
+                    );
+                    assert_eq!(output, expected[start..start + len]);
+                }
+            }
+        }
     }
 
     #[test]

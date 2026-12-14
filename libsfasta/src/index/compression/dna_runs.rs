@@ -51,6 +51,59 @@ pub(crate) fn sample_dna_edits(input: &[u8]) -> (usize, usize)
     (edits, runs)
 }
 
+// Skip long uniform regions a vector-sized block at a time. The first
+// few scalar checks keep short, alternating edit runs cheap.
+fn run_end(input: &[u8], start: usize, edit: Edit) -> usize
+{
+    let mut pos = start + 1;
+    let probe_end = (start + 8).min(input.len());
+    while pos < probe_end {
+        if Edit::for_byte(input[pos]) != edit {
+            return pos;
+        }
+        pos += 1;
+    }
+    let rest = &input[pos..];
+    let matching = match edit {
+        Edit::None => canonical_prefix::<false>(rest),
+        Edit::Lowercase => canonical_prefix::<true>(rest),
+        Edit::Literal(value) => {
+            rest.as_chunks::<32>()
+                .0
+                .iter()
+                .take_while(|block| **block == [value; 32])
+                .count()
+                * 32
+        }
+    };
+    pos += matching;
+    while pos < input.len() && Edit::for_byte(input[pos]) == edit {
+        pos += 1;
+    }
+    pos
+}
+
+#[inline]
+fn canonical_prefix<const LOWER: bool>(bytes: &[u8]) -> usize
+{
+    let case = if LOWER { 32 } else { 0 };
+    let mut count = 0;
+    for block in bytes.as_chunks::<32>().0 {
+        // Evaluate every lane so the compiler can vectorize the reduction.
+        if !block.iter().fold(true, |valid, &b| {
+            valid
+                & ((b == b'A' + case)
+                    | (b == b'C' + case)
+                    | (b == b'G' + case)
+                    | (b == b'T' + case))
+        }) {
+            break;
+        }
+        count += 32;
+    }
+    count
+}
+
 pub(super) fn pack_2bit_runs(input: &[u8]) -> io::Result<Vec<u8>>
 {
     if input.len() > MAX_DECOMPRESS_SIZE - HEADER {
@@ -79,12 +132,9 @@ pub(super) fn pack_2bit_runs(input: &[u8]) -> io::Result<Vec<u8>>
     while pos < input.len() {
         let edit = Edit::for_byte(input[pos]);
         let start = pos;
-        pos += 1;
+        pos = run_end(input, start, edit);
         if edit == Edit::None {
             continue;
-        }
-        while pos < input.len() && Edit::for_byte(input[pos]) == edit {
-            pos += 1;
         }
         encode_varint_u64((start - previous_end) as u64, &mut out);
         let literal = matches!(edit, Edit::Literal(_));
@@ -195,6 +245,26 @@ pub(super) fn unpack_2bit_runs_range(
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn block_run_ends_match_scalar_at_each_alignment()
+    {
+        let mut input = Vec::new();
+        for len in [1, 7, 8, 9, 31, 32, 39, 40, 41, 64, 129] {
+            for pattern in [b"ACGT".as_slice(), b"tgca", b"N", b"u", &[0xff]] {
+                input.extend(pattern.iter().copied().cycle().take(len));
+            }
+        }
+        for start in 0..input.len() {
+            let edit = Edit::for_byte(input[start]);
+            let expected = start
+                + input[start..]
+                    .iter()
+                    .take_while(|&&b| Edit::for_byte(b) == edit)
+                    .count();
+            assert_eq!(run_end(&input, start, edit), expected);
+        }
+    }
 
     #[test]
     fn wire_bytes_and_all_slice_boundaries()
