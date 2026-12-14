@@ -1,0 +1,5 @@
+dataset,writer,archive_bytes,index_bytes,row_bytes,entries,buckets
+short,previous,119013814,12131088,6,2000000,16384
+short,candidate,117013814,10131088,5,2000000,16384
+protein,previous,80687374,3493244,6,571282,8192
+protein,candidate,80116092,2921962,5,571282,8192

@@ -1,0 +1,72 @@
+--- a/libsfasta/src/index/compression.rs
++++ b/libsfasta/src/index/compression.rs
+@@ -208,0 +209 @@
++    DeltaBytes,
+@@ -248,0 +250 @@
++            CompressionTransform::DeltaBytes => 7,
+@@ -262,0 +265 @@
++            7 => Self::DeltaBytes,
+@@ -278,0 +282,9 @@
++            Self::DeltaBytes => {
++                let mut data = input.to_vec();
++                for (dst, src) in data.chunks_mut(256).zip(input.chunks(256)) {
++                    for (d, &prev) in dst[1..].iter_mut().zip(src) {
++                        *d = d.wrapping_sub(prev);
++                    }
++                }
++                Ok(Cow::Owned(data))
++            }
+@@ -297,0 +310 @@
++            Self::DeltaBytes => self.reverse_owned(input.to_vec()),
+@@ -317,0 +331,5 @@
++            Self::DeltaBytes => {
++                let mut output = input;
++                undelta(&mut output);
++                Ok(output)
++            }
+@@ -393,0 +412,24 @@
++fn undelta(data: &mut [u8]) {
++    #[inline]
++    fn prefix_step<const N: usize>(bytes: [u8; 16]) -> [u8; 16] {
++        let mut sums = bytes;
++        for i in N..16 {
++            sums[i] = bytes[i].wrapping_add(bytes[i-N]);
++        }
++        sums
++    }
++    for block in data.chunks_mut(256) {
++        let mut previous = 0u8;
++        let (rows, tail) = block.as_chunks_mut::<16>();
++        for row in rows {
++            let sums = prefix_step::<8>(prefix_step::<4>(prefix_step::<2>(prefix_step::<1>(*row))));
++            *row = sums.map(|v| v.wrapping_add(previous));
++            previous = row[15];
++        }
++        for v in tail {
++            previous = previous.wrapping_add(*v);
++            *v = previous;
++        }
++    }
++}
++
+@@ -2537 +2579 @@
+-            CompressionTransform::None => Some(expected_decoded_len),
++            CompressionTransform::None | CompressionTransform::DeltaBytes => Some(expected_decoded_len),
+@@ -2667,0 +2710,6 @@
++        if self.pre_compression_transform == CompressionTransform::DeltaBytes {
++            validate_transform_range(output.len(), expected_decoded_len, 0, expected_decoded_len, "byte delta")?;
++            undelta(output);
++            return Ok(());
++        }
++
+@@ -2705,0 +2754,10 @@
++                Ok(())
++            }
++            CompressionTransform::DeltaBytes => {
++                let end = validate_transform_range(transformed.len(), expected_decoded_len, decoded_start, decoded_len, "byte delta")?;
++                let restart = decoded_start / 256 * 256;
++                output.clear();
++                output.extend_from_slice(&transformed[restart..end]);
++                undelta(output);
++                output.copy_within(decoded_start - restart.., 0);
++                output.truncate(decoded_len);

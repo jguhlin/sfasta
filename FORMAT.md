@@ -101,7 +101,34 @@ The writer uses a verbatim frame when encoding runs would cost as much as
 the input sequence. Both representations fit within `decoded_length + 8`
 bytes before outer compression.
 
-## ID Index
+## Record-group ID hash index
+
+The record-group footer points to a bucketed ID index. Its header contains a
+four-byte identifier, a little-endian `u32` bucket count and a little-endian
+`u64` entry count. Each eight-byte directory row holds the first entry
+number and the entry count for that bucket, both `u32`. The entry area follows
+the directory. A reader can compute the byte range for a single bucket from
+its directory row and the row width below.
+
+| Index identifier | Fingerprint | Ordinal field |
+|---|---:|---|
+| `SFHI`, record-group version 4 | 32 bits | Absolute `u32` |
+| `SFHI`, record-group versions 5 and 6 | 16 bits | Absolute `u32` |
+| `SFH1`, `SFH2`, `SFH3`, record-group version 6 | 16 bits | Unsigned gap of 1, 2 or 3 bytes respectively |
+
+Each row stores the fingerprint first, then the ordinal field, both
+little-endian. The first gap in a bucket is its first absolute ordinal.
+Subsequent gaps must be positive and are added to the preceding ordinal.
+All reconstructed ordinals must be within the file's record count. Lookup
+verifies candidate fingerprints against the stored ID bytes.
+
+The writer chooses one width for the whole entry area from the largest gap,
+including the first ordinal in every bucket. It writes `SFHI` for a single
+bucket or when the gaps require four bytes. Readers predating the new index
+identifiers reject archives that use them.
+
+## Stream-store ID index
+
 `directory.index_loc` points at a serialized on-disk B+ tree built by
 `BPlusTreeBuilder`.
 

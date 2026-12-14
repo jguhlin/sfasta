@@ -13,11 +13,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("inputs", "human", "before_cli", "after_cli", "work", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--sizes", type=Path, default=Path(__file__).with_name("sizes.csv"))
     parser.add_argument("--cpus", default="16,18,20,22")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     binaries = [("previous", args.before_cli), ("candidate", args.after_cli)]
-    with Path(__file__).with_name("sizes.csv").open() as f:
+    with args.sizes.open() as f:
         sizes = {(row["dataset"], row["writer"]): int(row["archive_bytes"])
                  for row in csv.DictReader(f)}
     datasets = sorted({ds for ds, _ in sizes})

@@ -8,6 +8,8 @@ The [third pass](access/README.md) adds the full GRCh38 reference, random one-at
 
 The [file format pass](format/README.md) compares a two-bit encoding for masked DNA with the previous default and measures how much space a more compact ID index could save.
 
+The [ID index pass](index/README.md) measures compact ordinal gaps on short reads and proteins, including a two-million-read file, and tests lossless FASTQ quality-score prediction.
+
 ## End-to-end timings
 
 Each cell gives baseline → optimized median milliseconds and the baseline/optimized speed ratio. The thread count is the CLI setting. Export preserves FASTQ qualities for reads and uses the CLI’s default 80-column wrapping for FASTA. All timing runs used native release binaries.

@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod accounting_summary;
+mod hash_deltas;
 mod ordinal_lengths;
 
 use accounting_summary::{
@@ -94,14 +95,6 @@ impl HashFingerprintPolicy
             Self::LegacyFp32
         } else {
             Self::Fp16
-        }
-    }
-
-    fn row_bytes(self) -> u64
-    {
-        match self {
-            Self::LegacyFp32 => LEGACY_HASH_ENTRY_ROW_BYTES,
-            Self::Fp16 => HASH_ENTRY_ROW_BYTES,
         }
     }
 
@@ -1799,7 +1792,6 @@ impl RecordGroupStore
 
         let hash_fingerprint_policy =
             HashFingerprintPolicy::for_record_group_version(version);
-        let hash_entry_row_bytes = hash_fingerprint_policy.row_bytes();
         // A v5 writer with hashing disabled places the section footer
         // immediately after the group table and stores a zero hash offset.
         // The group-table-end check preserves the historically valid test
@@ -1819,9 +1811,12 @@ impl RecordGroupStore
             hash_header_end,
             hash_entries_offset,
             hash_index_end,
+            hash_entry_row_bytes,
         ) = if hash_index_present {
             input.seek(SeekFrom::Start(hash_index_offset))?;
-            expect_magic(input, HASH_MAGIC)?;
+            let mut magic = [0u8; 4];
+            input.read_exact(&mut magic)?;
+            let hash_entry_row_bytes = hash_deltas::row_bytes(magic, version)?;
             let bucket_count = read_u32(input)? as usize;
             let entry_count =
                 usize::try_from(read_u64(input)?).map_err(|_| {
@@ -1886,9 +1881,10 @@ impl RecordGroupStore
                 hash_header_end,
                 hash_entries_offset,
                 hash_index_end,
+                hash_entry_row_bytes,
             )
         } else {
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0)
         };
         let ordinal_lengths = if length_index_footer_offset == 0 {
             None
@@ -2538,62 +2534,51 @@ impl RecordGroupStore
             return Ok(vec![Vec::new(); ids.len()]);
         }
 
-        let hashes = ids
+        let mut queries = ids
             .iter()
-            .map(|id| {
+            .enumerate()
+            .map(|(position, id)| {
                 let hash = xxh3_64(id.as_bytes());
                 (
                     (hash % self.hash_bucket_count as u64) as usize,
                     self.hash_fingerprint_policy.fingerprint(hash),
+                    position,
                 )
             })
             .collect::<Vec<_>>();
-        let mut bucket_indices = hashes
-            .iter()
-            .map(|(bucket_idx, _)| *bucket_idx)
-            .collect::<Vec<_>>();
-        bucket_indices.sort_unstable();
-        bucket_indices.dedup();
-        let missing_bucket_rows = bucket_indices
-            .iter()
-            .filter(|bucket_idx| !self.bucket_rows.contains_key(bucket_idx))
-            .count();
-        let bucket_table_bytes = self.hash_bucket_count.saturating_mul(8);
-        if self.buckets.is_none()
-            && self
-                .bucket_rows
-                .len()
-                .saturating_add(missing_bucket_rows)
-                .saturating_mul(HASH_RANDOM_READ_AMPLIFICATION_BYTES)
-                >= bucket_table_bytes
+        queries.sort_unstable_by_key(|query| query.0);
+        let by_bucket = || queries.chunk_by(|a, b| a.0 == b.0);
+
+        let sparse_read_bytes = by_bucket()
+            .count()
+            .saturating_mul(HASH_RANDOM_READ_AMPLIFICATION_BYTES);
+        // The cache holds expanded entries. Compact rows reduce I/O, but
+        // expanding the whole table still costs one HashEntry per ordinal.
+        let decoded_bytes =
+            self.hash_entry_count.saturating_mul(size_of::<HashEntry>());
+        if decoded_bytes <= HASH_FULL_CACHE_MAX_BYTES
+            && sparse_read_bytes >= decoded_bytes.saturating_mul(3)
+        {
+            self.load_full_hash_entries(input)?;
+        } else if self.buckets.is_none()
+            && sparse_read_bytes
+                >= self
+                    .hash_bucket_count
+                    .saturating_mul(HASH_BUCKET_ROW_BYTES as usize)
         {
             self.load_hash_buckets(input)?;
         }
-        let entry_table_bytes = self.hash_entry_count.saturating_mul(
-            usize::try_from(self.hash_entry_row_bytes).unwrap_or(usize::MAX),
-        );
-        let sparse_read_bytes = bucket_indices
-            .len()
-            .saturating_mul(HASH_RANDOM_READ_AMPLIFICATION_BYTES);
-        if entry_table_bytes <= HASH_FULL_CACHE_MAX_BYTES
-            && sparse_read_bytes >= entry_table_bytes.saturating_mul(3)
-        {
-            self.load_full_hash_entries(input)?;
-        } else {
-            for &bucket_idx in &bucket_indices {
-                self.load_hash_bucket_entries(input, bucket_idx)?;
-            }
-        }
 
         let mut out = vec![Vec::new(); ids.len()];
-        for (query_idx, &(bucket_idx, fingerprint)) in hashes.iter().enumerate()
-        {
-            let entries = self.load_hash_bucket_entries(input, bucket_idx)?;
-            for entry in entries {
-                if entry.fingerprint != fingerprint {
-                    continue;
-                }
-                out[query_idx].push(entry.ordinal);
+        for group in by_bucket() {
+            let entries = self.load_hash_bucket_entries(input, group[0].0)?;
+            for &(_, fingerprint, position) in group {
+                out[position].extend(
+                    entries
+                        .iter()
+                        .filter(|entry| entry.fingerprint == fingerprint)
+                        .map(|entry| entry.ordinal),
+                );
             }
         }
         Ok(out)
@@ -2608,7 +2593,7 @@ impl RecordGroupStore
         }
 
         input.seek(SeekFrom::Start(self.hash_index_offset))?;
-        expect_magic(input, HASH_MAGIC)?;
+        expect_magic(input, hash_deltas::magic(self.hash_entry_row_bytes))?;
         let bucket_count = read_u32(input)? as usize;
         let entry_count = read_usize(input, "hash entry count")?;
         if bucket_count != self.hash_bucket_count
@@ -2621,33 +2606,31 @@ impl RecordGroupStore
         }
 
         let mut buckets = Vec::with_capacity(bucket_count);
-        for _ in 0..bucket_count {
-            buckets.push(HashBucket {
-                start: read_u32(input)?,
-                count: read_u32(input)?,
-            });
-        }
         let mut expected_start = 0usize;
-        for bucket in &buckets {
-            if bucket.start as usize != expected_start {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash bucket ranges are not contiguous",
-                ));
-            }
-            expected_start = expected_start
-                .checked_add(bucket.count as usize)
-                .ok_or_else(|| {
-                    io::Error::new(
+        let mut block = [0u8; 4096];
+        while buckets.len() < bucket_count {
+            let rows = (bucket_count - buckets.len()).min(block.len() / 8);
+            let bytes = &mut block[..rows * 8];
+            input.read_exact(bytes)?;
+            for row in bytes.as_chunks::<8>().0 {
+                let start = u32::from_le_bytes(row[..4].try_into().unwrap());
+                let count = u32::from_le_bytes(row[4..].try_into().unwrap());
+                if start as usize != expected_start {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "record-group hash bucket range overflow",
-                    )
-                })?;
-            if expected_start > self.hash_entry_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "record-group hash bucket exceeds the entry table",
-                ));
+                        "record-group hash bucket ranges are not contiguous",
+                    ));
+                }
+                expected_start = expected_start
+                    .checked_add(count as usize)
+                    .filter(|&end| end <= self.hash_entry_count)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "record-group hash bucket exceeds the entry table",
+                        )
+                    })?;
+                buckets.push(HashBucket { start, count });
             }
         }
         if expected_start != self.hash_entry_count {
@@ -2802,7 +2785,21 @@ impl RecordGroupStore
         }
         self.load_hash_buckets(input)?;
         input.seek(SeekFrom::Start(self.hash_entries_offset))?;
-        let entries = self.read_hash_entries(input, self.hash_entry_count)?;
+        let entries = if self.hash_entry_row_bytes < HASH_ENTRY_ROW_BYTES {
+            let mut entries = Vec::with_capacity(self.hash_entry_count);
+            for bucket in self.buckets.as_deref().unwrap() {
+                hash_deltas::read_bucket(
+                    input,
+                    bucket.count as usize,
+                    self.hash_entry_row_bytes as usize,
+                    self.record_count,
+                    &mut entries,
+                )?;
+            }
+            entries
+        } else {
+            self.read_hash_entries(input, self.hash_entry_count)?
+        };
         self.bucket_entries.clear();
         self.full_hash_entries = Some(entries);
         Ok(())
@@ -2821,6 +2818,17 @@ impl RecordGroupStore
                     "record-group hash row size exceeds platform limits",
                 )
             })?;
+        if self.hash_entry_row_bytes < HASH_ENTRY_ROW_BYTES {
+            let mut entries = Vec::with_capacity(count);
+            hash_deltas::read_bucket(
+                input,
+                count,
+                row_bytes,
+                self.record_count,
+                &mut entries,
+            )?;
+            return Ok(entries);
+        }
         // A sparse bucket and a full table share the same row format. Read
         // whole rows in blocks so temporary storage is independent of table
         // size.
@@ -5147,15 +5155,7 @@ impl RecordGroupWriter
                         "record-group hash bucket size overflow",
                     )
                 })?;
-            self.accounting.hash_entry_bytes = (self.hash_records.len() as u64)
-                .checked_mul(HASH_ENTRY_ROW_BYTES)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "record-group hash entry size overflow",
-                    )
-                })?;
-            self.write_hash_index(output)?;
+            self.accounting.hash_entry_bytes = self.write_hash_index(output)?;
             offset
         } else {
             0
@@ -5471,7 +5471,7 @@ impl RecordGroupWriter
         Ok(())
     }
 
-    fn write_hash_index<W>(&mut self, output: &mut W) -> io::Result<()>
+    fn write_hash_index<W>(&mut self, output: &mut W) -> io::Result<u64>
     where
         W: Write,
     {
@@ -5506,33 +5506,40 @@ impl RecordGroupWriter
         let hashes = std::mem::take(&mut self.hash_records);
         let mut entries: Vec<HashEntryV5Row> =
             vec![[0u8; HASH_ENTRY_ROW_BYTES as usize]; hashes.len()];
+        let mut max_gap = 0u32;
+        let mut previous = vec![0u32; bucket_count];
         for (ordinal, hash) in hashes.iter().enumerate() {
             let bucket = hash_build_bucket(hash, bucket_count);
-            let entry_index = next_entry[bucket] as usize;
-            entries[entry_index] = encode_hash_entry_v5(
-                hash_build_fingerprint(hash),
-                u32::try_from(ordinal).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "record-group hash ordinal exceeds the 32-bit limit",
-                    )
-                })?,
-            );
+            let ordinal = ordinal as u32; // The prefix sum above fits in u32.
+            max_gap = max_gap.max(ordinal - previous[bucket]);
+            previous[bucket] = ordinal;
+            entries[next_entry[bucket] as usize] =
+                encode_hash_entry_v5(hash_build_fingerprint(hash), ordinal);
             next_entry[bucket] += 1;
         }
         drop(hashes);
 
-        output.write_all(HASH_MAGIC)?;
+        // Keep the small single-bucket layout and fall back to absolute
+        // ordinals when gaps would require all four bytes.
+        let row_bytes = if bucket_count == 1 {
+            HASH_ENTRY_ROW_BYTES
+        } else {
+            2 + u64::from((32 - max_gap.leading_zeros()).div_ceil(8).max(1))
+        };
+        output.write_all(hash_deltas::magic(row_bytes))?;
         write_u32(output, buckets.len() as u32)?;
         write_u64(output, entries.len() as u64)?;
-        for bucket in buckets {
+        for bucket in &buckets {
             write_u32(output, bucket.start)?;
             write_u32(output, bucket.count)?;
         }
-        for entry in entries {
-            output.write_all(&entry)?;
-        }
-        Ok(())
+        hash_deltas::write_entries(
+            output,
+            &buckets,
+            &entries,
+            row_bytes as usize,
+        )?;
+        Ok(entries.len() as u64 * row_bytes)
     }
 }
 
@@ -9677,7 +9684,7 @@ mod tests
     }
 
     #[test]
-    fn compact_hash_scatter_is_stable_and_uses_six_byte_rows()
+    fn hash_scatter_preserves_order_and_packs_ordinal_gaps()
     {
         fn expected_hash_index(hashes: &[u64]) -> Vec<u8>
         {
@@ -9704,18 +9711,35 @@ mod tests
                 entries.extend(bucket_entries);
             }
             let mut output = Vec::new();
-            output.extend_from_slice(HASH_MAGIC);
+            let (magic, width) = match hashes.len() {
+                0 | 64 => (b"SFHI", 4),
+                513 => (b"SFH1", 1),
+                601 => (b"SFH2", 2),
+                65_537 => (b"SFH3", 3),
+                _ => unreachable!(),
+            };
+            output.extend_from_slice(magic);
             output.extend_from_slice(&(buckets.len() as u32).to_le_bytes());
             output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-            for bucket in buckets {
+            for bucket in &buckets {
                 output.extend_from_slice(&bucket.start.to_le_bytes());
                 output.extend_from_slice(&bucket.count.to_le_bytes());
             }
-            for entry in entries {
-                output.extend_from_slice(&encode_hash_entry_v5(
-                    entry.fingerprint as u16,
-                    entry.ordinal,
-                ));
+            for bucket in buckets {
+                let mut previous = 0;
+                let start = bucket.start as usize;
+                for entry in &entries[start..start + bucket.count as usize] {
+                    output.extend_from_slice(
+                        &(entry.fingerprint as u16).to_le_bytes(),
+                    );
+                    let value = if width == 4 {
+                        entry.ordinal
+                    } else {
+                        entry.ordinal - previous
+                    };
+                    output.extend_from_slice(&value.to_le_bytes()[..width]);
+                    previous = entry.ordinal;
+                }
             }
             output
         }
@@ -9731,6 +9755,9 @@ mod tests
             (0..513u32)
                 .map(|ordinal| xxh3_64(format!("multi-{ordinal}").as_bytes()))
                 .collect(),
+            // The final record starts a new bucket with a large first gap.
+            (0..601).map(|i| u64::from(i == 600)).collect(),
+            (0..65_537).map(|i| u64::from(i == 65_536)).collect(),
         ];
         for hashes in cases {
             let expected = expected_hash_index(&hashes);
@@ -9749,13 +9776,6 @@ mod tests
                 .write_hash_index(&mut actual)
                 .expect("stable hash scatter");
             assert_eq!(actual, expected);
-            let bucket_count = u32::from_le_bytes(
-                actual[4..8].try_into().expect("bucket count row"),
-            ) as usize;
-            let entry_bytes = actual.len()
-                - HASH_HEADER_BYTES as usize
-                - bucket_count * HASH_BUCKET_ROW_BYTES as usize;
-            assert_eq!(entry_bytes, hashes.len() * 6);
         }
     }
 
@@ -9812,6 +9832,50 @@ mod tests
                 Some(ordinal as u32),
             );
         }
+    }
+
+    #[test]
+    fn compact_index_keeps_first_duplicate_in_sparse_and_dense_lookups()
+    {
+        let mut writer = RecordGroupWriter::new(CompressionTransform::None);
+        let mut output = Cursor::new(Vec::new());
+        let names = (0..1024)
+            .map(|i| {
+                if i == 0 || i == 999 {
+                    "duplicate".to_owned()
+                } else {
+                    format!("read-{i}")
+                }
+            })
+            .collect::<Vec<_>>();
+        for name in &names {
+            writer
+                .push(
+                    &mut output,
+                    RecordGroupRecord {
+                        id: name.as_bytes().to_vec(),
+                        sequence: vec![b'C'],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let offset = writer.finish(&mut output).unwrap();
+        let mut store =
+            RecordGroupStore::from_reader(&mut output, offset).unwrap();
+        assert!(store.hash_entry_row_bytes < HASH_ENTRY_ROW_BYTES);
+        assert_eq!(
+            store.lookup_ordinal(&mut output, "duplicate").unwrap(),
+            Some(0)
+        );
+        let mut queries = names.iter().map(String::as_str).collect::<Vec<_>>();
+        queries.push("absent");
+        let found = store.lookup_ordinals(&mut output, &queries).unwrap();
+        assert!(store.full_hash_entries.is_some());
+        assert_eq!(found[0], Some(0));
+        assert_eq!(found[998], Some(998));
+        assert_eq!(found[999], Some(0));
+        assert_eq!(found[1024], None);
     }
 
     #[test]

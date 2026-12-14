@@ -33,6 +33,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("before", "after", "queries", "human_manifest", "cli", "probe", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--previous-cli", type=Path, help="reader for the previous archives (default: same CLI)")
+    parser.add_argument("--previous-probe", type=Path, help="probe for the previous archives (default: same probe)")
     parser.add_argument("--cpu", default="8")
     parser.add_argument("--four-cpus", default="8,10,12,14")
     parser.add_argument("--runs", type=int, default=7)
@@ -67,13 +69,15 @@ def main():
                     pair.reverse()
                 for label, folder in pair:
                     archive = folder / f"{ds}.sfasta"
+                    cli = (args.previous_cli or args.cli) if label == "previous" else args.cli
+                    probe = (args.previous_probe or args.probe) if label == "previous" else args.probe
                     if op.startswith("view"):
                         threads = int(op[-1])
                         cpus = args.cpu if threads == 1 else args.four_cpus
-                        ms = export(args.cli, archive, ds in ("short", "long"),
+                        ms = export(cli, archive, ds in ("short", "long"),
                                     threads, cpus, digest, trial == 0)
                     else:
-                        ms = measure(args.cli, args.probe, archive, op, manifest, digest, args.cpu)
+                        ms = measure(cli, probe, archive, op, manifest, digest, args.cpu)
                     writer.writerow([ds, op, shape, label, trial, round(ms, 6)])
             out.flush()
 

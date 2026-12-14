@@ -1,0 +1,17 @@
+dataset,writer,archive_bytes,index_bytes,row_bytes,entries,buckets
+short,previous,12681199,1253582,6,206197,2048
+short,candidate,12268805,841188,4,206197,2048
+protein,previous,19295937,767022,6,126469,1024
+protein,candidate,19042999,514084,4,126469,1024
+long,previous,29790293,6792,6,1108,16
+long,candidate,29786969,3468,3,1108,16
+dna,previous,5435423,108774,6,17785,256
+dna,candidate,5399853,73204,4,17785,256
+rna,previous,5435423,108774,6,17785,256
+rna,candidate,5399853,73204,4,17785,256
+masked,previous,5437038,108774,6,17785,256
+masked,candidate,5401468,73204,4,17785,256
+genome,previous,43167375,860,6,138,2
+genome,candidate,43166961,446,3,138,2
+human,previous,779641980,3644,6,594,8
+human,candidate,779640198,1862,3,594,8
