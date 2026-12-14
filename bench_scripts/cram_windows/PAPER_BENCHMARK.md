@@ -7,6 +7,11 @@ representative previous-two rANS. The profile uses 32 KiB sequence chunks
 and 8 KiB quality chunks. The representative setting samples up to 4 MiB
 of qualities during an extra sequential pass, then writes source order.
 
+The archived Git bundle contains the measured commit `f457103`. In the
+release repository, the `paper-benchmark-v6` tag points to `dac3049`
+after removal of a temporary FASTA file from Git history. Both revisions
+have the same source tree, `2bc113cdad31032d574387e9006d32de729c43c6`.
+
 ## Public inputs
 
 - NovaSeq HG002 first mates from [SRR22476789](https://www.ncbi.nlm.nih.gov/sra/SRR22476789).

@@ -139,7 +139,7 @@ struct Cli
 #[allow(clippy::large_enum_variant)] // Clap owns this one-shot command value.
 enum Commands
 {
-    /// Adds files to myapp
+    /// Export archive records as FASTA or FASTQ
     View(view::ViewArgs),
     List
     {

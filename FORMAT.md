@@ -47,16 +47,19 @@ carry the sequence metadata location, frame count, and fixed sequence length
 when applicable. The configured sequence layout controls independent frame
 boundaries. The ID index uses hash fingerprints to find candidate ordinals,
 then verifies the candidate IDs for exact lookup. Version 4 uses eight-byte
-hash entries. Versions 5 and 6 use six-byte entries. The optional `SFLI` stores
-lengths in pages without loading sequence payloads. The v6 writer adds a
-192-byte, XXH3-checksummed `SFRS` footer for fast section size accounting.
+hash entries and version 5 uses six. In version 6 the index identifier selects
+a three-, four-, five- or six-byte entry. [Record-group ID hash index](#record-group-id-hash-index)
+
+The optional `SFLI` stores lengths in pages without loading sequence payloads.
+The v6 writer adds a 192-byte, XXH3-checksummed `SFRS` footer for fast section
+size accounting.
 
 ## Legacy stream layout
 
-Earlier experimental files used separate stores for each stream. The legacy
-reader can parse the header of the bundled `test_sequence_conversion.sfasta`
-fixture. Full FASTA export of that fixture currently fails with `Unable to
-decode seqloc page`. Keep the writer version or original FASTA/FASTQ when
+Earlier experimental files used separate stores for each stream. The reader
+exports all ten records in the bundled `test_sequence_conversion.sfasta`
+fixture. The headers, record order and 504,560 sequence bases match the
+reference FASTA. Keep the writer version or original FASTA/FASTQ when
 preserving an archive from the legacy stream layout.
 
 The legacy layout uses separate directory offsets for these sections:
