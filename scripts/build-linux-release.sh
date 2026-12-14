@@ -25,8 +25,10 @@ install -m 755 "$cli" "$target_dir/release/libsfasta_translator.so" "$stage/$bun
 install -m 644 LICENSE LICENSE-APACHE python/LICENSE-HTSCODECS.md "$stage/$bundle/"
 tar -czf "$stage/artifacts/$bundle.tar.gz" -C "$stage" "$bundle"
 
-cargo package --locked -p libsfasta -p sfasta
-cp "$target_dir/package/libsfasta-$version.crate" "$target_dir/package/sfasta-$version.crate" "$stage/artifacts/"
+# Verify the packaged sources in isolation. Their crate names match the
+# checkout, but their source paths and Cargo dependency graphs can differ.
+CARGO_TARGET_DIR="$stage/crates" cargo package --locked -p libsfasta -p sfasta
+cp "$stage/crates/package/libsfasta-$version.crate" "$stage/crates/package/sfasta-$version.crate" "$stage/artifacts/"
 
 # Maturin includes the workspace lockfile but exports only the Python and
 # library crates. Let Cargo prune the unused members before shipping that lock.
@@ -41,7 +43,7 @@ sdist=$(basename "$stage"/bootstrap/*.tar.gz)
 tar -xzf "$stage/artifacts/$sdist" -C "$stage/verified"
 (
     cd "$stage"/verified/sfasta-*
-    maturin build --release --locked --interpreter "${PYTHON:-python3}" --out "$stage/artifacts"
+    CARGO_TARGET_DIR="$stage/wheel-target" maturin build --release --locked --interpreter "${PYTHON:-python3}" --out "$stage/artifacts"
 )
 (
     cd "$stage/artifacts"
