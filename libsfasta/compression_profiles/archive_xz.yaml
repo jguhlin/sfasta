@@ -56,3 +56,16 @@ id_index:
   order: 4096
   branch_factor: 4096
   front_coded_restart: 64
+record_groups:
+  ids: { compression_type: XZ, compression_level: 9 }
+  headers: { compression_type: XZ, compression_level: 9 }
+  sequences: { compression_type: XZ, compression_level: 9 }
+  qualities: { compression_type: XZ, compression_level: 9 }
+  metadata: { compression_type: XZ, compression_level: 9 }
+  group_target_bytes: 4194304
+  sequence_chunk_bytes: 0
+  quality_chunk_bytes: 0
+  protein_sequence_chunk_bytes: 0
+  protein_dict_sequence_chunk_bytes: 0
+  record_slab_records: 64
+  random_access_layout: whole_group

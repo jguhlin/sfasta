@@ -56,3 +56,16 @@ id_index:
   order: 256
   branch_factor: 256
   front_coded_restart: 8
+record_groups:
+  ids: { compression_type: ZSTD, compression_level: 1 }
+  headers: { compression_type: ZSTD, compression_level: 1 }
+  sequences: { compression_type: ZSTD, compression_level: 1 }
+  qualities: { compression_type: ZSTD, compression_level: 1 }
+  metadata: { compression_type: ZSTD, compression_level: 1 }
+  group_target_bytes: 524288
+  sequence_chunk_bytes: 131072
+  quality_chunk_bytes: 131072
+  protein_sequence_chunk_bytes: 131072
+  protein_dict_sequence_chunk_bytes: 262144
+  record_slab_records: 64
+  random_access_layout: byte_chunks

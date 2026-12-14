@@ -268,7 +268,7 @@ impl SeqLoc
         if self.has_fixed_sequence() {
             self.fixed_sequence_len as usize
         } else {
-            self.locs.iter().map(|loc| loc.len as usize).sum()
+            self.get_sequence().iter().map(|loc| loc.len as usize).sum()
         }
     }
 
@@ -1701,6 +1701,23 @@ mod tests
 {
     use super::*;
     use std::io::BufWriter;
+
+    #[test]
+    fn sequence_len_excludes_other_record_lanes()
+    {
+        let mut seqloc = SeqLoc::new();
+        seqloc.add_locs(
+            &[Loc::new(0, 0, 12)],
+            &[Loc::new(1, 0, 100), Loc::new(2, 0, 37)],
+            &[Loc::new(3, 0, 90)],
+            &[Loc::new(4, 0, 137)],
+            &[Loc::new(5, 0, 24)],
+            &[],
+            &[],
+        );
+
+        assert_eq!(seqloc.len(), 137);
+    }
 
     #[test]
     fn test_seqloc_slice()

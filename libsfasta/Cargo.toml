@@ -55,6 +55,7 @@ pulp = { version = "0.22", optional = true }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
  
 bytes = "1.11.1"
+memmap2 = "0.9.10"
 strum = "0.28"
 strum_macros = "0.28"
 core_affinity = "0.8.1"

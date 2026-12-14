@@ -4,7 +4,9 @@
 // length in time for masking. NOTE: Stream vbytes was considered
 // here.
 use std::{
+    collections::VecDeque,
     io::{BufRead, Read, Seek, Write},
+    mem::size_of,
     sync::Arc,
 };
 
@@ -18,6 +20,8 @@ use crate::{
 
 const MASK_ENCODING_DENSE: u8 = 0;
 const MASK_ENCODING_INTERVALS: u8 = 1;
+const INTERVAL_MASK_CACHE_MAX_ENTRIES: usize = 8;
+const INTERVAL_MASK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>)
@@ -46,6 +50,177 @@ fn decode_varint_u32(input: &[u8], cursor: &mut usize) -> Result<u32, ()>
         shift += 7;
         if shift >= 32 {
             return Err(());
+        }
+    }
+}
+
+fn slice_locs(loc: &[Loc], mut start: usize, mut len: usize) -> Vec<Loc>
+{
+    let mut out = Vec::new();
+    for item in loc {
+        if len == 0 {
+            break;
+        }
+        let item_len = item.len as usize;
+        if start >= item_len {
+            start -= item_len;
+            continue;
+        }
+        let take = len.min(item_len - start);
+        out.push(Loc::new(
+            item.block,
+            item.start.saturating_add(start as u32),
+            take as u32,
+        ));
+        len -= take;
+        start = 0;
+    }
+    out
+}
+
+struct IntervalMaskCacheEntry
+{
+    loc: Vec<Loc>,
+    seq_len: u32,
+    intervals: Vec<(u32, u32)>,
+}
+
+impl IntervalMaskCacheEntry
+{
+    fn accounted_bytes(&self) -> usize
+    {
+        size_of::<Self>()
+            .saturating_add(
+                self.loc.capacity().saturating_mul(size_of::<Loc>()),
+            )
+            .saturating_add(
+                self.intervals
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, u32)>()),
+            )
+    }
+}
+
+struct IntervalMaskCache
+{
+    entries: VecDeque<IntervalMaskCacheEntry>,
+    accounted_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl IntervalMaskCache
+{
+    fn new(max_entries: usize, max_bytes: usize) -> Self
+    {
+        Self {
+            entries: VecDeque::new(),
+            accounted_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn take(&mut self, loc: &[Loc]) -> Option<IntervalMaskCacheEntry>
+    {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.loc.as_slice() == loc)?;
+        let entry = self.entries.remove(index)?;
+        self.accounted_bytes =
+            self.accounted_bytes.saturating_sub(entry.accounted_bytes());
+        Some(entry)
+    }
+
+    fn insert(&mut self, entry: IntervalMaskCacheEntry)
+    {
+        if self.max_entries == 0 {
+            return;
+        }
+
+        let entry_bytes = entry.accounted_bytes();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.accounted_bytes > self.max_bytes - entry_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.accounted_bytes = self
+                    .accounted_bytes
+                    .saturating_sub(evicted.accounted_bytes());
+            }
+        }
+
+        if self.entries.len() < self.max_entries
+            && self.accounted_bytes <= self.max_bytes - entry_bytes
+        {
+            self.accounted_bytes += entry_bytes;
+            self.entries.push_back(entry);
+        }
+    }
+}
+
+fn parse_interval_payload(payload: &[u8]) -> Option<(u32, Vec<(u32, u32)>)>
+{
+    let mut cursor = 0usize;
+    let seq_len = decode_varint_u32(payload, &mut cursor).ok()?;
+    let run_count =
+        usize::try_from(decode_varint_u32(payload, &mut cursor).ok()?).ok()?;
+    let mut intervals = Vec::new();
+    intervals.try_reserve_exact(run_count).ok()?;
+
+    let mut start = 0u32;
+    let mut previous_end = 0u32;
+    for _ in 0..run_count {
+        let delta = decode_varint_u32(payload, &mut cursor).ok()?;
+        let len = decode_varint_u32(payload, &mut cursor).ok()?;
+        start = start.checked_add(delta)?;
+        let end = start.checked_add(len)?;
+        if len == 0 || start < previous_end || end > seq_len {
+            return None;
+        }
+        intervals.push((start, end));
+        previous_end = end;
+    }
+
+    Some((seq_len, intervals))
+}
+
+fn apply_interval_window(
+    seq_len: u32,
+    intervals: &[(u32, u32)],
+    window_start: u32,
+    seq: &mut [u8],
+)
+{
+    let window_len = u32::try_from(seq.len()).unwrap_or(u32::MAX);
+    let window_end = window_start.saturating_add(window_len);
+    if seq_len < window_end {
+        return;
+    }
+
+    let first = intervals.partition_point(|&(_, end)| end <= window_start);
+    for &(start, end) in &intervals[first..] {
+        if start >= window_end {
+            break;
+        }
+
+        let local_start = usize::try_from(start.saturating_sub(window_start))
+            .unwrap_or(seq.len())
+            .min(seq.len());
+        let local_end =
+            usize::try_from(end.min(window_end).saturating_sub(window_start))
+                .unwrap_or(local_start)
+                .min(seq.len());
+        if local_start >= local_end {
+            continue;
+        }
+        for base in &mut seq[local_start..local_end] {
+            *base = base.to_ascii_lowercase();
         }
     }
 }
@@ -102,7 +277,6 @@ pub(crate) fn encode_mask_payload(seq: &[u8]) -> Option<Vec<u8>>
     }
 }
 
-/// Builder for the masking side-store.
 /// Builder for the masking side-store.
 pub struct MaskingStoreBuilder
 {
@@ -222,15 +396,13 @@ impl MaskingStoreBuilder
     }
 
     /// Encodes masking for one sequence and returns its locators.
-    /// Encodes masking for one sequence and returns its locators.
     pub fn add(&mut self, seq: Vec<u8>) -> Vec<Loc>
     {
         self.add_bytes(&seq)
     }
 
     /// Encodes masking for one sequence slice and returns its
-    /// locators. Encodes masking for one sequence slice and
-    /// returns its locators.
+    /// locators.
     pub fn add_bytes(&mut self, seq: &[u8]) -> Vec<Loc>
     {
         if seq.iter().all(|x| !x.is_ascii_lowercase()) {
@@ -249,10 +421,10 @@ impl MaskingStoreBuilder
 }
 
 /// Reader for the masking side-store.
-/// Reader for the masking side-store.
 pub struct Masking
 {
     inner: BytesBlockStore,
+    interval_cache: IntervalMaskCache,
 }
 
 impl Masking
@@ -287,7 +459,13 @@ impl Masking
             starting_pos,
             stream_compression,
         )?;
-        Ok(Masking { inner })
+        Ok(Masking {
+            inner,
+            interval_cache: IntervalMaskCache::new(
+                INTERVAL_MASK_CACHE_MAX_ENTRIES,
+                INTERVAL_MASK_CACHE_MAX_BYTES,
+            ),
+        })
     }
 
     /// Masks the sequence in place
@@ -362,8 +540,20 @@ impl Masking
             return;
         }
 
-        let mask_raw = self.inner.get(in_buf, loc);
-        let Some((&mode, payload)) = mask_raw.split_first() else {
+        if let Some(entry) = self.interval_cache.take(loc) {
+            apply_interval_window(
+                entry.seq_len,
+                &entry.intervals,
+                window_start,
+                seq,
+            );
+            self.interval_cache.insert(entry);
+            return;
+        }
+
+        let mode_loc = slice_locs(loc, 0, 1);
+        let mode = self.inner.get(in_buf, &mode_loc).first().copied();
+        let Some(mode) = mode else {
             return;
         };
 
@@ -371,18 +561,44 @@ impl Masking
 
         match mode {
             MASK_ENCODING_DENSE => {
-                let start = window_start as usize;
-                let end = start.saturating_add(seq.len());
-                let Some(mask_slice) = payload.get(start..end) else {
+                let Some(mask_start) =
+                    1usize.checked_add(window_start as usize)
+                else {
                     return;
                 };
-                for (i, m) in mask_slice.iter().enumerate() {
-                    if *m == 1 {
+                let mask_locs = slice_locs(loc, mask_start, seq.len());
+                let mask_slice = self.inner.get(in_buf, &mask_locs);
+                if mask_slice.len() != seq.len() {
+                    return;
+                }
+                for (i, m) in mask_slice.into_iter().enumerate() {
+                    if m == 1 {
                         seq[i] = seq[i].to_ascii_lowercase();
                     }
                 }
             }
             MASK_ENCODING_INTERVALS => {
+                let mask_raw = self.inner.get(in_buf, loc);
+                let Some((_, payload)) = mask_raw.split_first() else {
+                    return;
+                };
+                if let Some((seq_len, intervals)) =
+                    parse_interval_payload(payload)
+                {
+                    apply_interval_window(
+                        seq_len,
+                        &intervals,
+                        window_start,
+                        seq,
+                    );
+                    self.interval_cache.insert(IntervalMaskCacheEntry {
+                        loc: loc.to_vec(),
+                        seq_len,
+                        intervals,
+                    });
+                    return;
+                }
+
                 let mut cursor = 0usize;
                 let total_seq_len =
                     decode_varint_u32(payload, &mut cursor).unwrap_or(0);
@@ -453,6 +669,68 @@ mod tests
         let seq = b"aAaAaAaA";
         let payload = encode_mask_payload(seq).expect("mask payload");
         assert_eq!(payload[0], MASK_ENCODING_DENSE);
+    }
+
+    #[test]
+    fn parsed_interval_window_handles_run_boundaries()
+    {
+        let intervals = [(4, 8), (16, 20)];
+
+        let mut before = *b"AAAA";
+        apply_interval_window(24, &intervals, 0, &mut before);
+        assert_eq!(&before, b"AAAA");
+
+        let mut first_overlap = *b"AAAAAA";
+        apply_interval_window(24, &intervals, 3, &mut first_overlap);
+        assert_eq!(&first_overlap, b"AaaaaA");
+
+        let mut both_runs = *b"AAAAAAAAAAAA";
+        apply_interval_window(24, &intervals, 6, &mut both_runs);
+        assert_eq!(&both_runs, b"aaAAAAAAAAaa");
+
+        let mut between = *b"AAAAAAAA";
+        apply_interval_window(24, &intervals, 8, &mut between);
+        assert_eq!(&between, b"AAAAAAAA");
+
+        let mut after = *b"AAAA";
+        apply_interval_window(24, &intervals, 20, &mut after);
+        assert_eq!(&after, b"AAAA");
+    }
+
+    fn interval_cache_entry(block: u32) -> IntervalMaskCacheEntry
+    {
+        IntervalMaskCacheEntry {
+            loc: vec![Loc::new(block, 0, 8)],
+            seq_len: 32,
+            intervals: vec![(4, 8)],
+        }
+    }
+
+    #[test]
+    fn interval_cache_enforces_entry_and_byte_bounds()
+    {
+        let mut entry_limited = IntervalMaskCache::new(2, usize::MAX);
+        for block in 1..=3 {
+            entry_limited.insert(interval_cache_entry(block));
+        }
+        assert_eq!(entry_limited.entries.len(), 2);
+        assert_eq!(entry_limited.entries[0].loc[0].block, 2);
+        assert_eq!(entry_limited.entries[1].loc[0].block, 3);
+
+        let entry_bytes = interval_cache_entry(1).accounted_bytes();
+        let byte_limit = entry_bytes * 2;
+        let mut byte_limited = IntervalMaskCache::new(8, byte_limit);
+        for block in 1..=3 {
+            byte_limited.insert(interval_cache_entry(block));
+        }
+        assert_eq!(byte_limited.entries.len(), 2);
+        assert!(byte_limited.accounted_bytes <= byte_limit);
+        assert_eq!(byte_limited.entries[0].loc[0].block, 2);
+
+        let mut rejects_oversize = IntervalMaskCache::new(8, entry_bytes - 1);
+        rejects_oversize.insert(interval_cache_entry(1));
+        assert!(rejects_oversize.entries.is_empty());
+        assert_eq!(rejects_oversize.accounted_bytes, 0);
     }
 
     #[test]
@@ -580,7 +858,7 @@ mod tests
 
         let mut masking = MaskingStoreBuilder::default()
             .with_compression_worker(Arc::clone(&compression_workers));
-        let loc = masking.add(b"AAAAaaaaAAAA".to_vec());
+        let loc = masking.add(b"AaAaAaAaAaAa".to_vec());
         masking
             .finalize()
             .expect("Failed to finalize masking store");
@@ -596,6 +874,76 @@ mod tests
             Masking::from_buffer(&mut output_buffer, pos).unwrap();
         let mut seq = b"AAAAAAAA".to_vec();
         masking.mask_sequence_slice(&mut output_buffer, &loc, 2, &mut seq);
-        assert_eq!(seq, b"AAaaaaAA");
+        assert_eq!(seq, b"AaAaAaAa");
+    }
+
+    #[test]
+    fn test_mask_sequence_slice_reuses_parsed_intervals()
+    {
+        let mut buffer = vec![0x0];
+        buffer.reserve(64 * 1024);
+        let output_buffer = Arc::new(std::sync::Mutex::new(Box::new(
+            std::io::Cursor::new(buffer),
+        )));
+
+        output_buffer
+            .lock()
+            .unwrap()
+            .seek(std::io::SeekFrom::Start(1))
+            .unwrap();
+
+        let mut output_worker = crate::io::worker::Worker::new(output_buffer)
+            .with_buffer_size(1024);
+        output_worker.start();
+
+        let output_queue = output_worker.get_queue();
+        let mut compression_workers = CompressionWorker::new()
+            .with_buffer_size(16)
+            .with_threads(1_u16)
+            .with_output_queue(Arc::clone(&output_queue));
+        compression_workers.start();
+        let compression_workers = Arc::new(compression_workers);
+
+        let source = b"AAAAaaaaAAAAAAAAaaaaAAAA";
+        let mut builder = MaskingStoreBuilder::default()
+            .with_compression_worker(Arc::clone(&compression_workers));
+        let loc = builder.add(source.to_vec());
+        builder
+            .finalize()
+            .expect("Failed to finalize masking store");
+        output_worker.shutdown();
+        let mut output_buffer = output_worker.into_inner();
+        builder
+            .write_block_locations(&mut output_buffer)
+            .expect("Failed to write block locations");
+        let pos = output_buffer.stream_position().unwrap();
+        builder.write_header(pos, &mut output_buffer);
+
+        let mut masking =
+            Masking::from_buffer(&mut output_buffer, pos).unwrap();
+        let mut first = vec![b'A'; 18];
+        masking.mask_sequence_slice(&mut output_buffer, &loc, 3, &mut first);
+        assert_eq!(first.as_slice(), &source[3..21]);
+        assert_eq!(masking.interval_cache.entries.len(), 1);
+
+        let mut second = vec![b'A'; 6];
+        masking.mask_sequence_slice(&mut output_buffer, &loc, 15, &mut second);
+        assert_eq!(second.as_slice(), &source[15..21]);
+        assert_eq!(masking.interval_cache.entries.len(), 1);
+        assert!(
+            masking.interval_cache.accounted_bytes
+                <= INTERVAL_MASK_CACHE_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn slice_locs_spans_only_the_requested_logical_range()
+    {
+        let loc = [Loc::new(3, 10, 4), Loc::new(4, 0, 5), Loc::new(5, 0, 6)];
+        let sliced = slice_locs(&loc, 2, 9);
+        assert_eq!(
+            sliced,
+            vec![Loc::new(3, 12, 2), Loc::new(4, 0, 5), Loc::new(5, 0, 2),]
+        );
     }
 }

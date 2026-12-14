@@ -1,6 +1,7 @@
 // NOTE: kept small notes for bytes crate dependency alignment.
 
 use std::{
+    collections::VecDeque,
     io::{BufRead, Read, Seek, SeekFrom, Write},
     sync::{
         Arc,
@@ -60,6 +61,14 @@ fn read_u8_le<R: Read>(in_buf: &mut R) -> std::io::Result<u8>
 }
 
 const INLINE_COMPRESSION_HEADER: u8 = 0xFF;
+const DECODED_BLOCK_CACHE_CAPACITY: usize = 4;
+const BLOCK_CACHE_MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
+fn decoded_block_cache_capacity(block_size: usize) -> usize
+{
+    (BLOCK_CACHE_MAX_RETAINED_BYTES / block_size.max(1))
+        .clamp(1, DECODED_BLOCK_CACHE_CAPACITY)
+}
 
 // Implement some custom errors to return
 #[derive(Debug)]
@@ -579,8 +588,9 @@ pub struct BytesBlockStore
     /// Data, typically a temporary store
     pub data: Option<Vec<u8>>, // Used for writing and reading...
 
-    /// Cache of the last block to speed up accesses
-    cache: Option<(u32, usize, Vec<u8>)>,
+    /// Small decoded-block LRU for repeated and boundary-spanning
+    /// reads.
+    cache: VecDeque<(u32, Vec<u8>)>,
 
     /// Scratch storage for compressed on-disk block bytes.
     compressed_scratch: Vec<u8>,
@@ -599,27 +609,26 @@ impl BytesBlockStore
     where
         R: Read + Seek + Send + Sync,
     {
-        let cache_hit = self
+        if let Some(hit_idx) = self
             .cache
-            .as_ref()
-            .is_some_and(|(cached_block, _, _)| *cached_block == block);
-        if !cache_hit {
-            let mut cache = match self.cache.take() {
-                Some((_, _, data)) => (block, 0usize, data),
-                None => (
-                    block,
-                    0usize,
-                    Vec::with_capacity(self.block_size as usize),
-                ),
-            };
-            cache.0 = block;
-            self.read_block_uncached_into_vec(in_buf, block, &mut cache.2);
-            cache.1 = cache.2.len();
-            self.cache = Some(cache);
+            .iter()
+            .position(|(cached_block, _)| *cached_block == block)
+        {
+            let entry = self.cache.remove(hit_idx).expect("cache hit exists");
+            self.cache.push_back(entry);
+            return self.cache.back().unwrap().1.as_slice();
         }
 
-        let (_, len, data) = self.cache.as_ref().expect("cache initialized");
-        &data[..*len]
+        let cache_capacity =
+            decoded_block_cache_capacity(self.block_size as usize);
+        let mut decoded = if self.cache.len() >= cache_capacity {
+            self.cache.pop_front().unwrap().1
+        } else {
+            Vec::with_capacity(self.block_size as usize)
+        };
+        self.read_block_uncached_into_vec(in_buf, block, &mut decoded);
+        self.cache.push_back((block, decoded));
+        self.cache.back().unwrap().1.as_slice()
     }
 
     fn read_block_uncached_into_vec<R>(
@@ -642,6 +651,9 @@ impl BytesBlockStore
         self.compression_config
             .decompress_into(&self.compressed_scratch[..compressed_len], buffer)
             .unwrap();
+        if self.compressed_scratch.capacity() > BLOCK_CACHE_MAX_RETAINED_BYTES {
+            self.compressed_scratch = Vec::new();
+        }
     }
 
     pub fn get_block_uncached_vec<R>(
@@ -803,7 +815,7 @@ impl BytesBlockStore
             block_locations_pos,
             block_size,
             data: None,
-            cache: None,
+            cache: VecDeque::new(),
             compressed_scratch: Vec::new(),
             compression_config,
         })
@@ -946,5 +958,13 @@ mod tests
         assert_eq!(loc.len, 8);
 
         assert!(store.block_locations.is_empty());
+    }
+
+    #[test]
+    fn decoded_block_cache_is_count_and_byte_bounded()
+    {
+        assert_eq!(decoded_block_cache_capacity(512 * 1024), 4);
+        assert_eq!(decoded_block_cache_capacity(4 * 1024 * 1024), 2);
+        assert_eq!(decoded_block_cache_capacity(64 * 1024 * 1024), 1);
     }
 }

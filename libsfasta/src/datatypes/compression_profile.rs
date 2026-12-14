@@ -31,7 +31,14 @@ impl CompressionProfileKind
         self as u8
     }
 
-    /// Decodes a stored preset discriminator.
+    /// Lossily classifies a preset discriminator.
+    ///
+    /// Unknown values are retained as [`Self::Custom`] for source
+    /// compatibility with callers that used this method before
+    /// checked on-disk parsing was introduced. Format readers
+    /// should use [`Self::try_from_u8`] so future profile IDs are
+    /// not mistaken for the explicitly assigned custom-profile ID
+    /// (`255`).
     pub const fn from_u8(value: u8) -> Self
     {
         match value {
@@ -45,6 +52,29 @@ impl CompressionProfileKind
             7 => Self::ArchiveXz,
             8 => Self::ArchiveDna,
             _ => Self::Custom,
+        }
+    }
+
+    /// Decodes a defined on-disk preset discriminator.
+    ///
+    /// `255` is the stable discriminator for a self-described custom
+    /// profile. Values `9..=254` are unassigned and return `None`,
+    /// allowing readers to reject future profile kinds they do
+    /// not understand.
+    pub const fn try_from_u8(value: u8) -> Option<Self>
+    {
+        match value {
+            0 => Some(Self::Default),
+            1 => Some(Self::DefaultDna),
+            2 => Some(Self::Fast),
+            3 => Some(Self::Fastest),
+            4 => Some(Self::Small),
+            5 => Some(Self::Smallest),
+            6 => Some(Self::Archive),
+            7 => Some(Self::ArchiveXz),
+            8 => Some(Self::ArchiveDna),
+            255 => Some(Self::Custom),
+            _ => None,
         }
     }
 
@@ -69,17 +99,17 @@ impl CompressionProfileKind
                 description: "Built-in profile",
             },
             Self::Custom => CompressionProfileCompatibility {
-                decode_supported: false,
-                id_index_lookup_supported: false,
-                async_lookup_supported: false,
+                decode_supported: true,
+                id_index_lookup_supported: true,
+                async_lookup_supported: true,
                 custom_profile: true,
-                description: "Custom/unknown profile",
+                description: "Self-described custom profile",
             },
         }
     }
 
-    /// Returns `true` when the preset is a built-in profile the
-    /// reader can decode directly.
+    /// Returns `true` when the reader can decode this defined profile
+    /// kind.
     pub const fn is_supported(self) -> bool
     {
         self.compatibility_matrix().decode_supported
@@ -302,6 +332,62 @@ impl CompressionProfile
         serde_yml::from_str(Self::profile_yaml("archive_dna")).unwrap()
     }
 
+    /// Applies only the group/chunk/slab geometry from a record-group
+    /// preset. Per-lane codecs, transforms, and dictionaries are
+    /// preserved.
+    pub fn apply_record_group_layout(&mut self, preset: RecordGroupPreset)
+    {
+        self.record_groups.apply_layout(preset);
+    }
+
+    /// Replaces the codec family and level across every store while
+    /// retaining profile geometry and reversible pre-compression
+    /// transforms.
+    ///
+    /// Codec dictionaries are cleared because they are
+    /// codec-specific. A caller that wants dictionary compression
+    /// should train/install a new dictionary after applying this
+    /// override.
+    pub fn override_codecs(&mut self, ct: CompressionType, level: i8)
+    {
+        fn replace_codec(
+            config: &mut CompressionConfig,
+            ct: CompressionType,
+            level: i8,
+        )
+        {
+            let transform = config.pre_compression_transform;
+            *config = CompressionConfig::new()
+                .with_compression_type(ct)
+                .with_compression_level(level);
+            config.pre_compression_transform = transform;
+        }
+
+        replace_codec(&mut self.data.ids, ct, level);
+        replace_codec(&mut self.data.headers, ct, level);
+        replace_codec(&mut self.data.sequence, ct, level);
+        replace_codec(&mut self.data.masking, ct, level);
+        replace_codec(&mut self.data.quality, ct, level);
+        replace_codec(&mut self.data.signals, ct, level);
+        replace_codec(&mut self.data.modifications, ct, level);
+
+        replace_codec(&mut self.index.ids, ct, level);
+        replace_codec(&mut self.index.headers, ct, level);
+        replace_codec(&mut self.index.sequence, ct, level);
+        replace_codec(&mut self.index.masking, ct, level);
+        replace_codec(&mut self.index.quality, ct, level);
+        replace_codec(&mut self.index.signals, ct, level);
+        replace_codec(&mut self.index.modifications, ct, level);
+
+        replace_codec(&mut self.seqlocs, ct, level);
+        replace_codec(&mut self.id_index.compression, ct, level);
+        replace_codec(&mut self.record_groups.ids, ct, level);
+        replace_codec(&mut self.record_groups.headers, ct, level);
+        replace_codec(&mut self.record_groups.sequences, ct, level);
+        replace_codec(&mut self.record_groups.qualities, ct, level);
+        replace_codec(&mut self.record_groups.metadata, ct, level);
+    }
+
     /// Builds a profile that uses the same codec family across all
     /// stores.
     pub fn set_global(ct: CompressionType, level: i8) -> Self
@@ -331,34 +417,43 @@ impl CompressionProfile
     /// possible.
     pub fn kind(&self) -> CompressionProfileKind
     {
-        if *self == Self::preset_default() {
+        if self.matches_builtin_policy(Self::preset_default()) {
             return CompressionProfileKind::Default;
         }
-        if *self == Self::default_dna() {
+        if self.matches_builtin_policy(Self::default_dna()) {
             return CompressionProfileKind::DefaultDna;
         }
-        if *self == Self::fast() {
+        if self.matches_builtin_policy(Self::fast()) {
             return CompressionProfileKind::Fast;
         }
-        if *self == Self::fastest() {
+        if self.matches_builtin_policy(Self::fastest()) {
             return CompressionProfileKind::Fastest;
         }
-        if *self == Self::small() {
+        if self.matches_builtin_policy(Self::small()) {
             return CompressionProfileKind::Small;
         }
-        if *self == Self::smallest() {
+        if self.matches_builtin_policy(Self::smallest()) {
             return CompressionProfileKind::Smallest;
         }
-        if *self == Self::archive() {
+        if self.matches_builtin_policy(Self::archive()) {
             return CompressionProfileKind::Archive;
         }
-        if *self == Self::archive_xz() {
+        if self.matches_builtin_policy(Self::archive_xz()) {
             return CompressionProfileKind::ArchiveXz;
         }
-        if *self == Self::archive_dna() {
+        if self.matches_builtin_policy(Self::archive_dna()) {
             return CompressionProfileKind::ArchiveDna;
         }
         CompressionProfileKind::Custom
+    }
+
+    fn matches_builtin_policy(&self, builtin: Self) -> bool
+    {
+        let mut normalized = self.clone();
+        normalized
+            .record_groups
+            .copy_layout_from(&builtin.record_groups);
+        normalized == builtin
     }
 }
 
@@ -379,7 +474,13 @@ pub enum RecordGroupRandomAccessLayout
     WholeGroup,
     /// Split sequence payloads by byte targets.
     ByteChunks,
-    /// Split sequence payloads on record boundaries.
+    /// Split long records by the configured byte target while
+    /// coalescing short records into the next power-of-two target.
+    /// This preserves fine-grained access to long sequences while
+    /// recovering compression across short records.
+    AdaptiveByteChunks,
+    /// Group short records into slabs, byte-splitting oversized
+    /// slabs.
     RecordSlabs,
 }
 
@@ -390,6 +491,7 @@ pub enum RecordGroupPreset
     Compact,
     Balanced,
     Random,
+    Adaptive,
     FastRandom,
 }
 
@@ -496,7 +598,7 @@ impl RecordGroupCompressionProfile
             metadata: CompressionConfig::new().with_compression_level(1),
             group_target_bytes: default_record_group_group_target_bytes(),
             sequence_chunk_bytes: 64 * 1024,
-            quality_chunk_bytes: 0,
+            quality_chunk_bytes: 64 * 1024,
             protein_sequence_chunk_bytes: 64 * 1024,
             protein_dict_sequence_chunk_bytes: 64 * 1024,
             record_slab_records: default_record_group_record_slab_records(),
@@ -515,12 +617,24 @@ impl RecordGroupCompressionProfile
             metadata: CompressionConfig::new().with_compression_level(1),
             group_target_bytes: default_record_group_group_target_bytes(),
             sequence_chunk_bytes: 32 * 1024,
-            quality_chunk_bytes: 0,
+            quality_chunk_bytes: 32 * 1024,
             protein_sequence_chunk_bytes: 32 * 1024,
             protein_dict_sequence_chunk_bytes: 32 * 1024,
             record_slab_records: default_record_group_record_slab_records(),
             random_access_layout: RecordGroupRandomAccessLayout::ByteChunks,
         }
+    }
+
+    pub fn adaptive() -> Self
+    {
+        let mut profile = Self::random();
+        profile.sequence_chunk_bytes = 48 * 1024;
+        profile.quality_chunk_bytes = 48 * 1024;
+        profile.protein_sequence_chunk_bytes = 48 * 1024;
+        profile.protein_dict_sequence_chunk_bytes = 48 * 1024;
+        profile.random_access_layout =
+            RecordGroupRandomAccessLayout::AdaptiveByteChunks;
+        profile
     }
 
     pub fn fast_random() -> Self
@@ -536,8 +650,8 @@ impl RecordGroupCompressionProfile
             qualities: zstd6,
             metadata: CompressionConfig::new().with_compression_level(1),
             group_target_bytes: default_record_group_group_target_bytes(),
-            sequence_chunk_bytes: default_record_group_sequence_chunk_bytes(),
-            quality_chunk_bytes: 0,
+            sequence_chunk_bytes: 32 * 1024,
+            quality_chunk_bytes: default_record_group_sequence_chunk_bytes(),
             protein_sequence_chunk_bytes: 0,
             protein_dict_sequence_chunk_bytes:
                 default_record_group_protein_dict_sequence_chunk_bytes(),
@@ -552,8 +666,27 @@ impl RecordGroupCompressionProfile
             RecordGroupPreset::Compact => Self::compact(),
             RecordGroupPreset::Balanced => Self::balanced(),
             RecordGroupPreset::Random => Self::random(),
+            RecordGroupPreset::Adaptive => Self::adaptive(),
             RecordGroupPreset::FastRandom => Self::fast_random(),
         }
+    }
+
+    /// Applies only geometry from a built-in layout preset.
+    pub fn apply_layout(&mut self, preset: RecordGroupPreset)
+    {
+        self.copy_layout_from(&Self::from_preset(preset));
+    }
+
+    fn copy_layout_from(&mut self, source: &Self)
+    {
+        self.group_target_bytes = source.group_target_bytes;
+        self.sequence_chunk_bytes = source.sequence_chunk_bytes;
+        self.quality_chunk_bytes = source.quality_chunk_bytes;
+        self.protein_sequence_chunk_bytes = source.protein_sequence_chunk_bytes;
+        self.protein_dict_sequence_chunk_bytes =
+            source.protein_dict_sequence_chunk_bytes;
+        self.record_slab_records = source.record_slab_records;
+        self.random_access_layout = source.random_access_layout.clone();
     }
 
     pub fn with_all_codecs(mut self, config: CompressionConfig) -> Self
@@ -720,6 +853,7 @@ impl CompressionProfile
             RecordGroupRandomAccessLayout::WholeGroup => 0,
             RecordGroupRandomAccessLayout::ByteChunks => 1,
             RecordGroupRandomAccessLayout::RecordSlabs => 2,
+            RecordGroupRandomAccessLayout::AdaptiveByteChunks => 3,
         }])
     }
 
@@ -750,6 +884,7 @@ impl CompressionProfile
             0 => RecordGroupRandomAccessLayout::WholeGroup,
             1 => RecordGroupRandomAccessLayout::ByteChunks,
             2 => RecordGroupRandomAccessLayout::RecordSlabs,
+            3 => RecordGroupRandomAccessLayout::AdaptiveByteChunks,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -904,20 +1039,31 @@ impl IndexCompressionProfile
 mod tests
 {
     use super::*;
-    use crate::libcompression::CompressionType;
+    use crate::libcompression::{CompressionTransform, CompressionType};
 
     #[test]
     fn test_parsing_compression_profile()
     {
-        // Load up compression_profiles/default.yaml
-        let _default_profile = serde_yml::from_str::<CompressionProfile>(
-            CompressionProfile::profile_yaml("default"),
-        )
-        .unwrap();
-        let _default_dna_profile = serde_yml::from_str::<CompressionProfile>(
-            CompressionProfile::profile_yaml("default_dna"),
-        )
-        .unwrap();
+        for name in [
+            "default",
+            "default_dna",
+            "fast",
+            "fastest",
+            "small",
+            "smallest",
+            "archive",
+            "archive_xz",
+            "archive_dna",
+        ] {
+            let yaml = CompressionProfile::profile_yaml(name);
+            assert!(
+                yaml.lines().any(|line| line == "record_groups:"),
+                "built-in profile {name} must declare record_groups explicitly"
+            );
+            serde_yml::from_str::<CompressionProfile>(yaml).unwrap_or_else(
+                |error| panic!("invalid {name} profile: {error}"),
+            );
+        }
     }
 
     #[test]
@@ -952,7 +1098,18 @@ mod tests
         assert!(CompressionProfileKind::Default.is_supported());
         assert!(CompressionProfileKind::DefaultDna.is_supported());
         assert!(CompressionProfileKind::ArchiveDna.is_supported());
-        assert!(!CompressionProfileKind::Custom.is_supported());
+        assert!(CompressionProfileKind::Custom.is_supported());
+        assert_eq!(
+            CompressionProfileKind::try_from_u8(255),
+            Some(CompressionProfileKind::Custom)
+        );
+        assert_eq!(CompressionProfileKind::try_from_u8(9), None);
+        assert_eq!(CompressionProfileKind::try_from_u8(254), None);
+        // Keep the pre-checked-parser, lossy helper source-compatible.
+        assert_eq!(
+            CompressionProfileKind::from_u8(9),
+            CompressionProfileKind::Custom
+        );
         assert_eq!(
             CompressionProfileKind::Default
                 .compatibility_matrix()
@@ -963,7 +1120,7 @@ mod tests
             CompressionProfileKind::Custom
                 .compatibility_matrix()
                 .description,
-            "Custom/unknown profile"
+            "Self-described custom profile"
         );
     }
 
@@ -973,6 +1130,7 @@ mod tests
         let compact = RecordGroupCompressionProfile::compact();
         let balanced = RecordGroupCompressionProfile::balanced();
         let random = RecordGroupCompressionProfile::random();
+        let adaptive = RecordGroupCompressionProfile::adaptive();
         let fast_random = RecordGroupCompressionProfile::fast_random();
 
         assert_eq!(
@@ -982,9 +1140,20 @@ mod tests
         assert_eq!(RecordGroupCompressionProfile::default(), balanced);
         assert_ne!(compact, balanced);
         assert_ne!(balanced, random);
+        assert_ne!(random, adaptive);
         assert_eq!(balanced.sequence_chunk_bytes, 64 * 1024);
+        assert_eq!(balanced.quality_chunk_bytes, 64 * 1024);
         assert_eq!(balanced.protein_sequence_chunk_bytes, 64 * 1024);
         assert_eq!(random.sequence_chunk_bytes, 32 * 1024);
+        assert_eq!(random.quality_chunk_bytes, 32 * 1024);
+        assert_eq!(adaptive.sequence_chunk_bytes, 48 * 1024);
+        assert_eq!(adaptive.quality_chunk_bytes, 48 * 1024);
+        assert_eq!(
+            adaptive.random_access_layout,
+            RecordGroupRandomAccessLayout::AdaptiveByteChunks
+        );
+        assert_eq!(fast_random.sequence_chunk_bytes, 32 * 1024);
+        assert_eq!(fast_random.quality_chunk_bytes, 128 * 1024);
         assert_eq!(
             fast_random.random_access_layout,
             RecordGroupRandomAccessLayout::RecordSlabs
@@ -992,6 +1161,195 @@ mod tests
         assert_eq!(
             fast_random.sequences.compression_type,
             CompressionType::LZ4
+        );
+
+        let archive = CompressionProfile::archive().record_groups;
+        assert_eq!(archive.sequences.compression_type, CompressionType::ZSTD);
+        assert_eq!(archive.sequences.compression_level, 22);
+        assert_eq!(archive.group_target_bytes, 4 * 1024 * 1024);
+        assert_eq!(
+            archive.random_access_layout,
+            RecordGroupRandomAccessLayout::WholeGroup
+        );
+        let archive_xz = CompressionProfile::archive_xz().record_groups;
+        assert_eq!(archive_xz.sequences.compression_type, CompressionType::XZ);
+        assert_eq!(archive_xz.sequences.compression_level, 9);
+        let archive_dna = CompressionProfile::archive_dna().record_groups;
+        assert_eq!(
+            archive_dna.sequences.pre_compression_transform,
+            CompressionTransform::Pack2BitMasked,
+        );
+    }
+
+    #[test]
+    fn adaptive_record_group_layout_roundtrips_in_profile_table()
+    {
+        let mut profile = CompressionProfile::preset_default();
+        profile.apply_record_group_layout(RecordGroupPreset::Adaptive);
+        let mut encoded = Vec::new();
+        profile.write_to_writer(&mut encoded).unwrap();
+        let decoded = CompressionProfile::read_from_reader(&mut &encoded[..])
+            .expect("read adaptive profile");
+        assert_eq!(decoded, profile);
+        assert_eq!(
+            decoded.record_groups.random_access_layout,
+            RecordGroupRandomAccessLayout::AdaptiveByteChunks
+        );
+    }
+
+    #[test]
+    fn built_in_v4_profiles_have_truthful_record_group_policies()
+    {
+        let default = CompressionProfile::preset_default().record_groups;
+        let default_dna = CompressionProfile::default_dna().record_groups;
+        assert_eq!(default, RecordGroupCompressionProfile::balanced());
+        assert_eq!(
+            default_dna.sequences.pre_compression_transform,
+            CompressionTransform::Pack2BitMasked
+        );
+        let mut default_dna_without_transform = default_dna.clone();
+        default_dna_without_transform
+            .sequences
+            .pre_compression_transform = CompressionTransform::None;
+        assert_eq!(default_dna_without_transform, default);
+
+        let fast = CompressionProfile::fast().record_groups;
+        assert_eq!(fast.sequences.compression_type, CompressionType::ZSTD);
+        assert_eq!(fast.sequences.compression_level, 1);
+        assert_eq!(fast.sequence_chunk_bytes, 128 * 1024);
+        assert_eq!(fast.quality_chunk_bytes, 128 * 1024);
+
+        let fastest = CompressionProfile::fastest().record_groups;
+        assert_eq!(fastest.sequences.compression_type, CompressionType::ZSTD);
+        assert_eq!(fastest.sequences.compression_level, -3);
+        assert_eq!(fastest.sequence_chunk_bytes, 256 * 1024);
+        assert_eq!(fastest.quality_chunk_bytes, 256 * 1024);
+        assert_eq!(fastest.protein_sequence_chunk_bytes, 0);
+
+        let small = CompressionProfile::small().record_groups;
+        assert_eq!(small.sequences.compression_type, CompressionType::ZSTD);
+        assert_eq!(small.sequences.compression_level, 9);
+        assert_eq!(small.group_target_bytes, 1024 * 1024);
+        assert_eq!(small.quality_chunk_bytes, 128 * 1024);
+        assert_eq!(small.protein_sequence_chunk_bytes, 256 * 1024);
+
+        let smallest = CompressionProfile::smallest().record_groups;
+        assert_eq!(smallest.sequences.compression_type, CompressionType::XZ);
+        assert_eq!(smallest.sequences.compression_level, 9);
+        assert_eq!(smallest.group_target_bytes, 2 * 1024 * 1024);
+        assert_eq!(smallest.quality_chunk_bytes, 512 * 1024);
+        assert_eq!(smallest.protein_sequence_chunk_bytes, 0);
+
+        let archive = CompressionProfile::archive().record_groups;
+        let archive_xz = CompressionProfile::archive_xz().record_groups;
+        let archive_dna = CompressionProfile::archive_dna().record_groups;
+        let profiles = [
+            default,
+            default_dna,
+            fast,
+            fastest,
+            small,
+            smallest,
+            archive,
+            archive_xz,
+            archive_dna,
+        ];
+        for left in 0..profiles.len() {
+            for right in (left + 1)..profiles.len() {
+                assert_ne!(profiles[left], profiles[right]);
+            }
+        }
+    }
+
+    #[test]
+    fn record_group_layout_override_preserves_lane_policies()
+    {
+        let mut profile = CompressionProfile::archive_dna();
+        profile.record_groups.sequences.compression_dict =
+            Some(vec![1, 2, 3, 4]);
+        let ids = profile.record_groups.ids.clone();
+        let headers = profile.record_groups.headers.clone();
+        let sequences = profile.record_groups.sequences.clone();
+        let qualities = profile.record_groups.qualities.clone();
+        let metadata = profile.record_groups.metadata.clone();
+
+        profile.apply_record_group_layout(RecordGroupPreset::Random);
+
+        assert_eq!(profile.record_groups.ids, ids);
+        assert_eq!(profile.record_groups.headers, headers);
+        assert_eq!(profile.record_groups.sequences, sequences);
+        assert_eq!(profile.record_groups.qualities, qualities);
+        assert_eq!(profile.record_groups.metadata, metadata);
+        assert_eq!(profile.record_groups.sequence_chunk_bytes, 32 * 1024);
+        assert_eq!(profile.record_groups.quality_chunk_bytes, 32 * 1024);
+        assert_eq!(
+            profile.record_groups.random_access_layout,
+            RecordGroupRandomAccessLayout::ByteChunks
+        );
+    }
+
+    #[test]
+    fn layout_overrides_retain_the_base_profile_kind()
+    {
+        let mut profile = CompressionProfile::archive_dna();
+        profile.apply_record_group_layout(RecordGroupPreset::FastRandom);
+        assert_eq!(profile.kind(), CompressionProfileKind::ArchiveDna);
+        assert_eq!(
+            profile.record_groups.sequences.pre_compression_transform,
+            CompressionTransform::Pack2BitMasked
+        );
+    }
+
+    #[test]
+    fn global_codec_override_preserves_geometry_and_transforms()
+    {
+        let mut profile = CompressionProfile::archive_dna();
+        let geometry = (
+            profile.record_groups.group_target_bytes,
+            profile.record_groups.sequence_chunk_bytes,
+            profile.record_groups.quality_chunk_bytes,
+            profile.record_groups.protein_sequence_chunk_bytes,
+            profile.record_groups.protein_dict_sequence_chunk_bytes,
+            profile.record_groups.record_slab_records,
+            profile.record_groups.random_access_layout.clone(),
+            profile.id_index.order,
+            profile.id_index.branch_factor,
+            profile.id_index.front_coded_restart,
+        );
+        profile.record_groups.sequences.compression_dict =
+            Some(vec![1, 2, 3, 4]);
+
+        profile.override_codecs(CompressionType::XZ, 6);
+
+        assert_eq!(
+            profile.record_groups.ids.compression_type,
+            CompressionType::XZ
+        );
+        assert_eq!(profile.record_groups.sequences.compression_level, 6);
+        assert_eq!(profile.data.sequence.compression_type, CompressionType::XZ);
+        assert_eq!(
+            profile.id_index.compression.compression_type,
+            CompressionType::XZ
+        );
+        assert_eq!(
+            profile.record_groups.sequences.pre_compression_transform,
+            CompressionTransform::Pack2BitMasked
+        );
+        assert!(profile.record_groups.sequences.compression_dict.is_none());
+        assert_eq!(
+            geometry,
+            (
+                profile.record_groups.group_target_bytes,
+                profile.record_groups.sequence_chunk_bytes,
+                profile.record_groups.quality_chunk_bytes,
+                profile.record_groups.protein_sequence_chunk_bytes,
+                profile.record_groups.protein_dict_sequence_chunk_bytes,
+                profile.record_groups.record_slab_records,
+                profile.record_groups.random_access_layout.clone(),
+                profile.id_index.order,
+                profile.id_index.branch_factor,
+                profile.id_index.front_coded_restart,
+            )
         );
     }
 }
