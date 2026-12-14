@@ -1,17 +1,18 @@
-# Introduction
-Sfasta is an indexed replacement for FASTA/Q with three main goals:
+# SFASTA
 
-- fast random access by sequence ID or ordinal
-- strong compression with the index included in the file
-- a clean programmatic API for batch retrieval and ML-style random window access
+SFASTA stores FASTA and FASTQ records in compressed, indexed archives.
 
-Version 0.4.0-rc.1 establishes the public archive baseline with container v1 and record-group v6. The optimized writer supports compact ID indexes, two-bit nucleotide sequences and optional rANS FASTQ qualities. [Format specification](FORMAT.md)
+- Look up a sequence by exact ID or input ordinal.
+- Store sequences, labels and qualities with independently configurable compression.
+- Fetch batches of records or sequence windows through the Rust and Python APIs.
+
+Version 0.4.0-rc.1 establishes the public archive baseline with container v1 and record-group v6. The optimized writer supports compact ID indexes, two-bit nucleotide sequences and optional rANS FASTQ qualities. [Format specification](https://jguhlin.github.io/sfasta/book/file_format.html)
 
 The default codec is ZSTD. Archive-oriented presets, DNA-specific transforms,
 and alternative codecs such as XZ and OpenZL are also supported.
 
-# Usage
 ## Installation
+
 For the release candidate, check out tag `v0.4.0-rc.1` and run `cargo install --locked --path sfa`. This installs the `sfa` CLI. The Linux binary bundle also includes the translator used by `sfa run`.
 
 To build the current checkout on Linux, install Rust 1.92, a C/C++ compiler,
@@ -27,11 +28,11 @@ the Python source distribution, a wheel built from that source, and SHA-256 chec
 ## Usage
 
 ### Compression
-To compress a file:
+
+Convert FASTA or gzipped FASTA with the same command.
+
 ```bash
 sfa convert MyFile.fasta
-
-#You can also convert directly from gzipped files:
 sfa convert MyFile.fasta.gz
 ```
 
@@ -49,7 +50,7 @@ You can benchmark this setting with:
 ```
 
 Compression profiles are supported. The built-in ones can be accessed with
-`--default-dna`, `--fast`, `--small`, `--smallest`, `--archive`, `--archive-dna`, `--archive-dna-rans`, and `--archive-xz`.
+`--default-dna`, `--fast`, `--fastest`, `--small`, `--smallest`, `--archive`, `--archive-dna`, `--archive-dna-rans`, and `--archive-xz`.
 ```bash
 sfa convert --default-dna ref.fna   # DNA-oriented default, random-access friendly
 sfa convert --fast reads.fastq
@@ -60,10 +61,9 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 ```
 `--default-dna` applies lossless masked 2-bit packing before Zstd and is
 intended for DNA references where random access still matters. The default
-profile also samples the input and automatically chooses masked 2-bit DNA or
-RNA packing when the alphabet supports it; case, ambiguity symbols, and T/U
-are restored exactly. Protein-like and densely escaped inputs remain
-untransformed. `--fast` and `--fastest` favor conversion/read speed,
+profile samples the input to select a lossless DNA or RNA transform when
+the alphabet supports it. Case, ambiguity symbols and T/U are restored exactly.
+Protein-like inputs use the byte codec directly. `--fast` and `--fastest` favor conversion/read speed,
 `--small` and `--smallest` favor size, and the archive family uses larger
 whole-group payloads for maximum ratio.
 
@@ -97,7 +97,7 @@ the archival DNA codecs for the other lanes. The smaller quality chunks
 limit how much must be decoded for random full-read retrieval. The
 `--rg-*` options override the chunk sizes. Reading these archives
 requires a SFASTA build with rANS support, enabled by default on Unix.
-[HTSCodecs license notices](python/LICENSE-HTSCODECS.md)
+[HTSCodecs license notices](https://github.com/jguhlin/sfasta/blob/main/python/LICENSE-HTSCODECS.md)
 
 `--experimental-quality-rans2` selects previous-two rANS for FASTQ
 quality scores. It trains one model from the file prefix and stores it inside
@@ -122,7 +122,7 @@ selected sequence compression profile.
 sfa convert --archive-dna-rans --experimental-quality-rans2-representative reads.fastq
 ```
 
-The [indexed FASTQ benchmark](bench_scripts/cram_windows/PAPER_BENCHMARK.md)
+The [indexed FASTQ benchmark](https://github.com/jguhlin/sfasta/blob/main/bench_scripts/cram_windows/PAPER_BENCHMARK.md)
 compares the quality choices at matched chunk geometry and includes sequence
 windows and full reads.
 
@@ -137,8 +137,9 @@ readers as the selected profile.
 sfa convert --archive --rg-random --raw-sequences transcripts.fa
 ```
 
-You can specify your own profile, using a template from [GitHub](https://github.com/jguhlin/sfasta) as an starting point:
-```
+To customize compression, copy a preset and pass the edited YAML to `sfa convert`. [Bundled profiles](https://github.com/jguhlin/sfasta/tree/main/libsfasta/compression_profiles)
+
+```bash
 sfa convert -p myprofile.yml reads.fastq
 ```
 
@@ -199,13 +200,31 @@ a time. Line wrapping continues correctly across frame boundaries, and a
 chromosome-sized record is never assembled in memory; peak export memory is
 bounded by group metadata, one compressed/decoded frame, and the output buffer.
 
-Query a file by sequence ID:
+### Exact IDs and subsequences
+
+`sfa faidx` takes exact record IDs and writes the matching sequences as FASTA.
+The ID is case-sensitive and ends at the first ASCII space in the input label.
+
 ```bash
 sfa faidx MyFile.sfasta Chr1
 sfa faidx --no-wrap MyFile.sfasta Chr1
 ```
 
-For large ID lists, pass a file or stdin:
+For a subsequence, the Python bindings accept zero-based, half-open
+coordinates. These calls retrieve bases 100 through 199 by ID or from the
+first record by ordinal, including when the window crosses compressed frames.
+[Python query API](https://github.com/jguhlin/sfasta/blob/main/python/README.md)
+
+```python
+import sfasta
+
+archive = sfasta.Sfasta("MyFile.sfasta")
+by_id = archive.get_sequence_slice("Chr1", 100, 200)
+by_ordinal = archive.get_sequence_window_by_index(0, 100, 200)
+```
+
+For large ID lists, pass a file or stdin.
+
 ```bash
 sfa faidx MyFile.sfasta --ids-file ids.txt
 cat ids.txt | sfa faidx MyFile.sfasta --stdin
@@ -254,7 +273,7 @@ target/release/sfa run -- samtools faidx reference.fa.sfasta chr1:200001-201000
 Keep `sfa` and `libsfasta_translator.so` from the same build side by side.
 Use `sfa run --preload PATH -- COMMAND …` for a separately installed shim.
 The host needs FUSE, access to `/dev/fuse`, and permission to mount with
-`fusermount3`. See the [compatibility suite and runtime options](preload/README.md).
+`fusermount3`. See the [compatibility suite and runtime options](https://github.com/jguhlin/sfasta/blob/main/preload/README.md).
 
 ## Requirements
 Sfasta is written in Rust and should work anywhere current Rust toolchains and
@@ -335,27 +354,16 @@ bases per byte plus a separate ambiguity bitmap. Both input-order and
 physical-order variants keep row validity explicit, avoid loading sequence IDs,
 and work independently of the underlying byte codec.
 
-The optional `pack2_bit_masked`, `pack2_bit_masked_rna`, `pack2_bit_npos`, and
-`pack3_bit` transforms run before the byte codec. Both masked 2-bit variants
-preserve ambiguity bytes, mixed `T/U`, and lowercase soft-masking exactly; the
-RNA variant packs uppercase `U` directly instead of storing it as an escape.
+Nucleotide transforms run before the byte codec. The writer can select
+`pack2_bit_runs` for DNA with long lowercase stretches or repeated ambiguity
+symbols. [Two-bit DNA with edit runs](https://jguhlin.github.io/sfasta/book/file_format.html#two-bit-dna-with-edit-runs)
+
+The `pack2_bit_masked` and `pack2_bit_masked_rna` transforms
+preserve ambiguity bytes, mixed `T/U` and lowercase soft-masking exactly.
+The RNA variant packs uppercase `U` directly.
 Automatic nucleotide detection selects the RNA variant for U-dominant input.
 Plain 2-bit and N-position 2-bit reject alphabets they cannot represent
 losslessly.
-
-Compression can be set per store through YAML profiles. IDs are interpreted
-from FASTA/Q records as the first token before the first space, for example:
-
-```
->Chr1 This is the chromosome
-
----BOTTOM---
->Chr1 This is the chromosome
-^---^ ^--------------------^
- ID    Header
-```
-
-The same rule applies for FASTQ.
 
 ## Data Types Supported
 
@@ -463,11 +471,11 @@ marker and current code hard-fails on unsupported older layouts.
 `samtools faidx` is the most familiar baseline for indexed FASTA lookup. It is
 not a perfect apples-to-apples comparison, but it is a practical one.
 
-# File Format
-See:
+## File format
 
-- `book/src/file_format.md`
-- `libsfasta/src/format.md`
-- `libsfasta/src/formats/sfasta.rs`
+The repository’s `FORMAT.md` gives byte offsets for the container, record groups and
+indexes, plus a worked subsequence lookup. The reader guide explains which
+tables each query needs. [File format specification](https://jguhlin.github.io/sfasta/book/file_format.html) ·
+[How readers locate records](https://jguhlin.github.io/sfasta/book/structs.html)
 
 ![Genomics Aotearoa](./static/genomics-aotearoa.png)

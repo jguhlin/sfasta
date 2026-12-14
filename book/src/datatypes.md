@@ -1,30 +1,19 @@
-# Datatypes
+# Record data and metadata
 
-SFASTA stores each component as a dedicated data type with compact, binary
-serialization.
+A group stores IDs, header suffixes, sequences and FASTQ qualities in separate
+byte lanes. Each record contributes its bytes to each lane in input order.
+The converter splits a FASTA or FASTQ label at the first ASCII space. For
+`>chr1 reference chromosome`, the ID is `chr1` and the suffix is
+`reference chromosome`.
 
-## Stream Stores
-- `BytesBlockStore`  
-  Compressed chunked container for generic byte payloads.
-- `StringBlockStore`  
-  Specialization of `BytesBlockStore` used for UTF-8 strings (IDs and headers).
-- `SeqLocsStore`  
-  Sequence location map for each record (`SeqLoc`), indexed by ordinal.
-- `Masking`  
-  Stores masking instructions as compact bit-packed data.
+Record metadata stores four lengths per record, one for each lane. For an
+ID lookup, the reader uses the ID lengths to extract and compare candidate
+IDs. For a subsequence query by ordinal, it only needs sequence lengths.
+When every sequence in a group has the same length, multiplying the local
+record index by that length gives its start. Variable-length groups carry
+a separate sequence-length frame.
 
-## Index Types
-- `IdIndex`  
-  On-disk B+ tree over sequence IDs for exact-match lookup.
-- `PagedArray`  
-  Fixed-width, page-oriented index used for dense integer keys
-  (block offsets and seqloc boundaries).
-
-## Location Metadata
-- `Directory`, `Parameters`, `Metadata` (in `datatypes/simple`)  
-  Global file header metadata and directory offsets.
-
-## Related Format Sections
-- [Format Overview](./file_format.md)
-- [Compressed Blocks](./datatypes/compressed_blocks.md)
-- [Block Index / PagedArray](./block_index.md)
+The sequence and quality lanes have independent chunk tables. A compression
+profile can choose different codecs and chunk sizes for them. Case and
+ambiguity symbols are part of the sequence data and can be represented by a
+lossless nucleotide transform. See [codec configurations and sequence transforms](file_format.md#codec-configurations-and-sequence-transforms).

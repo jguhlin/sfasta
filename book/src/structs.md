@@ -1,28 +1,19 @@
-# Structs
+# How readers locate records
 
-## `DirectoryOnDisk` / `Directory`
-Core container pointers at file start:
+The container directory identifies the record-group section. Its header
+(`SFRG`) gives the record count, the lane codecs and the offsets of the
+group table and indexes. Each row in the group table covers a consecutive
+range of record ordinals.
 
-- stream offsets for sequences, IDs, headers, masking, scores
-- seqloc and id-index locations
-- optional reserved fields
+| Request | What the reader needs |
+| --- | --- |
+| Exact ID | Hash the ID, read its bucket, then compare the full ID for matching fingerprints. The resulting ordinal identifies the group and record. |
+| Subsequence by ordinal | Locate the group and the record's span in the sequence lane. The sequence chunk table identifies the frames that overlap the window. |
+| Full FASTQ record | Use the four per-record lengths to locate the ID, header suffix, sequence and qualities in their respective lanes. |
+| Sequence length | Use the fixed length from the group row, the optional paged length index or the group's sequence-length metadata. |
+| Sequential export | Walk the groups in input order. Sequence and quality chunk sizes may differ. |
+| Space usage | Read the checksummed accounting footer. The CLI also provides an exact scan with `sfa stats --exact`. |
 
-## `Parameters`
-Encoding-time settings written into file header, currently centered on block size.
-
-## `Metadata`
-Optional user-facing metadata fields (authoring, provenance, timestamp).
-
-## `BPlusTree` artifacts
-- `BPlusTreeMeta`  
-  Layout and page-count metadata loaded before node pages.
-- `IdIndex` / `PageMeta`  
-  Runtime structures for traversing and decoding index pages.
-
-## `SeqLoc` / `Loc` / `SeqLocsStore`
-- `SeqLoc` describes where a sequence resides across one or more blocks.
-- `Loc` stores `(block, start, len)` for a span.
-- `SeqLocsStore` stores a dense vector of `SeqLoc` boundaries and payload.
-
-## `CompressionConfig`
-Per-stream codec policy (type + level + optional transform/dictionary settings).
+An archive created with `--sequence-only` omits the ID text, header suffixes
+and ID hash index. Input ordinals still identify records. The layout of each
+table and the lookup arithmetic are in the [file format specification](file_format.md).

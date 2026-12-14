@@ -1,20 +1,15 @@
-# About
+# About SFASTA
 
-SFASTA is an immutable container format for FASTA/Q style sequence data.
+SFASTA stores FASTA and FASTQ records in an immutable, indexed archive. Records
+keep their input order. A reader can look up an exact ID, fetch a sequence
+window by ordinal or export the whole archive in order. Sequence bytes retain
+their case and ambiguity symbols, and FASTQ records retain their quality scores.
 
-The core goals are:
+The 0.4.0-rc.1 writer produces container version 1 with record-group version 6.
+Groups hold consecutive records. Sequence and quality bytes are split into
+independently compressed frames, so a window into a long read or chromosome
+can touch just the frames that cover it.
 
-- fast random-access lookups by sequence ID
-- competitive compression with user-configurable profiles
-- clean Rust API for both sync and async readers
-- practical support for large modern datasets (genomes, proteins, long-read sets)
-
-Unlike tarball-style formats, SFASTA stores:
-
-- compressed stream blocks for sequence, IDs, headers, masking, and optional scores
-- a compact in-file index for locating sequence metadata quickly
-- an explicit directory table so readers can jump directly to each component
-
-The design intentionally avoids mutable-in-place index updates.
-Files are written once and treated as immutable containers optimized for read-heavy
-workloads.
+- For byte offsets, encodings and version numbers, use the [file format specification](file_format.md).
+- For the steps involved in a query, see [how readers locate records](structs.md).
+- For a worked example of a window that crosses a frame boundary, see [compressed frames](datatypes/compressed_blocks.md).

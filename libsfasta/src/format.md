@@ -1,49 +1,15 @@
-# SFASTA File Format
+# SFASTA file format
 
-The canonical format reference for this crate is `FORMAT.md`.
-This file captures the same structure with crate-path-level pointers.
+The 0.4.0-rc.1 writer emits container version 1 with record-group version 6.
+The [file format specification](../../FORMAT.md) defines the byte layout,
+codec identifiers, indexes and subsequence coordinates.
 
-## Layout
-At file start:
+To trace a read through the crate, start with `formats/sfasta.rs`, which
+opens the container and follows the directory's `sequences_loc` pointer.
+`record_group/section_reader.rs` opens the record-group section and reads
+its group and index metadata. `record_group/writer.rs` and
+`record_group/writer/encoder.rs` show how those sections and their frames
+are written.
 
-1. `b"sfasta"` (6 bytes)
-2. `u64` format version (`1` for v1/current code)
-3. `u8` compression-profile kind
-4. `DirectoryOnDisk` (10 × `u64`)
-5. `Parameters` (`block_size`)
-6. `Metadata`
-
-After the header, sections are laid out by directory offsets:
-
-- `index_loc`: ID B+ tree index (`IdIndex`)
-- `seqlocs_loc`: `SeqLocsStore` (location index + payload)
-- `sequences_loc`: `BytesBlockStore` (sequence payload blocks)
-- `ids_loc`: `StringBlockStore` for sequence IDs
-- `headers_loc`: `StringBlockStore` for FASTA headers
-- `masking_loc`: `Masking` stream blocks
-- optional `scores_loc`, `flags_loc`, `signals_loc`, `modifications_loc` (often `0`)
-
-All stream stores use shared patterns:
-
-- stream header: compression config + `block_locations_pos` + block size
-- compressed stream blocks
-- `PagedArray` of fixed-width block offsets for stream lookup
-
-## ID Index
-
-`IdIndex` is serialized as an on-disk B+ tree (`libsfasta/src/index/build.rs`) and
-loaded through `formats/sfasta.rs`. IDs are stored in key order and support front-
-coded string leaves for dense FASTA IDs.
-
-## SeqLocs
-
-`SeqLocsStore` stores per-sequence location vectors in one payload section plus a
-`PagedArray<OffsetOnly>` index for O(1) ordinal-to-boundary lookup.
-
-## Async and Sync Lookup
-
-Search is implemented via the I/O-free state machine in
-`libsfasta/src/index/search.rs`:
-
-- sync readers call `SearchCursor` + manual page loading
-- async readers call `search_with_loader` for runtime-agnostic async traversal
+The B+ tree under `index/` and the sequence-location store under
+`datatypes/seq_loc.rs` belong to the legacy stream layout.

@@ -1,48 +1,21 @@
-# PagedArray Index
+# Legacy stream block index
 
-`PagedArray<T: FixedWidthValue>` is the fixed-width index used for stream blocks and
-seqloc boundaries.
+The legacy stream layout uses `PagedArray<OffsetOnly>` to index byte-store
+blocks and sequence-location boundaries. Record-group archives use a
+[group table and per-lane chunk tables](file_format.md#section-header-and-group-table).
 
-It replaces unbounded vectors for hot-path offsets with compact, page-oriented
-metadata and direct arithmetic index math.
+## Serialized array
 
-## Why It Exists
-For a dense key space (`0..N-1`), random access should be O(1).
-`PagedArray` stores page metadata so the runtime can jump directly to the page and
-slot.
+The header starts with the little-endian u32 value `0x50414745`. Three u64
+values give the number of items per page, the total item count and the page
+count. A u8 compression marker follows. Zero selects raw pages. One is
+followed by a u8 codec and an i8 compression level.
 
-## Serialized Shape
+Next come the 32-byte page descriptors. Each stores a page index (u64),
+starting key (u64), item count (u32), byte offset (u64) and byte length
+(u32). The concatenated page payloads follow the descriptors. Each byte
+offset is relative to the start of this payload area.
 
-1. `magic` (`u32`, `0x5041_4745`)
-2. `logical_items_per_page` (`u64`)
-3. `len` (`u64`)
-4. `page_count` (`u64`)
-5. optional compression marker (`u8` + config)
-6. `page_count` × page descriptors
-7. concatenated compressed or raw page payloads
-
-## Page Descriptor
-
-Each entry stores:
-
-- `page_index` (`u64`)
-- `start_key` (`u64`)
-- `item_count` (`u32`)
-- `byte_offset` (`u64`)
-- `byte_len` (`u32`)
-
-`byte_offset`/`byte_len` point to the payload segment in the concatenated page
-stream.
-
-## Read/Write Path
-
-- Writer fills values and flushes each full page.
-- Page payloads are optionally compressed (e.g. ZSTD).
-- Reader validates keys per page and returns `T` values directly from decoded page bytes.
-
-## Typical Uses in SFASTA
-
-- Block-location indexes for `BytesBlockStore` stores (sequence IDs, headers, raw
-  sequence bytes, etc.)
-- `SeqLocsStore` boundary index
-- Any fixed-width on-disk mapping from contiguous integer key to payload offset
+For a dense key, divide by the number of items per page to select the
+descriptor. Subtract the descriptor's starting key to get the slot in
+the decoded fixed-width page.

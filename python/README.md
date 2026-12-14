@@ -15,9 +15,29 @@ or:
 python -m pip install -e python
 ```
 
-## API
+## Looking up a sequence or subsequence
+
+Create `example.sfasta` from the two-record FASTA in the specification.
+These queries all refer to the second record, `beta`. [Example archive](https://github.com/jguhlin/sfasta/blob/main/FORMAT.md#reading-a-subsequence)
 
 ```python
+import sfasta
+
+f = sfasta.Sfasta("example.sfasta")
+assert f.get_sequence("beta") == b"NNuacg"
+assert f.get_sequence_slice("beta", 1, 5) == b"Nuac"
+assert f.get_sequence_window_by_index(1, 1, 5) == b"Nuac"
+```
+
+Ordinals and coordinates start at zero. Both window methods include the start
+and exclude the end. A window extending beyond the sequence is clipped. An
+empty window on an existing record returns `b""`. A missing ID or ordinal
+returns `None`. Windows can span compressed frames.
+
+## Batch queries and reader settings
+
+```python
+import numpy as np
 import sfasta
 
 f = sfasta.Sfasta("/path/to/genome.sfasta")
@@ -28,7 +48,7 @@ f.sequence_count()   # same, explicit name for data-loader code
 f.set_decoded_lane_cache_max_bytes(16 * 1024 * 1024)
 f.decoded_lane_cache_max_bytes()  # per-lane bytes, or None for legacy
 f.set_ordinal_length_cache_max_bytes(8 * 1024 * 1024)
-f.ordinal_length_cache_max_bytes()  # None when the sidecar was omitted
+f.ordinal_length_cache_max_bytes()  # None when the embedded length index was omitted
 f.sequence_len_by_index(0)  # int | None
 f.sequence_lens_by_index([0, 1, 2])  # list[int|None]
 f.eligible_indices_by_min_len(1000)  # list[int]
@@ -42,10 +62,10 @@ f.sample_sequence_windows_from_length_pool_parallel(
     seed=7,
     threads=8,
 )
-f.get_sequence("chr1")  # bytes
+f.get_sequence("chr1")  # bytes | None
 f.get_sequences(["chr1", "chr2"])  # list[bytes|None]
 f.get_sequences_parallel(["chr1", "chr2"], threads=8, async_mode=True)
-f.get_sequence_slice("chr1", 100, 200)  # bytes
+f.get_sequence_slice("chr1", 100, 200)  # bytes | None
 f.get_sequence_slices([("chr1", 100, 200), ("chr2", 0, 31)])  # list[bytes|None]
 f.get_sequence_slices_parallel([("chr1", 100, 200)], threads=8, async_mode=True)
 f.get_sequence_window_by_index(0, 100, 200)  # bytes|None

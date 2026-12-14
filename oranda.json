@@ -1,7 +1,7 @@
 {
     "project": {
         "name": "SFASTA",
-        "version": "0.4.0",
+        "version": "0.4.0-rc.1",
         "description": "Smaller genomic and protein sequence files with fast random access",
         "homepage": "https://jguhlin.github.io/sfasta",
         "repository": "https://github.com/jguhlin/sfasta"
