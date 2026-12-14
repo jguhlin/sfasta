@@ -4299,6 +4299,73 @@ impl RecordGroupStore
         result
     }
 
+    pub(crate) fn text_record_metadata<R: Read + Seek>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+        label: &mut Vec<u8>,
+    ) -> io::Result<(u32, u32)> {
+        let group_index = self.group_index_for_ordinal(ordinal)?;
+        let local = (ordinal - self.groups[group_index].first_ordinal) as usize;
+        let group = self.load_group_core(input, group_index)?;
+        let record = group.records[local];
+        label.clear();
+        label.extend_from_slice(slice(
+            &group.ids,
+            record.id_start,
+            record.id_len,
+        ));
+        if record.header_len > 0 {
+            label.push(b' ');
+            label.extend_from_slice(slice(
+                &group.headers,
+                record.header_start,
+                record.header_len,
+            ));
+        }
+        Ok((record.sequence_len, record.quality_len))
+    }
+
+    pub(crate) fn quality_window<R: Read + Seek>(
+        &mut self,
+        input: &mut R,
+        ordinal: u32,
+        start: u32,
+        end: u32,
+    ) -> io::Result<Vec<u8>> {
+        let group_index = self.group_index_for_ordinal(ordinal)?;
+        let local = (ordinal - self.groups[group_index].first_ordinal) as usize;
+        let codec = self.codecs.qualities.clone();
+        let mut cache = std::mem::take(&mut self.decoded_quality_chunks);
+        let mut scratch = std::mem::take(&mut self.compressed_scratch);
+        let result = (|| {
+            let group = self.load_group_core(input, group_index)?;
+            let record = group.records[local];
+            if start > end || end > record.quality_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid quality range",
+                ));
+            }
+            if start == end {
+                return Ok(Vec::new());
+            }
+            cache.prepare(group_index, group.quality_chunks.len());
+            read_lane_range_cached(
+                input,
+                &codec,
+                &group.quality_chunks,
+                record.quality_start + start,
+                end - start,
+                &mut cache,
+                &mut scratch,
+            )
+        })();
+        self.decoded_quality_chunks = cache;
+        self.compressed_scratch = scratch;
+        result
+    }
+
     pub fn write_fasta_range<R, W>(
         &mut self,
         input: &mut R,
@@ -7959,6 +8026,40 @@ mod tests
         let store = RecordGroupStore::from_reader(&mut input, section_offset)
             .expect("open packed fixed-window fixture");
         (input, store, sequence)
+    }
+
+    #[test]
+    fn text_index_and_window_touch_only_required_sequence_chunks() {
+        let chunk_len = 32 * 1024;
+        let (mut input, mut store, sequence) =
+            packed_fixed_window_fixture(chunk_len, 128);
+        let mut label = Vec::new();
+        assert_eq!(
+            store
+                .text_record_metadata(&mut input, 0, &mut label)
+                .unwrap(),
+            (sequence.len() as u32, 0),
+        );
+        assert_eq!(label, b"sequence");
+        assert!(store.decoded_sequence_chunks.chunks.is_empty());
+
+        let chunks = &store
+            .load_group_sequence_core(&mut input, 0)
+            .unwrap()
+            .sequence_chunks;
+        assert_eq!(chunks.len(), 128);
+        let index = 100;
+        let chunk = chunks[index].clone();
+        let start = chunk.uncompressed_start + 7;
+        let end = start + 51;
+        input.reset_counts();
+        assert_eq!(
+            store
+                .sequence_window_by_ordinal(&mut input, 0, start, end)
+                .unwrap(),
+            Some(sequence[start as usize..end as usize].to_vec()),
+        );
+        assert_eq!(input.bytes_read as u64, u64::from(chunk.compressed_len));
     }
 
     #[test]

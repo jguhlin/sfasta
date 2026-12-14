@@ -35,3 +35,31 @@ jobs:
             --locked --profile dev --interpreter "$wheel_python" --out "$wheel_test_dir/wheels"
           "$wheel_python" -m pip install --no-deps "$wheel_test_dir"/wheels/sfasta-*.whl
           SFASTA_TEST_INSTALLED=1 "$wheel_python" -m unittest python/tests/test_sfasta_bindings.py
+
+  fuse_integration:
+    name: SFASTA FUSE compatibility
+    runs-on: ubuntu-24.04
+    env:
+      SFASTA_TEST_FUSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FUSE and workflow tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libclang-dev zlib1g-dev fuse3 minimap2 samtools
+          test -c /dev/fuse || sudo modprobe fuse
+          test -r /dev/fuse && test -w /dev/fuse
+          minimap2 --version
+          samtools --version
+      - run: rustup toolchain install 1.92 --profile minimal
+      - uses: swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p sfasta -p preload
+      - run: target/release/sfa run -- /bin/true
+      - run: cargo test --release --locked -p sfasta --test preload_integration
+      - run: cargo test --release --locked -p libsfasta text_index_and_window_touch_only_required_sequence_chunks
+      - name: Package the verified CLI and translator
+        run: tar -C target/release -czf sfasta-linux-glibc.tar.gz sfa libsfasta_translator.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sfasta-linux-glibc
+          path: sfasta-linux-glibc.tar.gz

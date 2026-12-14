@@ -50,7 +50,15 @@ yaml_serde = "0.10.7"
 
 # Unix only
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32.0", features = ["fs"] }
+nix = { version = "0.32.0", features = ["fs", "socket", "uio"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+fuser = { version = "=0.16.0", features = ["abi-7-31"] }
+libloading = "0.8"
+libc = "0.2"
+signal-hook = "0.3"
+tempfile = "3"
+binseq = { version = "=0.9.0", default-features = false, features = ["anyhow"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 binseq = { version = "=0.9.0", default-features = false, features = ["anyhow"] }

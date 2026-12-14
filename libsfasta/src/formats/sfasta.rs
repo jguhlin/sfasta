@@ -3164,6 +3164,101 @@ impl<'sfa> Sfasta<'sfa>
         self.write_fasta_range(writer, 0, total, line_length)
     }
 
+    /// Fill the unwrapped FASTA/FASTQ record label and return the sequence
+    /// and quality lengths without decoding either payload.
+    pub fn text_record_metadata(
+        &mut self,
+        ordinal: u32,
+        label: &mut Vec<u8>,
+    ) -> Result<(u32, u32), &'static str> {
+        if let Some(groups) = self.record_groups.as_mut() {
+            let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+            return groups
+                .text_record_metadata(&mut *buf, ordinal, label)
+                .map_err(|_| "Unable to decode record metadata");
+        }
+
+        let loc = self.get_seqloc(ordinal as usize)?.ok_or("Missing record")?;
+        let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+        let ids = self.ids.as_mut().ok_or("Missing id store")?;
+        let (first, bytes, ranges) =
+            ids.page_records_from_ordinal(&mut *buf, ordinal)?;
+        let &(start, len) =
+            ranges.get((ordinal - first) as usize).ok_or("Missing id")?;
+        label.clear();
+        label.extend_from_slice(
+            &bytes[start as usize..start as usize + len as usize],
+        );
+        if loc.has_headers() {
+            label.push(b' ');
+            self.headers.as_mut().ok_or("Missing header store")?.append(
+                &mut *buf,
+                loc.get_headers(),
+                label,
+            );
+        }
+        let scores = if loc.has_fixed_scores() {
+            loc.fixed_scores_len
+        } else {
+            loc.get_scores()
+                .iter()
+                .try_fold(0u32, |len, loc| len.checked_add(loc.len))
+                .ok_or("Quality length overflow")?
+        };
+        Ok((
+            u32::try_from(loc.len()).map_err(|_| "Sequence length overflow")?,
+            scores,
+        ))
+    }
+
+    /// Retrieve a half-open, ordinal-addressed quality-score window.
+    pub fn get_quality_window_by_ordinal(
+        &mut self,
+        ordinal: u32,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<u8>, &'static str> {
+        if let Some(groups) = self.record_groups.as_mut() {
+            let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+            return groups
+                .quality_window(&mut *buf, ordinal, start, end)
+                .map_err(|_| "Unable to decode record-group quality window");
+        }
+
+        let loc = self.get_seqloc(ordinal as usize)?.ok_or("Missing record")?;
+        let locs = loc.score_locs(self.get_block_size());
+        let mut buf = self.buf.as_ref().unwrap().write().unwrap();
+        let store = self.scoresblocks.as_mut().ok_or("Missing score store")?;
+        if start > end {
+            return Err("Invalid quality range");
+        }
+        let mut out = Vec::new();
+        let mut offset = 0u32;
+        for loc in locs {
+            let next = offset
+                .checked_add(loc.len)
+                .ok_or("Quality length overflow")?;
+            let from = start.max(offset);
+            let to = end.min(next);
+            if from < to {
+                store.append_loc(
+                    &mut *buf,
+                    &loc.slice(from - offset..to - offset),
+                    &mut out,
+                );
+            }
+            if end <= next {
+                return Ok(out);
+            }
+            offset = next;
+        }
+        if end == offset {
+            Ok(out)
+        } else {
+            Err("Invalid quality range")
+        }
+    }
+
     /// Stream a contiguous ordinal range as FASTA to the provided
     /// writer.
     pub fn write_fasta_range<W>(
