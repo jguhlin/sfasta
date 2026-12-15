@@ -141,6 +141,7 @@ enum Commands
 {
     /// Export archive records as FASTA or FASTQ
     View(view::ViewArgs),
+    /// List record IDs in archive order
     List
     {
         input: String,
@@ -148,12 +149,16 @@ enum Commands
         #[clap(long)]
         strict: bool,
     },
+    /// Fetch records by exact ID and write FASTA in request order
     Faidx(faidx::FaidxArgs),
+    /// Convert FASTA or FASTQ to a compressed SFASTA archive
     Convert(convert::ConvertArgs),
+    /// Reserved command (unavailable in this release)
     Summarize
     {
         input: String
     },
+    /// Report archive size and space used by each component
     Stats
     {
         /// Rescan every record-group lane directory and verify the
@@ -162,14 +167,17 @@ enum Commands
         exact: bool,
         input: String,
     },
+    /// Reserved command (unavailable in this release)
     Bp
     {
         input: String
     },
+    /// Reserved command (unavailable in this release)
     Index
     {
         input: String
     },
+    /// Reserved command (unavailable in this release)
     Split
     {
         input: String,
@@ -179,6 +187,7 @@ enum Commands
         #[clap(short, long)]
         length_mode: bool,
     },
+    /// Run a tool with seekable FASTA/FASTQ on Linux with glibc and FUSE
     Run
     {
         /// Path to the matching translator library. Defaults to the

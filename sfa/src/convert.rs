@@ -115,8 +115,7 @@ pub(super) struct ConvertArgs {
     #[clap(long)]
     rg_fast_random: bool,
 
-    /// Block size for sequence blocks in kb
-    /// 512 (512kbp) is the default
+    /// Record-group target in KiB (512 for the default profile)
     #[clap(short, long)]
     blocksize: Option<u32>,
 

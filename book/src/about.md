@@ -10,6 +10,8 @@ Groups hold consecutive records. Sequence and quality bytes are split into
 independently compressed frames, so a window into a long read or chromosome
 can touch just the frames that cover it.
 
+- To convert, query and export two FASTQ reads, follow the [CLI quickstart](cli.md).
+- To fetch subsequences or batches in an application, see [Python queries](python.md) or [Rust queries](rust.md).
 - For byte offsets, encodings and version numbers, use the [file format specification](file_format.md).
 - For the steps involved in a query, see [how readers locate records](structs.md).
 - For a worked example of a window that crosses a frame boundary, see [compressed frames](datatypes/compressed_blocks.md).

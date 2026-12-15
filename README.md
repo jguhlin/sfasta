@@ -11,6 +11,12 @@ Version 0.4.0-rc.1 establishes the public archive baseline with container v1 and
 The default codec is ZSTD. Archive-oriented presets, DNA-specific transforms,
 and alternative codecs such as XZ and OpenZL are also supported.
 
+The quickstart converts two FASTQ reads, retrieves them by ID and exports
+their quality scores. The Python and Rust guides use the same records for
+subsequence and batch queries. [CLI quickstart](https://jguhlin.github.io/sfasta/book/cli.html) ·
+[Python queries](https://jguhlin.github.io/sfasta/book/python.html) ·
+[Rust queries](https://jguhlin.github.io/sfasta/book/rust.html)
+
 ## Installation
 
 For the release candidate, check out tag `v0.4.0-rc.1` and run `cargo install --locked --path sfa`. This installs the `sfa` CLI. The Linux binary bundle also includes the translator used by `sfa run`.
@@ -63,24 +69,26 @@ sfa convert --archive-xz reads.fastq # xz + large blocks
 intended for DNA references where random access still matters. The default
 profile samples the input to select a lossless DNA or RNA transform when
 the alphabet supports it. Case, ambiguity symbols and T/U are restored exactly.
-Protein-like inputs use the byte codec directly. `--fast` and `--fastest` favor conversion/read speed,
-`--small` and `--smallest` favor size, and the archive family uses larger
-whole-group payloads for maximum ratio.
+Protein-like inputs use the byte codec directly. `--fast` and `--fastest`
+favor conversion speed. `--small` and `--smallest` favor size.
 
-Current record-group policy summary:
+The group target controls how much data is collected together. Chunk size
+controls the independently compressed unit read for a window. The table
+gives targets for nucleotide sequence and FASTQ quality data. Short protein
+records can use different chunk targets.
 
-| Preset | Sequence codec | Group target | Access policy |
+| Preset | Sequence codec | Group target | Sequence / quality chunk target |
 | --- | --- | ---: | --- |
-| `default` | Zstd 3 | 512 KiB | balanced 64 KiB chunks |
-| `default-dna` | Zstd 3 + masked 2-bit | 512 KiB | balanced 64 KiB chunks |
-| `fast` | Zstd 1 | 128 KiB | finer random access |
-| `fastest` | Zstd -3 | 256 KiB | conversion speed first |
-| `small` | Zstd 9 | 1 MiB | compression first |
-| `smallest` | XZ 9 | 2 MiB | size first |
-| `archive` | Zstd 22 | 4 MiB | whole-group compression |
-| `archive-dna` | Zstd 22 + masked 2-bit | 4 MiB | whole-group compression |
-| `archive-dna-rans` | Zstd 22 + masked 2-bit | 512 KiB | 32 KiB sequence chunks, 8 KiB rANS quality chunks |
-| `archive-xz` | XZ 9 | 4 MiB | whole-group compression |
+| `default` | Zstd 3 | 512 KiB | 64 KiB / 64 KiB |
+| `default-dna` | Zstd 3 + masked 2-bit | 512 KiB | 64 KiB / 64 KiB |
+| `fast` | Zstd 1 | 512 KiB | 128 KiB / 128 KiB |
+| `fastest` | Zstd -3 | 512 KiB | 256 KiB / 256 KiB |
+| `small` | Zstd 9 | 1 MiB | 128 KiB / 128 KiB |
+| `smallest` | XZ 9 | 2 MiB | 512 KiB / 512 KiB |
+| `archive` | Zstd 22 | 4 MiB | whole lane within each group |
+| `archive-dna` | Zstd 22 + masked 2-bit | 4 MiB | whole lane within each group |
+| `archive-dna-rans` | Zstd 22 + masked 2-bit | 512 KiB | 32 KiB / 8 KiB (rANS) |
+| `archive-xz` | XZ 9 | 4 MiB | whole lane within each group |
 
 The independent `--rg-compact`, `--rg-balanced`, `--rg-random`,
 `--rg-adaptive`, and `--rg-fast-random` flags change only
@@ -163,9 +171,10 @@ value is in KiB.
 sfa convert --blocksize 8192 MyFile.fasta
 ```
 
-For ML corpora whose sample order is tracked separately, IDs and header
-suffixes can be omitted while retaining ordinal, length, batch, and window
-access:
+Use `--noindex` to keep the record labels for listing and export while
+omitting the ID hash index. Use `--sequence-only` when sample identity is
+tracked by input order. It omits IDs, header suffixes and the ID index,
+while retaining ordinal windows and FASTQ qualities.
 
 ```bash
 sfa convert --sequence-only training.fasta
@@ -195,10 +204,10 @@ sfa view --fastq reads.sfasta
 sfa view --fastq --threads 8 reads.sfasta
 ```
 
-For record-group files, FASTA output decodes and writes one sequence frame at
-a time. Line wrapping continues correctly across frame boundaries, and a
-chromosome-sized record is never assembled in memory; peak export memory is
-bounded by group metadata, one compressed/decoded frame, and the output buffer.
+The single-thread FASTA exporter streams chromosome-sized records a frame
+at a time. Parallel export keeps output in input order and uses additional
+buffers for its workers. FASTQ export writes the stored quality characters
+and a bare `+` separator.
 
 ### Exact IDs and subsequences
 
@@ -276,14 +285,14 @@ The host needs FUSE, access to `/dev/fuse`, and permission to mount with
 `fusermount3`. See the [compatibility suite and runtime options](https://github.com/jguhlin/sfasta/blob/main/preload/README.md).
 
 ## Requirements
-Sfasta is written in Rust and should work anywhere current Rust toolchains and
+
+SFASTA is written in Rust and should work anywhere current Rust toolchains and
 the supported compression backends work. The main development target has been
 Linux. WASM support remains a design constraint for scalar fallback paths, but
 is not the primary deployment target yet.
 
-# Details
+## Compression and random access
 
-## Compression Types Supported
 | Type | Random-access role | Notes |
 |:-----|:-------------------|:------|
 | ZSTD | Recommended default | Best general size/latency balance; dictionaries supported |
@@ -298,9 +307,9 @@ is not the primary deployment target yet.
 Every record-group sequence frame is independently compressed, so all byte
 codecs support chunk-level random access. Codec backends still decode a whole
 intersecting frame; frame/chunk geometry is therefore the minimum random-read
-unit. For ML windows, use strict 32 KiB ZSTD random geometry for minimum read
-amplification, adaptive 48/64 KiB geometry for a stronger space/latency
-compromise, or the LZ4 fast-random preset for latency.
+unit. For ML windows, use `--rg-random` for 32 KiB chunks or
+`--rg-adaptive` for the mixed 48/64 KiB layout. Use `--rg-fast-random --lz4` to combine
+fast-random geometry with an explicit LZ4 codec override.
 
 Ordinal window reads use a sequence-only directory path: they do not read or
 decode IDs, headers, qualities, the ID hash index, or full record metadata.
@@ -383,19 +392,20 @@ losslessly.
 
 ## Benchmarks
 
-Current benchmark artifacts live in:
+The December 2026 optimization reports give the measured revisions, datasets
+and replay commands. Use the report that matches the operation of interest.
 
-- `perf_baseline_2026-03-03/`
-- `perf_baseline_2026-03-11/`
-- `perf_baseline_2026-03-12/`
+| Workload | Measurements |
+| --- | --- |
+| Cold first ID, batches of hits and misses, opening cost | [Cold ID lookups and subsequences](https://github.com/jguhlin/sfasta/blob/main/perf_hot_loops_20261214/cold/README.md) |
+| Sequential FASTA/FASTQ export and random slices by ID or ordinal | [Random access and sequential export](https://github.com/jguhlin/sfasta/blob/main/perf_hot_loops_20261214/access/README.md) |
+| DNA/RNA decoding, genomes, Swiss-Prot, NovaSeq and Nanopore | [SIMD and end-to-end measurements](https://github.com/jguhlin/sfasta/blob/main/perf_hot_loops_20261214/simd/README.md) |
+| FASTQ quality compression and indexed retrieval against uCRAM | [Paper benchmark inputs and replay](https://github.com/jguhlin/sfasta/blob/main/bench_scripts/cram_windows/PAPER_BENCHMARK.md) |
 
-Those directories contain the current markdown/CSV outputs for thread scaling,
-archive preset comparisons, metadata-size analysis, and ML random-window
-retrieval.
+### March 2026 baseline
 
-### Current Summary
-
-These are current reference numbers from `perf_baseline_2026-03-12/`.
+The numbers below were recorded during development in March. The UniProt
+ID comparison includes command-line startup. [Original run and commands](https://github.com/jguhlin/sfasta/blob/main/perf_baseline_2026-03-12/readme_refresh.md)
 
 #### UniProt Size
 
@@ -428,21 +438,20 @@ Practical comparison:
 
 #### Conversion Time
 
-Representative conversion timings:
+| Command | Wall time | Run |
+| --- | ---: | --- |
+| `sfa convert` (UniProt, default) | 2.30 s | March 12 |
+| `sfa convert --archive` (UniProt) | 56.62 s | March 12 |
+| `sfa convert --archive-dna` (Vgerm) | 3.87 s | March 12 |
+| `sfa convert` (Vgerm, default) | 1.25 s | March 24 |
+| `sfa convert --default-dna` (Vgerm) | 0.72 s | March 24 |
 
-| Command | Real Time |
-| --- | ---: |
-| `sfa convert` (UniProt, default) | `2.30 s` |
-| `sfa convert --archive` (UniProt) | `56.62 s` |
-| `sfa convert` (Vgerm, default) | `1.25 s` |
-| `sfa convert --default-dna` (Vgerm) | `0.72 s` |
-| `sfa convert --archive-dna` (Vgerm) | `11.64 s` |
+The March 12 report records 16 conversion threads. The March 24 report
+records a separate comparison of the default and default-DNA profiles.
+[March 12 timings](https://github.com/jguhlin/sfasta/blob/main/perf_baseline_2026-03-12/readme_refresh.md#conversion-times) ·
+[March 24 timings](https://github.com/jguhlin/sfasta/blob/main/perf_baseline_2026-03-24/default_dna_benchmarks.md#conversion)
 
-The full recorded outputs, store breakdowns, and CSVs are in
-`perf_baseline_2026-03-12/readme_refresh.md` and
-`perf_baseline_2026-03-24/default_dna_benchmarks.md`.
-
-# Fuzzing
+## Fuzzing
 
 The `libsfasta` crate includes `cargo-fuzz` targets under `libsfasta/fuzz/`.
 Run these from the `libsfasta/` directory. For target descriptions and replay
@@ -457,19 +466,23 @@ cargo fuzz run fuzz_seqloc -- -runs=5000
 cargo fuzz run fuzz_compression_roundtrip -- -runs=2000
 ```
 
-# FAQ
+## FAQ
 
-## I get a strange symbol near the progress bar
+### I get a strange symbol near the progress bar
+
 Install a font that supports the symbols used by the progress UI.
 
-## Why so many dependencies?
+### Why so many dependencies?
+
 The project supports multiple codecs and store-specific compression choices.
 That flexibility is intentional. The on-disk format has a file-level version
 marker and current code hard-fails on unsupported older layouts.
 
-## Why samtools comparison?
-`samtools faidx` is the most familiar baseline for indexed FASTA lookup. It is
-not a perfect apples-to-apples comparison, but it is a practical one.
+### Why compare with samtools?
+
+`samtools faidx` provides an indexed FASTA lookup that can be timed with the
+same IDs as `sfa faidx`. The March comparison times a 200-ID request list
+with both programs.
 
 ## File format
 

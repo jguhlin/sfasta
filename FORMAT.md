@@ -184,9 +184,11 @@ bytes equal the query. For duplicate IDs, return the first match in input order.
 
 The writer selects one entry width for the entire index from the largest
 gap in any bucket, including each bucket's first ordinal. A single-bucket
-index or a gap requiring four bytes uses `SFHI`. With `--sequence-only`
-the converter omits IDs, header suffixes and the hash index. Ordinals and
-sequence windows still work.
+index or a gap requiring four bytes uses `SFHI`. With `--noindex`, the
+converter writes a zero ID-index offset and retains IDs and header suffixes
+in their group lanes. With `--sequence-only`, their per-record lengths are
+also zero. Both layouts support ordinal lookups, sequence windows and FASTQ
+qualities.
 
 ## Codec configurations and sequence transforms
 
