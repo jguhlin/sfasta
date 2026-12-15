@@ -16,6 +16,9 @@ The release-candidate run rebuilt the representative SFASTA and 1,000-read
 uCRAM configurations on both inputs and replayed the archived queries.
 [Release-candidate timings, indexed sizes and replay instructions](results/v0.4.0-rc.1/README.md)
 
+The manuscript presents the retrieval results alongside archive creation and
+sequential export times. [Manuscript and Figure 1](../../paper/manuscript.md)
+
 ## Public inputs
 
 - NovaSeq HG002 first mates from [SRR22476789](https://www.ncbi.nlm.nih.gov/sra/SRR22476789).
@@ -32,6 +35,42 @@ sequence, and every quality score in source order. It uses a bare plus line
 and skips reads shorter than 50 bases and repeated identifiers. The input
 manifest reports counts and SHA-256. These are deterministic public subsets.
 Both formats must export identical normalized FASTQ before timed retrieval.
+
+## Reconstruct the RC1 inputs
+
+The RC1 replay accepts either the original paper bundle or a small directory
+layout reconstructed from the public source files. To obtain the source files
+in Bash, use SRA Toolkit 3.4.1 and the public Nanopore object URLs.
+
+```sh
+fastq-dump --split-files -N 1 -X 2000000 SRR22476789
+mkdir -p ont
+flowcell=gm24385_2020.09/flowcells/20200914_1354_6B_PAF27096_e7c9eae6/fastq_pass
+for part in {10..20}; do
+  name="PAF27096_pass_d9de0dac_${part}.fastq.gz"
+  curl --fail --location --retry 3 --output "ont/$name" \
+    "https://ont-open-data.s3.amazonaws.com/$flowcell/$name"
+done
+```
+
+From the repository root, use Python 3.12 and zstd to reproduce both normalized
+FASTQ streams and their 272 query traces. The preparation script verifies all
+four SHA-256 digests against the measured RC1 manifest before writing the
+bundle. Supply new directory names for `paper-bundle` and `rc1-run`.
+
+```sh
+python3.12 -B bench_scripts/cram_windows/prepare_rc1_inputs.py \
+  SRR22476789_1.fastq ont paper-bundle
+bench_scripts/cram_windows/run-matched-rc1.sh \
+  paper-bundle target/dist/v0.4.0-rc.1 rc1-run 8,10,12,14
+```
+
+The second command uses the RC1 Linux artifacts and compiles the uCRAM helper
+from the local `paper-benchmark-v6` Git tag. To build the artifacts yourself,
+run `scripts/build-linux-release.sh` in a checkout of `v0.4.0-rc.1` and pass
+its output directory to the replay script in this checkout. Supply four CPUs
+on distinct physical cores. The recorded runs used CPUs 8, 10, 12 and 14.
+[Build prerequisites](../../README.md#installation) · [RC1 replay environment](results/v0.4.0-rc.1/README.md#verification-and-replay)
 
 ## Replay
 

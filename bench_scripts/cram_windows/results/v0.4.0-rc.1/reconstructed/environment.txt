@@ -1,0 +1,16 @@
+2026-12-16T09:18:38+13:00
+Linux 6.8.0-149-generic x86_64 GNU/Linux
+Model name:                              AMD Ryzen Threadripper 2990WX 32-Core Processor
+8,4,0
+10,5,0
+12,6,0
+14,7,0
+/dev/sda1 ext4
+sfasta 0.4.0-rc.1
+Python 3.12.3 sfasta 0.4.0rc1
+samtools 1.19.2
+Using htslib 1.19
+fincore from util-linux 2.39.3
+13.3.0
+f24acf6b2db4f5f41f0f72200d253d86bd9a9b25
+dac3049afe1770c6d751af6b0fb14db571694b80

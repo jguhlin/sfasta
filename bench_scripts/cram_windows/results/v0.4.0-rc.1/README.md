@@ -70,7 +70,10 @@ The input and trace bundle was `sfasta-paper-benchmark-v6.tar` (SHA-256
 The benchmark methods identify the source reads and normalization rules.
 [Public inputs and methods](../../PAPER_BENCHMARK.md#public-inputs)
 
-From this checkout, supply the extracted paper bundle, the RC distribution
+The same normalized inputs and traces can be rebuilt from the public source
+files. [Reconstruct the RC1 inputs](../../PAPER_BENCHMARK.md#reconstruct-the-rc1-inputs)
+
+From this checkout, supply the extracted or reconstructed paper bundle, the RC distribution
 directory, a new output directory, and four CPU IDs on distinct physical
 cores. The replay uses Linux, `uv`, Python 3.12, zstd, GNU time, samtools,
 the HTSlib development files, libxxhash and util-linux.
@@ -88,3 +91,25 @@ archive statistics and per-dataset verification logs.
 - [Archive and sidecar sizes, encode, index and export measurements](storage.tsv)
 - [Checksums of measured artifacts, normalized inputs, saved traces and result tables](files.sha256)
 - [Runtime versions, CPU affinity and filesystem](environment.txt)
+
+## Replay from reconstructed inputs
+
+A second run on the same host started with local copies of the public SRA and
+Nanopore FASTQ sources. Reconstructing the normalized FASTQ and traces
+reproduced all four recorded SHA-256 digests. The replay rebuilt all four
+archives and verified each full export and all 544 query outputs. The primary
+run supplies the tables above and the raw observations in Figure 1.
+
+| Input | Warm 128-window median, SFASTA / uCRAM (ms) | Cold 128-window median, SFASTA / uCRAM (ms) |
+| --- | ---: | ---: |
+| NovaSeq | 3.61 / 14.23 | 532 / 733 |
+| Nanopore | 1.24 / 15.71 | 608 / 1,475 |
+
+The 128-window batches favored SFASTA on both inputs in both runs. On Nanopore,
+the cold single-window median favored uCRAM in the primary run and SFASTA in
+the repeat (19.30 vs 34.34 ms, SFASTA vs uCRAM). The cold full-read medians
+also changed order (363 vs 374 ms in the repeat). Each run has five cold
+observations per format and workload.
+[Repeat summaries](reconstructed/retrieval.tsv) · [Individual trials](reconstructed/timings.tsv) ·
+[Storage and sequential I/O](reconstructed/storage.tsv) · [Checksums](reconstructed/files.sha256) ·
+[Environment](reconstructed/environment.txt)

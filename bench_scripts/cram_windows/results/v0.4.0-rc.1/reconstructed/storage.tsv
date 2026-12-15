@@ -1,0 +1,5 @@
+dataset	key	archive_bytes	sidecar_bytes	indexed_bytes	encode_s	index_s	export_s	encode_peak_rss_kib
+novaseq	sfa-representative	103586231	0	103586231	4.99	0.0	1.22	48176
+novaseq	cram-1000	93641822	12097604	105739426	2.92	0.5800000000000001	1.8	21340
+ont-hg002	sfa-representative	884637644	0	884637644	15.02	0.0	11.32	28820
+ont-hg002	cram-1000	891325622	275396	891601018	9.72	0.25	5.6	106488

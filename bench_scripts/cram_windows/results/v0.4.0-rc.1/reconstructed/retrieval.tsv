@@ -1,0 +1,25 @@
+dataset	key	cache	query	trials	median_ms	p95_ms	max_ms
+novaseq	sfa-representative	warm	name-window1	40	0.053882	0.059853	0.119316
+novaseq	sfa-representative	warm	name-window128	40	3.609533	3.851126	4.040325
+novaseq	sfa-representative	warm	ordinal-fastq128	40	20.377937000000003	21.879211	22.525485
+novaseq	cram-1000	warm	name-window1	40	0.41045750000000003	0.519033	0.5331
+novaseq	cram-1000	warm	name-window128	40	14.2345825	15.127009	15.820112
+novaseq	cram-1000	warm	ordinal-fastq128	40	58.23308	60.593587	60.829865
+novaseq	sfa-representative	cold	name-window1	5	14.997343		45.221434
+novaseq	cram-1000	cold	name-window1	5	25.281857		78.982776
+novaseq	sfa-representative	cold	name-window128	5	532.063492		583.403303
+novaseq	cram-1000	cold	name-window128	5	733.13987		855.760023
+novaseq	sfa-representative	cold	ordinal-fastq128	5	449.63534		457.616701
+novaseq	cram-1000	cold	ordinal-fastq128	5	450.520668		530.834095
+ont-hg002	sfa-representative	warm	name-window1	40	0.025869000000000003	0.030178	0.03187
+ont-hg002	sfa-representative	warm	name-window128	40	1.240169	1.401044	1.489372
+ont-hg002	sfa-representative	warm	ordinal-fastq32	12	25.554313999999998		30.961318
+ont-hg002	cram-1000	warm	name-window1	40	0.41877850000000005	0.489568	1.125072
+ont-hg002	cram-1000	warm	name-window128	40	15.714056500000002	16.641138	17.168406
+ont-hg002	cram-1000	warm	ordinal-fastq32	12	40.015562		43.84657
+ont-hg002	sfa-representative	cold	name-window1	5	19.299905		46.40658
+ont-hg002	cram-1000	cold	name-window1	5	34.337545		48.371022
+ont-hg002	sfa-representative	cold	name-window128	5	607.55563		705.456695
+ont-hg002	cram-1000	cold	name-window128	5	1475.258821		1546.26109
+ont-hg002	sfa-representative	cold	ordinal-fastq32	5	363.431523		486.904993
+ont-hg002	cram-1000	cold	ordinal-fastq32	5	374.023111		395.302886
