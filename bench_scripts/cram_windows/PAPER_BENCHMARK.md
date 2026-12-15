@@ -12,6 +12,10 @@ release repository, the `paper-benchmark-v6` tag points to `dac3049`
 after removal of a temporary FASTA file from Git history. Both revisions
 have the same source tree, `2bc113cdad31032d574387e9006d32de729c43c6`.
 
+The release-candidate run rebuilt the representative SFASTA and 1,000-read
+uCRAM configurations on both inputs and replayed the archived queries.
+[Release-candidate timings, indexed sizes and replay instructions](results/v0.4.0-rc.1/README.md)
+
 ## Public inputs
 
 - NovaSeq HG002 first mates from [SRR22476789](https://www.ncbi.nlm.nih.gov/sra/SRR22476789).

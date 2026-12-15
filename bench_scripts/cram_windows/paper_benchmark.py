@@ -85,7 +85,8 @@ def build(args):
     builds = root / "builds"
     builds.mkdir(exist_ok=True)
     entries = []
-    for key, flags in MODES.items():
+    for key in args.modes:
+        flags = MODES[key]
         archive = root / f"{key}.sfasta"
         accumulated = archive_encode(args, archive, key, [args.sfa, "convert", "--profile", args.profile,
                                       "--threads", "4", *flags, "--output", archive, input_path])
@@ -199,7 +200,10 @@ def measure(args):
     # construction can run with a plain Python interpreter.
     import retrieve as binding
 
-    traces = make_traces(args.root, args.warm, args.cold, args.warm_full or args.warm, args.full_batch)
+    if args.traces:
+        traces = json.loads(args.traces.read_text())
+    else:
+        traces = make_traces(args.root, args.warm, args.cold, args.warm_full or args.warm, args.full_batch)
     entries = json.loads((args.root / "settings.json").read_text())
     api = binding.cram_api(args.root)
     api.cram_query_full.argtypes = [c.c_void_p, c.POINTER(binding.Request), c.c_size_t,
@@ -267,10 +271,13 @@ def cli():
     encode.add_argument("root", type=Path)
     encode.add_argument("sfa", type=Path)
     encode.add_argument("profile", type=Path)
+    encode.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES),
+                        help="SFASTA settings to build, in measurement order")
     encode.add_argument("--slices", nargs="+", type=int, default=[256, 1000])
     encode.add_argument("--resume", action="store_true", help="reuse and revalidate already encoded archives")
     retrieval = commands.add_parser("query")
     retrieval.add_argument("root", type=Path)
+    retrieval.add_argument("--traces", type=Path, help="replay saved requests and expected SHA-256 digests")
     retrieval.add_argument("--warm", type=int, default=40)
     retrieval.add_argument("--warm-full", type=int)
     retrieval.add_argument("--full-batch", type=int, default=128)
