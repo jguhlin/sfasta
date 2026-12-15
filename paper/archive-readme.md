@@ -22,6 +22,15 @@ PAF27096, FASTQ pass parts 10–20 of the GM24385 September 2020 release.
 The per-dataset manifests and saved requests are in `paper-bundle/results/`.
 [NovaSeq run record](https://www.ncbi.nlm.nih.gov/sra/SRR22476789) · [Nanopore data release](https://epi2me.nanoporetech.com/gm24385_2020.09/)
 
+Oxford Nanopore Technologies supplies the GM24385 reads used in
+`paper-bundle/inputs/ont-hg002.fastq.zst` under the Creative Commons
+Attribution–NonCommercial 4.0 International license (CC BY-NC 4.0).
+For this benchmark, the reads were subsetted in source order, the headers
+were shortened to the first identifier, the FASTQ separator lines were
+normalized to `+`, and the output was compressed with zstd. The selected
+sequences and quality characters were preserved.
+[Oxford Nanopore Technologies Benchmark Datasets](https://registry.opendata.aws/ont-open-data/) · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
+
 ## Inspect and replay
 
 Run these commands from the extracted archive directory on Linux. The replay
