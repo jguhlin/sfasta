@@ -16,8 +16,16 @@ The release-candidate run rebuilt the representative SFASTA and 1,000-read
 uCRAM configurations on both inputs and replayed the archived queries.
 [Release-candidate timings, indexed sizes and replay instructions](results/v0.4.0-rc.1/README.md)
 
-The manuscript presents the retrieval results alongside archive creation and
-sequential export times. [Manuscript and Figure 1](../../paper/manuscript.md)
+Joseph Guhlin is preparing a *Bioinformatics* Application Note using these
+measurements. [Application Note authoring file](../../paper/manuscript.md)
+
+The local deposit candidate, `target/publication/sfasta-0.4.0-rc.1-evidence.tar`,
+includes the tagged source snapshots, release distributions, normalized test
+data, saved requests, replay code, and raw observations from both recorded runs.
+A replay from a fresh extraction verified all four FASTQ exports and all
+544 query outputs. The two rebuilt SFASTA files differed from the primary
+files only in the header’s creation timestamp.
+[Archive contents and replay command](../../paper/archive-readme.md) · [Archive SHA-256](../../paper/sfasta-0.4.0-rc.1-evidence.tar.sha256)
 
 ## Public inputs
 
