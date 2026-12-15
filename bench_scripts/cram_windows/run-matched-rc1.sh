@@ -24,7 +24,14 @@ python="$run/env/bin/python"
 uv pip install --python "$python" --no-index --no-deps "$dist/$wheel"
 
 # Keep the benchmark's original HTSlib reader and index layout as the control.
-git -C "$scripts" show paper-benchmark-v6:bench_scripts/cram_windows/cram_windows.c > "$run/cram_windows.c"
+if [[ -d "$scripts/archived-control" ]]; then
+    cp "$scripts/archived-control/cram_windows.c" "$run/cram_windows.c"
+    revisions=$(cat "$scripts/archived-control/revisions.txt")
+else
+    git -C "$scripts" show paper-benchmark-v6:bench_scripts/cram_windows/cram_windows.c > "$run/cram_windows.c"
+    revisions=$(git -C "$scripts" rev-parse 'v0.4.0-rc.1^{}' 'paper-benchmark-v6^{}')
+fi
+(cd "$run" && awk '$2 == "cram_windows.c"' "$scripts/results/v0.4.0-rc.1/files.sha256" | sha256sum -c -)
 cc -std=c11 -O3 -Wall -Wextra -Werror -shared -fPIC -pthread \
     "$run/cram_windows.c" -o "$run/cram_windows.so" $(pkg-config --cflags --libs htslib) -l:libxxhash.so.0
 {
@@ -38,7 +45,7 @@ cc -std=c11 -O3 -Wall -Wextra -Werror -shared -fPIC -pthread \
     samtools --version | sed -n '1,2p'
     fincore --version
     cc -dumpfullversion
-    git -C "$scripts" rev-parse 'v0.4.0-rc.1^{}' 'paper-benchmark-v6^{}'
+    printf '%s\n' "$revisions"
 } > "$run/environment.txt"
 
 for dataset in novaseq ont-hg002; do

@@ -6,7 +6,7 @@ Please consider “[author’s title]” as an Application Note in *Bioinformati
 
 <!-- Explain why SFASTA and the reported comparison are of interest to Bioinformatics readers. -->
 
-<!-- Provide the software and test-data archive URL. Disclose any related
+<!-- Provide the software and benchmark replay archive URL. Disclose any related
      preprints, manuscripts or reports and supply copies where applicable. -->
 
 <!-- Describe the use of OpenAI Codex in the research and manuscript

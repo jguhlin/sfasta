@@ -7,10 +7,9 @@ representative previous-two rANS. The profile uses 32 KiB sequence chunks
 and 8 KiB quality chunks. The representative setting samples up to 4 MiB
 of qualities during an extra sequential pass, then writes source order.
 
-The archived Git bundle contains the measured commit `f457103`. In the
-release repository, the `paper-benchmark-v6` tag points to `dac3049`
-after removal of a temporary FASTA file from Git history. Both revisions
-have the same source tree, `2bc113cdad31032d574387e9006d32de729c43c6`.
+The original benchmark recorded commit `f457103`. The cleaned
+`paper-benchmark-v6` tag retains the measured uCRAM helper. The RC1
+replay checks the helper source against the digest in the original run.
 
 The release-candidate run rebuilt the representative SFASTA and 1,000-read
 uCRAM configurations on both inputs and replayed the archived queries.
@@ -19,13 +18,12 @@ uCRAM configurations on both inputs and replayed the archived queries.
 Joseph Guhlin is preparing a *Bioinformatics* Application Note using these
 measurements. [Application Note authoring file](../../paper/manuscript.md)
 
-The local deposit candidate, `target/publication/sfasta-0.4.0-rc.1-evidence.tar`,
-includes the tagged source snapshots, release distributions, normalized test
-data, saved requests, replay code, and raw observations from both recorded runs.
-A replay from a fresh extraction verified all four FASTQ exports and all
-544 query outputs. The two rebuilt SFASTA files differed from the primary
-files only in the header’s creation timestamp.
-[Archive contents and replay command](../../paper/archive-readme.md) · [Archive SHA-256](../../paper/sfasta-0.4.0-rc.1-evidence.tar.sha256)
+The deposit candidate, `target/publication/sfasta-0.4.0-rc.1-replay.tar.gz`,
+contains the measured Linux binaries, build sources, benchmark scripts and
+individual timing observations. Recipients reconstruct the normalized FASTQ
+and the saved queries from the providers' files. To stage a new copy, run
+`bench_scripts/cram_windows/package-rc1-replay.sh target/dist/v0.4.0-rc.1 NEW_REPLAY_TAR_GZ`.
+[Archive contents and reconstruction commands](../../paper/archive-readme.md) · [Archive SHA-256](../../paper/sfasta-0.4.0-rc.1-replay.tar.gz.sha256)
 
 ## Public inputs
 
@@ -80,10 +78,10 @@ its output directory to the replay script in this checkout. Supply four CPUs
 on distinct physical cores. The recorded runs used CPUs 8, 10, 12 and 14.
 [Build prerequisites](../../README.md#installation) · [RC1 replay environment](results/v0.4.0-rc.1/README.md#verification-and-replay)
 
-## Replay
+## Reproduce the earlier benchmark
 
-The archive bundle includes the normalized FASTQ inputs compressed with zstd.
-Use a Linux checkout of the tagged revision, the pinned Rust toolchain,
+Supply the two normalized FASTQ files created by the reconstruction step.
+Use a Linux checkout of the tagged benchmark revision, the pinned Rust toolchain,
 Python 3.12, maturin, samtools 1.19.2 with HTSlib 1.19, the HTSlib development
 headers, libxxhash, and `fincore`. Supply four logical CPUs on distinct physical
 cores. The run directory holds archives, input hashes, traces, timing rows,

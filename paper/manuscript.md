@@ -7,7 +7,7 @@
   - Summary — which retrieval problem matters, how SFASTA addresses it, strongest measured result
   - Availability and Implementation — Rust library, CLI, Python interface, measured release `v0.4.0-rc.1`, permanent archive URL pending
   - Contact — joseph.guhlin@gmail.com
-  - Supplementary Information — benchmark inputs, saved queries, individual timings, replay instructions
+  - Supplementary Information — input accessions, input and query checksums, individual timings, reconstruction and replay instructions
 
 - **Design points to explain**
   - Exact ID or input ordinal → record group → sequence frames overlapping the requested interval

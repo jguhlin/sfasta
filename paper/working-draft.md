@@ -1,6 +1,6 @@
 - **Writing history**
   - Current authoring file — [bullet outline](manuscript.md)
-  - Earlier AI-generated prose — Git revision `c6f65a5`, path `paper/working-draft.md`
+  - Earlier AI-generated prose — Git revision `e969b61`, path `paper/working-draft.md`
 
 - **AI assistance to document**
   - OpenAI Codex — benchmark and data-reconstruction scripts, execution of release-candidate comparisons, hash and timing checks

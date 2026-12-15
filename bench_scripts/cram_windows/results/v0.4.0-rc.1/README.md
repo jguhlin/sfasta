@@ -43,8 +43,9 @@ normalized FASTQ stream written to the null device. Each time is one run.
 
 ## Verification and replay
 
-The packaged Linux CLI and Python wheel came from `v0.4.0-rc.1`
-(`f24acf6b2db4f5f41f0f72200d253d86bd9a9b25`). The CLI rebuilt both SFASTA
+The measured Linux CLI and Python wheel came from the original RC1 commit
+`f24acf6b2db4f5f41f0f72200d253d86bd9a9b25`. The cleaned
+`v0.4.0-rc.1` tag preserves the runtime source. The CLI rebuilt both SFASTA
 archives with the paper profile and representative quality training. Samtools
 1.19.2 rebuilt both uCRAM 3.1 archives with 1,000 records per slice and one
 slice per container. The benchmark used HTSlib 1.19 and the C helper source
@@ -65,13 +66,13 @@ by 40 timed batches, or 12 for Nanopore full records. Before each cold trial,
 Cold timing includes open and fetch. Output validation and reader close occur
 outside the timer. Drive firmware cache state was uncontrolled.
 
-The input and trace bundle was `sfasta-paper-benchmark-v6.tar` (SHA-256
+The private copy of the historical input and trace bundle was `sfasta-paper-benchmark-v6.tar` (SHA-256
 `9c08a687fcc38093898ee3ad9a6976cae89923c7ca943b2efe668ad7d8a8fc70`).
 The benchmark methods identify the source reads and normalization rules.
 [Public inputs and methods](../../PAPER_BENCHMARK.md#public-inputs)
 
-The same normalized inputs and traces can be rebuilt from the public source
-files. [Reconstruct the RC1 inputs](../../PAPER_BENCHMARK.md#reconstruct-the-rc1-inputs)
+The deposit package contains the binaries and the scripts to reconstruct both
+normalized inputs and the queries locally. [Replay package](../../../../paper/archive-readme.md) · [Reconstruct the RC1 inputs](../../PAPER_BENCHMARK.md#reconstruct-the-rc1-inputs)
 
 From this checkout, supply the extracted or reconstructed paper bundle, the RC distribution
 directory, a new output directory, and four CPU IDs on distinct physical
